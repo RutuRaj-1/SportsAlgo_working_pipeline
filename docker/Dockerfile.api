@@ -1,0 +1,20 @@
+FROM python:3.10-slim
+
+WORKDIR /app
+
+# system deps
+RUN apt-get update && apt-get install -y \
+    ffmpeg \
+    libgl1 \
+    libglib2.0-0 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.prod.txt /app/requirements.prod.txt
+RUN pip install --no-cache-dir -r /app/requirements.prod.txt
+
+COPY src /app/src
+COPY sql /app/sql
+
+ENV PYTHONPATH=/app
+
+CMD ["python", "-m", "uvicorn", "src.server:app", "--host", "0.0.0.0", "--port", "8000"]

@@ -1,0 +1,25 @@
+# requirements.txt — RunPod GPU dependencies for exp_det_track pipeline
+#
+# NOTE: torch and torchvision are PRE-INSTALLED in the RunPod PyTorch base image.
+# Do NOT add them here; doing so installs a CPU wheel on top of the CUDA wheel.
+# Base image: runpod/pytorch:2.2.0-py3.10-cuda12.1.1-devel
+#
+# Install: pip install -r requirements.txt
+
+# --- Core data / IO ---
+pandas==2.2.2
+# numpy MUST stay <2: the RunPod base-image torch 2.2.0 is built against NumPy 1.x and
+# cannot initialise against NumPy 2.x ("_ARRAY_API not found" → torch.from_numpy/.numpy()
+# break at runtime). torch only gained NumPy-2 support in 2.3+. Pin 1.26.x for this image.
+numpy==1.26.4
+pyarrow==17.0.0
+
+# --- Computer vision (headless — no GUI, safe for remote pod) ---
+opencv-python-headless==4.10.0.84
+
+# --- Scientific / tracking math ---
+scipy==1.13.1
+
+# --- YOLO detection ---
+# Requires torch to already be installed (satisfied by RunPod base image)
+ultralytics==8.4.69

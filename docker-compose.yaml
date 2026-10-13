@@ -1,0 +1,72 @@
+services:
+  timescaledb:
+    image: timescale/timescaledb:latest-pg16
+    container_name: football_timescaledb
+    environment:
+      POSTGRES_USER: piccolo
+      POSTGRES_PASSWORD: piccolo_pass
+      POSTGRES_DB: football_vision
+    ports:
+      - "5432:5432"
+    volumes:
+      - timescale_data:/var/lib/postgresql/data
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    container_name: football_redis
+    ports:
+      - "6379:6379"
+    restart: unless-stopped
+
+  adminer:
+    image: adminer
+    container_name: football_adminer
+    ports:
+      - "8080:8080"
+    restart: unless-stopped
+
+  metabase:
+    image: metabase/metabase
+    container_name: football_metabase
+    ports:
+      - "3000:3000"
+    restart: unless-stopped
+
+  api:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.api
+    container_name: football_api
+    env_file: .env
+    depends_on:
+      - timescaledb
+      - redis
+    ports:
+      - "8000:8000"
+    volumes:
+      - work_data:/app/work
+      - ./data:/app/data
+      - ./models:/app/models
+      - ./sql:/app/sql
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.worker
+    container_name: football_worker
+    env_file: .env
+    depends_on:
+      - timescaledb
+      - redis
+    volumes:
+      - work_data:/app/work
+      - ./data:/app/data
+      - ./models:/app/models
+      - ./sql:/app/sql
+    restart: unless-stopped
+
+volumes:
+  timescale_data: {}
+  work_data: {}
