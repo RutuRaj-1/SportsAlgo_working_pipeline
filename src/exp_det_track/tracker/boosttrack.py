@@ -40,8 +40,9 @@ from .kalman_filter import (
     xyxy_to_cxcyarh,
     cxcyarh_to_xyxy,
 )
-from .matching import cascade_match
+from .matching import cascade_match, bytetrack_two_stage_match
 from .gmc import warp_predicted_boxes
+from src.config import validate_bt2_config
 from src.exp_det_track.postprocess.reid_appearance import (
     TrackAppearance,
     aggregate_track_parts,
@@ -273,6 +274,10 @@ class Track:
         """Return True if track has been lost for more than max_age frames."""
         return self.time_since_update > max_age
 
+    def is_in_lost_bank(self, max_age: int, bt2_lost_max_age: int) -> bool:
+        """Return True if track is lost beyond max_age but within the extended lost bank."""
+        return max_age < self.time_since_update <= (max_age + bt2_lost_max_age)
+
     def get_tlbr(self) -> np.ndarray:
         """Return current predicted bounding box as [x1, y1, x2, y2]."""
         return cxcyarh_to_xyxy(self.mean[:4])
@@ -325,6 +330,11 @@ class BoostTracker:
         app_match_enabled: bool = False,
         app_match_lambda: float = 0.0,
         app_match_min_age: int = 10,
+        bt2_enabled: bool = False,
+        bt2_high_conf: float = 0.6,
+        bt2_low_conf: float = 0.35,
+        bt2_lost_max_age: int = 30,
+        bt2_lost_iou_thresh: float = 0.5,
     ) -> None:
         """
         Args:
@@ -343,10 +353,29 @@ class BoostTracker:
                           the Kalman velocity estimate using both the last-seen and new observations.
             oru_min_gap:  Minimum coast gap (frames) before ORU fires (default 2). 1-frame misses
                           don't benefit significantly from ORU.
+            bt2_enabled:  Enable Combination 1 ByteTrack-inspired two-stage association (default False).
+            bt2_high_conf: High-confidence detection tier threshold (Pass 1).
+            bt2_low_conf:  Low-confidence detection tier floor (Pass 2).
+            bt2_lost_max_age: Additional coast frames for lost bank retention beyond max_age.
+            bt2_lost_iou_thresh: Tighter IoU acceptance gate for low-conf lost-bank recovery.
         """
         self.max_age = max_age
         self.min_hits = min_hits
         self.iou_thresh = iou_thresh
+
+        # Combination 1: BT2 configuration validation & initialization
+        validate_bt2_config(
+            enabled=bt2_enabled,
+            high_conf=bt2_high_conf,
+            low_conf=bt2_low_conf,
+            lost_max_age=bt2_lost_max_age,
+            lost_iou_thresh=bt2_lost_iou_thresh,
+        )
+        self.bt2_enabled = bt2_enabled
+        self.bt2_high_conf = bt2_high_conf
+        self.bt2_low_conf = bt2_low_conf
+        self.bt2_lost_max_age = bt2_lost_max_age
+        self.bt2_lost_iou_thresh = bt2_lost_iou_thresh
 
         self._tracks: List[Track] = []   # all live tracks (confirmed + tentative + lost)
         self._next_id: int = 1           # next track ID to assign (1-indexed)
@@ -427,31 +456,67 @@ class BoostTracker:
             gmc.apply(frame_bgr)
 
         # --- Step 3: Cascade matching ---
-        # Fix 1: Use is_previously_confirmed() instead of is_confirmed() for cascade pool assignment.
-        confirmed_idx = [
-            i for i, t in enumerate(self._tracks)
-            if t.is_previously_confirmed(self.min_hits) and not t.is_dead(self.max_age)
-        ]
-        tentative_idx = [
-            i for i, t in enumerate(self._tracks)
-            if not t.is_previously_confirmed(self.min_hits) and not t.is_dead(self.max_age)
-        ]
+        # --- Step 3: Cascade or BT2 matching ---
+        if not self.bt2_enabled:
+            # Fix 1: Use is_previously_confirmed() instead of is_confirmed() for cascade pool assignment.
+            confirmed_idx = [
+                i for i, t in enumerate(self._tracks)
+                if t.is_previously_confirmed(self.min_hits) and not t.is_dead(self.max_age)
+            ]
+            tentative_idx = [
+                i for i, t in enumerate(self._tracks)
+                if not t.is_previously_confirmed(self.min_hits) and not t.is_dead(self.max_age)
+            ]
 
-        # §9.3: appearance-cost callback for the assignment (geometry still gates acceptance). Built only
-        # when enabled; reuses the SAME appearance math as the §3 veto (aggregate_track_parts +
-        # masked_cosine_with_unmasked_fallback). A[i,j] = 1-cos for mature, non-abstaining pairs, else 0.
-        app_cost_fn = self._build_app_cost_fn(detections) if (
-            self.app_match_enabled and self.app_match_lambda > 0.0) else None
+            # §9.3: appearance-cost callback for the assignment (geometry still gates acceptance). Built only
+            # when enabled; reuses the SAME appearance math as the §3 veto (aggregate_track_parts +
+            # masked_cosine_with_unmasked_fallback). A[i,j] = 1-cos for mature, non-abstaining pairs, else 0.
+            app_cost_fn = self._build_app_cost_fn(detections) if (
+                self.app_match_enabled and self.app_match_lambda > 0.0) else None
 
-        matches, unmatched_tracks, unmatched_dets = cascade_match(
-            tracks=self._tracks,
-            detections=detections,
-            iou_thresh=self.iou_thresh,
-            confirmed_indices=confirmed_idx,
-            tentative_indices=tentative_idx,
-            app_cost_fn=app_cost_fn,
-            app_lambda=self.app_match_lambda,
-        )
+            matches, unmatched_tracks, unmatched_dets = cascade_match(
+                tracks=self._tracks,
+                detections=detections,
+                iou_thresh=self.iou_thresh,
+                confirmed_indices=confirmed_idx,
+                tentative_indices=tentative_idx,
+                app_cost_fn=app_cost_fn,
+                app_lambda=self.app_match_lambda,
+            )
+        else:
+            # Combination 1: ByteTrack-inspired two-stage confidence association + lost-track memory
+            confirmed_idx = [
+                i for i, t in enumerate(self._tracks)
+                if t.is_previously_confirmed(self.min_hits) and t.time_since_update <= self.max_age
+            ]
+            tentative_idx = [
+                i for i, t in enumerate(self._tracks)
+                if not t.is_previously_confirmed(self.min_hits) and t.time_since_update <= self.max_age
+            ]
+            lost_bank_idx = [
+                i for i, t in enumerate(self._tracks)
+                if t.is_previously_confirmed(self.min_hits)
+                and self.max_age < t.time_since_update <= (self.max_age + self.bt2_lost_max_age)
+            ]
+
+            app_cost_fn = self._build_app_cost_fn(detections) if (
+                self.app_match_enabled and self.app_match_lambda > 0.0) else None
+
+            matches, unmatched_tracks, unmatched_high_dets, unmatched_low_dets = bytetrack_two_stage_match(
+                tracks=self._tracks,
+                detections=detections,
+                confirmed_indices=confirmed_idx,
+                tentative_indices=tentative_idx,
+                lost_bank_indices=lost_bank_idx,
+                iou_thresh=self.iou_thresh,
+                lost_iou_thresh=self.bt2_lost_iou_thresh,
+                high_conf_thresh=self.bt2_high_conf,
+                low_conf_thresh=self.bt2_low_conf,
+                app_cost_fn=app_cost_fn,
+                app_lambda=self.app_match_lambda,
+            )
+            # Under BT2, only unmatched high-confidence detections can spawn new tracks
+            unmatched_dets = unmatched_high_dets
 
         # --- Step 3.5: §3 in-tracker appearance VETO (post-cascade, pre-update) ---
         # Veto matches where the detection's appearance is confidently different from
@@ -491,7 +556,9 @@ class BoostTracker:
                 for mi in sorted(vetoed_match_indices, reverse=True):
                     track_idx, det_idx = matches.pop(mi)
                     unmatched_tracks.append(track_idx)
-                    unmatched_dets.append(det_idx)
+                    # For track birth: only high-confidence detections may spawn a new track
+                    if not self.bt2_enabled or float(detections[det_idx].conf) >= self.bt2_high_conf:
+                        unmatched_dets.append(det_idx)
 
         # --- Step 4: Update matched tracks ---
         for track_idx, det_idx in matches:
@@ -507,6 +574,8 @@ class BoostTracker:
 
         # --- Step 6: Create new tracks for unmatched detections ---
         for det_idx in unmatched_dets:
+            if self.bt2_enabled and float(detections[det_idx].conf) < self.bt2_high_conf:
+                continue  # Never birth track from low-conf det
             if self.birth_gate_enabled and not self._birth_allowed(detections[det_idx]):
                 self._birth_suppressed += 1
                 continue  # §9.4: suppress a doomed ghost/edge/low-conf sliver seed
@@ -514,8 +583,18 @@ class BoostTracker:
             self._next_id += 1
             self._tracks.append(new_track)
 
-        # --- Step 7: Remove dead tracks (exceeded max_age without a hit) ---
-        alive_tracks = [t for t in self._tracks if not t.is_dead(self.max_age)]
+        # --- Step 7: Remove dead tracks (exceeded max_age / extended lifetime without a hit) ---
+        if not self.bt2_enabled:
+            alive_tracks = [t for t in self._tracks if not t.is_dead(self.max_age)]
+        else:
+            alive_tracks = [
+                t for t in self._tracks
+                if (
+                    (t.is_previously_confirmed(self.min_hits) and t.time_since_update <= (self.max_age + self.bt2_lost_max_age))
+                    or
+                    (not t.is_previously_confirmed(self.min_hits) and t.time_since_update <= self.max_age)
+                )
+            ]
         killed = len(self._tracks) - len(alive_tracks)
         if killed > 0:
             _log.debug("[Tracker] Killed %d dead tracks (max_age=%d)", killed, self.max_age)
@@ -530,10 +609,18 @@ class BoostTracker:
             output = [t for t in self._tracks if t.time_since_update == 0]
         else:
             # Normal operation: only confirmed, actively-updating tracks
-            output = [
-                t for t in self._tracks
-                if t.is_confirmed(self.min_hits) and t.time_since_update == 0
-            ]
+            if not self.bt2_enabled:
+                output = [
+                    t for t in self._tracks
+                    if t.is_confirmed(self.min_hits) and t.time_since_update == 0
+                ]
+            else:
+                # Under BT2: reactivated previously-confirmed tracks or confirmed tracks that updated this frame
+                output = [
+                    t for t in self._tracks
+                    if (t.is_confirmed(self.min_hits) or t.is_previously_confirmed(self.min_hits))
+                    and t.time_since_update == 0
+                ]
 
         return output
 

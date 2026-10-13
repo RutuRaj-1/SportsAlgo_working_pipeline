@@ -244,6 +244,56 @@ BIRTH_MIN_CONF      = float(env("BIRTH_MIN_CONF", "0.0"))            # suppress 
 BIRTH_MIN_H         = float(env("BIRTH_MIN_H", "0.0"))              # suppress birth if box height(px) < this (0 = inactive)
 BIRTH_EDGE_MARGIN   = float(env("BIRTH_EDGE_MARGIN", "0.0"))        # suppress birth if box within this many px of a frame edge (0 = inactive)
 
+# --- Combination 1: ByteTrack-Inspired Two-Stage Association + Lost-Track Memory ---
+# Master gate: OFF (BT2_ENABLED=False) by default preserves byte-identical baseline behavior.
+BT2_ENABLED          = env_bool("BT2_ENABLED", False)
+BT2_HIGH_CONF_THRESH = float(env("BT2_HIGH_CONF_THRESH", "0.6"))   # Pass 1 high-confidence detection threshold
+BT2_LOW_CONF_THRESH  = float(env("BT2_LOW_CONF_THRESH", "0.35"))   # Pass 2 low-confidence detection floor
+BT2_LOST_MAX_AGE     = int(env("BT2_LOST_MAX_AGE", "30"))          # Additional coast frames in lost bank beyond TRACKER_MAX_AGE
+BT2_LOST_IOU_THRESH  = float(env("BT2_LOST_IOU_THRESH", "0.5"))    # Strict IoU gate for low-conf lost-bank recovery
+
+
+def validate_bt2_config(
+    enabled: bool = BT2_ENABLED,
+    high_conf: float = BT2_HIGH_CONF_THRESH,
+    low_conf: float = BT2_LOW_CONF_THRESH,
+    lost_max_age: int = BT2_LOST_MAX_AGE,
+    lost_iou_thresh: float = BT2_LOST_IOU_THRESH,
+) -> None:
+    """Validate BT2 configuration parameters and relationships.
+
+    Rejects invalid threshold ranges and relationships with ValueError or TypeError
+    rather than silently correcting them.
+    """
+    if not isinstance(enabled, bool):
+        raise TypeError(f"BT2_ENABLED must be a bool, got {type(enabled).__name__}")
+    if not isinstance(high_conf, (int, float)):
+        raise TypeError(f"BT2_HIGH_CONF_THRESH must be numeric, got {type(high_conf).__name__}")
+    if not isinstance(low_conf, (int, float)):
+        raise TypeError(f"BT2_LOW_CONF_THRESH must be numeric, got {type(low_conf).__name__}")
+    if not isinstance(lost_max_age, int) or isinstance(lost_max_age, bool):
+        raise TypeError(f"BT2_LOST_MAX_AGE must be an int, got {type(lost_max_age).__name__}")
+    if not isinstance(lost_iou_thresh, (int, float)):
+        raise TypeError(f"BT2_LOST_IOU_THRESH must be numeric, got {type(lost_iou_thresh).__name__}")
+
+    if not (0.0 < high_conf <= 1.0):
+        raise ValueError(f"BT2_HIGH_CONF_THRESH must be in (0.0, 1.0], got {high_conf}")
+    if not (0.0 <= low_conf < 1.0):
+        raise ValueError(f"BT2_LOW_CONF_THRESH must be in [0.0, 1.0), got {low_conf}")
+    if low_conf >= high_conf:
+        raise ValueError(
+            f"BT2_LOW_CONF_THRESH ({low_conf}) must be strictly less than "
+            f"BT2_HIGH_CONF_THRESH ({high_conf})"
+        )
+    if lost_max_age < 0:
+        raise ValueError(f"BT2_LOST_MAX_AGE must be >= 0, got {lost_max_age}")
+    if not (0.0 < lost_iou_thresh <= 1.0):
+        raise ValueError(f"BT2_LOST_IOU_THRESH must be in (0.0, 1.0], got {lost_iou_thresh}")
+
+
+# Validate defaults upon load
+validate_bt2_config()
+
 # --- Forward/backward track merge ---
 MERGE_IOU_THRESH = float(env("MERGE_IOU_THRESH", "0.25"))  # Lowered 0.35→0.25: at 0.35, 6 borderline backward tracks became orphans; 0.25 catches more fwd-bwd pairs
 MERGE_MIN_OVERLAP_RATIO = float(env("MERGE_MIN_OVERLAP_RATIO", "0.3"))  # Min co-existing frame fraction

@@ -379,3 +379,169 @@ def cascade_match(
     all_matches = matches_stage1 + matches_stage2
     all_unmatched_tracks = unmatched_conf + unmatched_tent
     return all_matches, all_unmatched_tracks, final_unmatched_dets
+
+
+# ---------------------------------------------------------------------------
+# Combination 1: ByteTrack-inspired confidence-tiered association
+# ---------------------------------------------------------------------------
+
+def bytetrack_two_stage_match(
+    tracks: list,
+    detections: list,
+    confirmed_indices: list[int],
+    tentative_indices: list[int],
+    lost_bank_indices: list[int],
+    iou_thresh: float,
+    lost_iou_thresh: float,
+    high_det_indices: Optional[List[int]] = None,
+    low_det_indices: Optional[List[int]] = None,
+    high_conf_thresh: float = 0.6,
+    low_conf_thresh: float = 0.35,
+    app_cost_fn: Optional[Callable[[List[int], List[int]], np.ndarray]] = None,
+    app_lambda: float = 0.0,
+) -> Tuple[List[Tuple[int, int]], List[int], List[int], List[int]]:
+    """Two-stage confidence-tiered association inspired by ByteTrack.
+
+    Differences from standard ByteTrack:
+      1. Motion Model & Warp: ByteTrack uses a standard linear Kalman filter
+         without GMC or velocity dampening. Our pipeline applies ORB Global Motion
+         Compensation (GMC) and ROCM exponential velocity decay (0.85^t) during coasting.
+      2. Geometry Cost: ByteTrack uses standard IoU or GIoU. Our pipeline uses
+         Height-Modulated IoU (HMIoU) with Soft-BIoU proximity inflation (BoostTrack++).
+      3. Lost-Track Memory & Eligibility: In standard ByteTrack, Pass 2 matches low-confidence
+         detections ONLY against tracks that were tracked in the previous frame (state 'Tracked'),
+         explicitly excluding 'Lost' tracks. In our football-specific variant, we maintain an
+         extended lost bank (tracks coasting between max_age and max_age + bt2_lost_max_age) and
+         permit eligible confirmed lost tracks to be recovered by low-confidence detections,
+         protected by a stricter acceptance gate (lost_iou_thresh=0.5 vs standard iou_thresh=0.3).
+      4. Three-tier Priority Hierarchy: Integrates BoostTrack++ track maturity tiers
+         (confirmed, lost-bank, tentative) with ByteTrack detection confidence tiers.
+         Tentative tracks are NEVER eligible for low-confidence recovery.
+      5. Appearance Integration: Compatible with BoostTrack++ appearance cost (G + λ·A)
+         and post-association appearance veto.
+
+    Pass 1: High-confidence detections (conf >= high_conf_thresh)
+      - Matches confirmed tracks first (gate: 1 - iou_thresh).
+      - Matches lost-bank tracks second (gate: 1 - lost_iou_thresh).
+      - Matches tentative tracks third (gate: 1 - iou_thresh).
+      - Unmatched high-confidence detections can spawn new tracks (track birth).
+
+    Pass 2: Low-confidence recovery (low_conf_thresh <= conf < high_conf_thresh)
+      - Remaining unmatched confirmed and lost-bank tracks are matched against
+        remaining low-confidence detections.
+      - Enforces strict gate: 1 - lost_iou_thresh.
+      - Tentative tracks are NOT eligible.
+      - Unmatched low-confidence detections NEVER spawn new tracks.
+
+    Args:
+        tracks:             All Track objects.
+        detections:         All Detection objects (with .conf attribute or indexed via high/low det lists).
+        confirmed_indices:  Indices into `tracks` of active confirmed tracks (time_since_update <= max_age).
+        tentative_indices:  Indices into `tracks` of tentative tracks (hits < min_hits, time_since_update <= max_age).
+        lost_bank_indices:  Indices into `tracks` of extended lost-bank tracks (max_age < time_since_update <= max_age + bt2_lost_max_age).
+        iou_thresh:         Standard IoU threshold for Pass 1 (e.g. 0.3).
+        lost_iou_thresh:    Stricter IoU threshold for low-confidence recovery / lost-bank matching (e.g. 0.5).
+        high_det_indices:   Optional explicit list of high-confidence detection indices.
+        low_det_indices:    Optional explicit list of low-confidence detection indices.
+        high_conf_thresh:   Threshold to partition detections if high_det_indices is None (default 0.6).
+        low_conf_thresh:    Floor to partition low-confidence detections if low_det_indices is None (default 0.35).
+        app_cost_fn:        Optional appearance cost callback fn(track_indices, det_indices) -> A[M,N].
+        app_lambda:         Appearance cost weight.
+
+    Returns:
+        (matches, unmatched_tracks, unmatched_high_dets, unmatched_low_dets)
+        where:
+          matches:             List of (track_idx, det_idx) across both passes.
+          unmatched_tracks:    Indices of tracks not matched in either pass.
+          unmatched_high_dets: Indices of high-confidence detections unmatched (eligible for birth).
+          unmatched_low_dets:  Indices of low-confidence detections unmatched (discarded, no birth).
+    """
+    # 0. Partition detections if explicit index lists were not supplied
+    if high_det_indices is None:
+        high_det_indices = [
+            j for j, d in enumerate(detections) if getattr(d, "conf", 0.0) >= high_conf_thresh
+        ]
+    if low_det_indices is None:
+        low_det_indices = [
+            j for j, d in enumerate(detections)
+            if low_conf_thresh <= getattr(d, "conf", 0.0) < high_conf_thresh
+        ]
+
+    # Guard: high and low detection pools must be disjoint
+    overlap_dets = set(high_det_indices) & set(low_det_indices)
+    if overlap_dets:
+        raise ValueError(
+            f"high_det_indices and low_det_indices must be disjoint; found overlapping indices: {overlap_dets}"
+        )
+
+    thresh_high = 1.0 - iou_thresh
+    thresh_lost = 1.0 - lost_iou_thresh
+    _app_on = app_cost_fn is not None and app_lambda > 0.0
+
+    def _assign(track_idx: List[int], det_idx: List[int], thresh: float):
+        if not track_idx or not det_idx:
+            return [], list(track_idx), list(det_idx)
+        g = iou_cost(tracks, detections, track_idx, det_idx)
+        if _app_on:
+            a = app_cost_fn(track_idx, det_idx)
+            return hungarian_match(g + app_lambda * a, thresh, gate_matrix=g)
+        return hungarian_match(g, thresh)
+
+    # =========================================================================
+    # PASS 1: High-confidence detection matching
+    # =========================================================================
+    # 1a. Confirmed tracks vs high-confidence detections
+    if confirmed_indices and high_det_indices:
+        m_conf, unm_conf_t, rem_high_1 = _assign(confirmed_indices, high_det_indices, thresh_high)
+        matches_pass1_conf = [(confirmed_indices[r], high_det_indices[c]) for r, c in m_conf]
+        rem_high = [high_det_indices[c] for c in rem_high_1]
+        unm_conf = [confirmed_indices[r] for r in unm_conf_t]
+    else:
+        matches_pass1_conf = []
+        rem_high = list(high_det_indices)
+        unm_conf = list(confirmed_indices)
+
+    # 1b. Lost-bank tracks vs remaining high-confidence detections
+    if lost_bank_indices and rem_high:
+        m_lost_high, unm_lost_t, rem_high_2 = _assign(lost_bank_indices, rem_high, thresh_lost)
+        matches_pass1_lost = [(lost_bank_indices[r], rem_high[c]) for r, c in m_lost_high]
+        rem_high = [rem_high[c] for c in rem_high_2]
+        unm_lost = [lost_bank_indices[r] for r in unm_lost_t]
+    else:
+        matches_pass1_lost = []
+        unm_lost = list(lost_bank_indices)
+
+    # 1c. Tentative tracks vs remaining high-confidence detections
+    if tentative_indices and rem_high:
+        m_tent, unm_tent_t, rem_high_3 = _assign(tentative_indices, rem_high, thresh_high)
+        matches_pass1_tent = [(tentative_indices[r], rem_high[c]) for r, c in m_tent]
+        unmatched_high_dets = [rem_high[c] for c in rem_high_3]
+        unm_tent = [tentative_indices[r] for r in unm_tent_t]
+    else:
+        matches_pass1_tent = []
+        unmatched_high_dets = list(rem_high)
+        unm_tent = list(tentative_indices)
+
+    matches_pass1 = matches_pass1_conf + matches_pass1_lost + matches_pass1_tent
+
+    # =========================================================================
+    # PASS 2: Low-confidence detection recovery
+    # =========================================================================
+    # Candidate tracks for Pass 2: unmatched confirmed + unmatched lost-bank tracks.
+    # Tentative tracks are explicitly excluded from low-conf recovery to prevent false births.
+    eligible_pass2_tracks = unm_conf + unm_lost
+
+    if eligible_pass2_tracks and low_det_indices:
+        m_low, unm_p2_t, rem_low = _assign(eligible_pass2_tracks, low_det_indices, thresh_lost)
+        matches_pass2 = [(eligible_pass2_tracks[r], low_det_indices[c]) for r, c in m_low]
+        unmatched_confirmed_post_p2 = [eligible_pass2_tracks[r] for r in unm_p2_t]
+        unmatched_low_dets = [low_det_indices[c] for c in rem_low]
+    else:
+        matches_pass2 = []
+        unmatched_confirmed_post_p2 = list(eligible_pass2_tracks)
+        unmatched_low_dets = list(low_det_indices)
+
+    all_matches = matches_pass1 + matches_pass2
+    all_unmatched_tracks = unmatched_confirmed_post_p2 + unm_tent
+
+    return all_matches, all_unmatched_tracks, unmatched_high_dets, unmatched_low_dets

@@ -37,6 +37,11 @@ from src.config import (
     STAGE3_APP_MATCH_ENABLED,
     STAGE3_APP_MATCH_LAMBDA,
     STAGE3_APP_MATCH_MIN_AGE,
+    BT2_ENABLED,
+    BT2_HIGH_CONF_THRESH,
+    BT2_LOW_CONF_THRESH,
+    BT2_LOST_MAX_AGE,
+    BT2_LOST_IOU_THRESH,
 )
 from src.exp_det_track.stage_2_nms import load_nms_detections
 from src.exp_det_track.utils import (
@@ -101,6 +106,11 @@ def run(
     iou_thresh: Optional[float] = None,
     gmc_enabled: Optional[bool] = None,
     gmc_downscale: Optional[float] = None,
+    bt2_enabled: Optional[bool] = None,
+    bt2_high_conf: Optional[float] = None,
+    bt2_low_conf: Optional[float] = None,
+    bt2_lost_max_age: Optional[int] = None,
+    bt2_lost_iou_thresh: Optional[float] = None,
 ) -> Path:
 
     # --- Resolve parameters from config defaults ---
@@ -109,6 +119,11 @@ def run(
     _iou_thresh  = iou_thresh  if iou_thresh is not None  else TRACKER_IOU_THRESH
     _gmc_enabled = gmc_enabled if gmc_enabled is not None else ORB_GMC_ENABLED
     _gmc_ds      = gmc_downscale if gmc_downscale is not None else ORB_GMC_DOWNSCALE
+    _bt2_enabled = bt2_enabled if bt2_enabled is not None else BT2_ENABLED
+    _bt2_high_conf = bt2_high_conf if bt2_high_conf is not None else BT2_HIGH_CONF_THRESH
+    _bt2_low_conf = bt2_low_conf if bt2_low_conf is not None else BT2_LOW_CONF_THRESH
+    _bt2_lost_max = bt2_lost_max_age if bt2_lost_max_age is not None else BT2_LOST_MAX_AGE
+    _bt2_lost_iou = bt2_lost_iou_thresh if bt2_lost_iou_thresh is not None else BT2_LOST_IOU_THRESH
 
     video_path_obj = Path(video_path)
     if not video_path_obj.exists():
@@ -127,6 +142,10 @@ def run(
     _log.info(
         "[Stage 3] max_age=%d  min_hits=%d  iou_thresh=%.2f  gmc=%s  gmc_ds=%.1f",
         _max_age, _min_hits, _iou_thresh, _gmc_enabled, _gmc_ds,
+    )
+    _log.info(
+        "[Stage 3] BT2: enabled=%s  high_conf=%.2f  low_conf=%.2f  lost_max_age=%d  lost_iou=%.2f",
+        _bt2_enabled, _bt2_high_conf, _bt2_low_conf, _bt2_lost_max, _bt2_lost_iou,
     )
     _log.info(
         "[Stage 3] §3 veto: REID_INTRACK_VETO_ENABLED=%s  floor=%.4f  min_age=%d",
@@ -183,6 +202,11 @@ def run(
         app_match_enabled=STAGE3_APP_MATCH_ENABLED,
         app_match_lambda=STAGE3_APP_MATCH_LAMBDA,
         app_match_min_age=STAGE3_APP_MATCH_MIN_AGE,
+        bt2_enabled=_bt2_enabled,
+        bt2_high_conf=_bt2_high_conf,
+        bt2_low_conf=_bt2_low_conf,
+        bt2_lost_max_age=_bt2_lost_max,
+        bt2_lost_iou_thresh=_bt2_lost_iou,
     )
 
     # --- Initialise GMC ---
