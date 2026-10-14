@@ -379,3 +379,145 @@ def cascade_match(
     all_matches = matches_stage1 + matches_stage2
     all_unmatched_tracks = unmatched_conf + unmatched_tent
     return all_matches, all_unmatched_tracks, final_unmatched_dets
+
+
+# ---------------------------------------------------------------------------
+# Combination 2: BoT-SORT Two-Stage Association with Appearance Fusion
+# ---------------------------------------------------------------------------
+
+def botsort_match(
+    tracks: list,
+    detections: list,
+    iou_thresh: float,
+    iou_thresh_second: float,
+    high_conf_thresh: float,
+    low_conf_thresh: float,
+    confirmed_indices: list[int],
+    tentative_indices: list[int],
+    app_distance_fn: Optional[Callable[[List[int], List[int]], Tuple[np.ndarray, np.ndarray]]] = None,
+    app_weight: float = 0.0,
+    app_thresh: float = 1.0,
+) -> Tuple[List[Tuple[int, int]], List[int], List[int]]:
+    """Two-stage BoT-SORT association matching.
+
+    Stage 1: Match confirmed tracks against high-confidence detections using an
+             appearance-fused cost matrix:
+                 C = (1 - lambda) * C_motion + lambda * C_app
+             with an appearance gating threshold (C_app <= app_thresh) to reject
+             conflicting appearance even if motion IoU is high.
+    Stage 2: Match remaining unmatched confirmed tracks against low-confidence
+             detections using geometry (IoU) only with a strict threshold
+             (iou_thresh_second), preventing noisy appearance from corrupting tracks.
+    Stage 3: Match remaining high-confidence detections against tentative tracks
+             using motion (IoU).
+
+    Args:
+        tracks:             All Track objects.
+        detections:         All Detection objects for the current frame.
+        iou_thresh:         IoU threshold for Stage 1 & Stage 3 (cost threshold = 1 - iou_thresh).
+        iou_thresh_second:  Strict IoU threshold for Stage 2 low-confidence recovery.
+        high_conf_thresh:   Threshold for high-confidence detections (Pass 1).
+        low_conf_thresh:    Floor threshold for low-confidence detections (Pass 2).
+        confirmed_indices:  Indices of confirmed tracks.
+        tentative_indices:  Indices of tentative tracks.
+        app_distance_fn:    Optional callable `(track_indices, det_indices) -> (app_cost_matrix, valid_mask)`
+                            where app_cost_matrix has distance in [0, 2] and valid_mask indicates
+                            valid descriptors on both sides.
+        app_weight:         Appearance weight lambda in [0.0, 1.0].
+        app_thresh:         Appearance distance gate: if app_distance > app_thresh, match is barred.
+
+    Returns:
+        (matches, unmatched_tracks, unmatched_high_dets)
+        Note: Unmatched low-confidence detections are not returned as spawn candidates.
+    """
+    # 1. Partition detections into high- and low-confidence tiers
+    high_det_indices = [
+        j for j, d in enumerate(detections) if d.conf >= high_conf_thresh
+    ]
+    low_det_indices = [
+        j for j, d in enumerate(detections) if low_conf_thresh <= d.conf < high_conf_thresh
+    ]
+
+    thresh_first = 1.0 - iou_thresh
+    thresh_second = 1.0 - iou_thresh_second
+    use_app = app_distance_fn is not None and app_weight > 0.0
+
+    # -----------------------------------------------------------------------
+    # Stage 1: Confirmed tracks matched to high-confidence detections
+    # -----------------------------------------------------------------------
+    if confirmed_indices and high_det_indices:
+        g1 = iou_cost(tracks, detections, confirmed_indices, high_det_indices)
+        c1 = g1.copy()
+
+        if use_app:
+            app_cost_mat, valid_mask = app_distance_fn(confirmed_indices, high_det_indices)
+            for r in range(g1.shape[0]):
+                for c in range(g1.shape[1]):
+                    if valid_mask[r, c]:
+                        dist = float(app_cost_mat[r, c])
+                        if dist > app_thresh:
+                            # Appearance gate: reject match (insurmountable cost)
+                            c1[r, c] = 1e5
+                        else:
+                            c1[r, c] = (1.0 - app_weight) * g1[r, c] + app_weight * dist
+
+        matches_local, unmatched_conf_local, unmatched_high_dets_local = hungarian_match(
+            c1, thresh_first
+        )
+
+        matches_stage1 = [
+            (confirmed_indices[r], high_det_indices[c])
+            for r, c in matches_local
+        ]
+        unmatched_conf_tracks = [confirmed_indices[r] for r in unmatched_conf_local]
+        remaining_high_dets = [high_det_indices[c] for c in unmatched_high_dets_local]
+    else:
+        matches_stage1 = []
+        unmatched_conf_tracks = list(confirmed_indices)
+        remaining_high_dets = list(high_det_indices)
+
+    # -----------------------------------------------------------------------
+    # Stage 2: Remaining confirmed tracks matched to low-confidence detections
+    # (Pure geometry / IoU only — appearance is noisy on low-conf detections)
+    # -----------------------------------------------------------------------
+    if unmatched_conf_tracks and low_det_indices:
+        g2 = iou_cost(tracks, detections, unmatched_conf_tracks, low_det_indices)
+        matches_local2, unmatched_conf_local2, _ = hungarian_match(
+            g2, thresh_second
+        )
+
+        matches_stage2 = [
+            (unmatched_conf_tracks[r], low_det_indices[c])
+            for r, c in matches_local2
+        ]
+        unmatched_conf_tracks_final = [unmatched_conf_tracks[r] for r in unmatched_conf_local2]
+    else:
+        matches_stage2 = []
+        unmatched_conf_tracks_final = list(unmatched_conf_tracks)
+
+    # -----------------------------------------------------------------------
+    # Stage 3: Tentative tracks matched to remaining high-confidence detections
+    # (Geometry / IoU)
+    # -----------------------------------------------------------------------
+    if tentative_indices and remaining_high_dets:
+        g3 = iou_cost(tracks, detections, tentative_indices, remaining_high_dets)
+        matches_local3, unmatched_tent_local, unmatched_high_dets_final_local = hungarian_match(
+            g3, thresh_first
+        )
+
+        matches_stage3 = [
+            (tentative_indices[r], remaining_high_dets[c])
+            for r, c in matches_local3
+        ]
+        unmatched_tent_final = [tentative_indices[r] for r in unmatched_tent_local]
+        final_unmatched_high_dets = [remaining_high_dets[c] for c in unmatched_high_dets_final_local]
+    else:
+        matches_stage3 = []
+        unmatched_tent_final = list(tentative_indices)
+        final_unmatched_high_dets = list(remaining_high_dets)
+
+    # Combine all matches and all unmatched tracks
+    all_matches = matches_stage1 + matches_stage2 + matches_stage3
+    all_unmatched_tracks = unmatched_conf_tracks_final + unmatched_tent_final
+
+    return all_matches, all_unmatched_tracks, final_unmatched_high_dets

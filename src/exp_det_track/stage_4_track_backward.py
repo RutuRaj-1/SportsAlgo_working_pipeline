@@ -27,6 +27,12 @@ from src.config import (
     REID_EMBED_MODE,
     TRACKER_ORU_ENABLED,
     TRACKER_ORU_MIN_GAP,
+    BOTSORT_ENABLED,
+    BOTSORT_HIGH_CONF_THRESH,
+    BOTSORT_LOW_CONF_THRESH,
+    BOTSORT_APP_WEIGHT,
+    BOTSORT_APP_THRESH,
+    BOTSORT_IOU_THRESH_SECOND,
 )
 from src.exp_det_track.stage_2_nms import load_nms_detections
 from src.exp_det_track.utils import (
@@ -104,6 +110,12 @@ def run(
     iou_thresh: Optional[float] = None,
     gmc_enabled: Optional[bool] = None,
     gmc_downscale: Optional[float] = None,
+    botsort_enabled: Optional[bool] = None,
+    botsort_high_conf: Optional[float] = None,
+    botsort_low_conf: Optional[float] = None,
+    botsort_app_weight: Optional[float] = None,
+    botsort_app_thresh: Optional[float] = None,
+    botsort_iou_thresh_second: Optional[float] = None,
 ) -> Path:
     # --- Resolve parameters from config defaults ---
     _max_age     = max_age     if max_age is not None     else TRACKER_MAX_AGE
@@ -111,6 +123,12 @@ def run(
     _iou_thresh  = iou_thresh  if iou_thresh is not None  else TRACKER_IOU_THRESH
     _gmc_enabled = gmc_enabled if gmc_enabled is not None else ORB_GMC_ENABLED
     _gmc_ds      = gmc_downscale if gmc_downscale is not None else ORB_GMC_DOWNSCALE
+    _botsort_enabled    = botsort_enabled if botsort_enabled is not None else BOTSORT_ENABLED
+    _botsort_high_conf  = botsort_high_conf if botsort_high_conf is not None else BOTSORT_HIGH_CONF_THRESH
+    _botsort_low_conf   = botsort_low_conf if botsort_low_conf is not None else BOTSORT_LOW_CONF_THRESH
+    _botsort_app_weight = botsort_app_weight if botsort_app_weight is not None else BOTSORT_APP_WEIGHT
+    _botsort_app_thresh = botsort_app_thresh if botsort_app_thresh is not None else BOTSORT_APP_THRESH
+    _botsort_iou_second = botsort_iou_thresh_second if botsort_iou_thresh_second is not None else BOTSORT_IOU_THRESH_SECOND
 
     video_path_obj = Path(video_path)
     if not video_path_obj.exists():
@@ -134,6 +152,10 @@ def run(
         _max_age, _min_hits, _iou_thresh, _gmc_enabled, _gmc_ds, TRACK_ID_OFFSET,
     )
     _log.info(
+        "[Stage 4] BoT-SORT: enabled=%s  high_conf=%.2f  low_conf=%.2f  app_weight=%.2f  app_thresh=%.2f  iou_second=%.2f",
+        _botsort_enabled, _botsort_high_conf, _botsort_low_conf, _botsort_app_weight, _botsort_app_thresh, _botsort_iou_second,
+    )
+    _log.info(
         "[Stage 4] §3 veto: REID_INTRACK_VETO_ENABLED=%s  floor=%.4f  min_age=%d",
         REID_INTRACK_VETO_ENABLED, REID_INTRACK_VETO_FLOOR, REID_APP_MIN_TRACK_AGE,
     )
@@ -148,26 +170,36 @@ def run(
     frame_ids = sorted(dets_df["frame_id"].unique())
     _log.info("[Stage 4] Loaded %d NMS detections across %d frames", len(dets_df), len(frame_ids))
 
-    # --- §3 in-tracker appearance veto: load embeddings once at stage start ---
+    # --- Per-detection embeddings: needed by BoT-SORT appearance and §3 in-tracker veto ---
     emb_by_key = None
-    if REID_INTRACK_VETO_ENABLED:
+    _need_emb = REID_INTRACK_VETO_ENABLED or (_botsort_enabled and _botsort_app_weight > 0.0)
+    if _need_emb:
+        _why = "BoT-SORT appearance" if _botsort_enabled else "§3 veto"
         if REID_EMBED_MODE == "sampled":
             emb_path = ckpt_dir / STAGE_5B_FILENAME
-            _log.info("[Stage 4] §3 veto: REID_EMBED_MODE=sampled -> reading Stage-5b embeddings")
+            _log.info("[Stage 4] %s: REID_EMBED_MODE=sampled -> reading Stage-5b embeddings", _why)
         else:
             emb_path = ckpt_dir / STAGE_2B_FILENAME
         if not emb_path.exists():
-            raise FileNotFoundError(
-                f"[Stage 4] §3 veto enabled but embeddings not found: {emb_path}. "
-                f"Run Stage 2b with REID_EMBED_ENABLED=1 first, or disable "
-                f"REID_INTRACK_VETO_ENABLED."
-            )
-        emb_df = pd.read_parquet(emb_path)
-        emb_by_key = load_embeddings(emb_df)
-        del emb_df  # free the DataFrame; only the dict is needed
-        _log.info("[Stage 4] §3 veto: loaded %d embed-valid descriptors", len(emb_by_key))
+            if _botsort_enabled:
+                _log.warning(
+                    "[Stage 4] BoT-SORT enabled with app_weight=%.2f but embeddings file not found: %s. "
+                    "Operating in motion-only fallback mode (PRELIMINARY_MOTION_ONLY).",
+                    _botsort_app_weight, emb_path,
+                )
+            else:
+                raise FileNotFoundError(
+                    f"[Stage 4] §3 veto enabled but embeddings not found: {emb_path}. "
+                    f"Run Stage 2b with REID_EMBED_ENABLED=1 first, or disable "
+                    f"REID_INTRACK_VETO_ENABLED."
+                )
+        else:
+            emb_df = pd.read_parquet(emb_path)
+            emb_by_key = load_embeddings(emb_df)
+            del emb_df  # free the DataFrame; only the dict is needed
+            _log.info("[Stage 4] %s: loaded %d embed-valid descriptors", _why, len(emb_by_key))
     else:
-        _log.info("[Stage 4] §3 in-tracker veto: DISABLED (REID_INTRACK_VETO_ENABLED=False)")
+        _log.info("[Stage 4] Appearance embeddings: DISABLED (no per-det embeddings loaded)")
 
     # --- Initialise tracker with ID offset ---
     # BoostTracker._next_id starts at 1 by default. We override it to
@@ -181,6 +213,12 @@ def run(
         veto_min_age=REID_APP_MIN_TRACK_AGE,
         oru_enabled=TRACKER_ORU_ENABLED,
         oru_min_gap=TRACKER_ORU_MIN_GAP,
+        botsort_enabled=_botsort_enabled,
+        botsort_high_conf=_botsort_high_conf,
+        botsort_low_conf=_botsort_low_conf,
+        botsort_app_weight=_botsort_app_weight,
+        botsort_app_thresh=_botsort_app_thresh,
+        botsort_iou_thresh_second=_botsort_iou_second,
     )
     # Override the internal ID counter — this is the ONLY change vs stage 3
     tracker._next_id = TRACK_ID_OFFSET + 1   # first ID = 100001

@@ -244,6 +244,62 @@ BIRTH_MIN_CONF      = float(env("BIRTH_MIN_CONF", "0.0"))            # suppress 
 BIRTH_MIN_H         = float(env("BIRTH_MIN_H", "0.0"))              # suppress birth if box height(px) < this (0 = inactive)
 BIRTH_EDGE_MARGIN   = float(env("BIRTH_EDGE_MARGIN", "0.0"))        # suppress birth if box within this many px of a frame edge (0 = inactive)
 
+# --- Combination 2: BoT-SORT + Swin6 Re-ID Appearance + Global Motion Compensation ---
+# Master gate: OFF (BOTSORT_ENABLED=False) by default preserves byte-identical baseline behavior.
+BOTSORT_ENABLED             = env_bool("BOTSORT_ENABLED", False)
+BOTSORT_HIGH_CONF_THRESH    = float(env("BOTSORT_HIGH_CONF_THRESH", "0.6"))     # Pass 1 high-confidence detection threshold
+BOTSORT_LOW_CONF_THRESH     = float(env("BOTSORT_LOW_CONF_THRESH", "0.35"))     # Pass 2 low-confidence detection floor
+BOTSORT_APP_WEIGHT          = float(env("BOTSORT_APP_WEIGHT", "0.2"))           # Appearance cost weight lambda: (1-lambda)*motion + lambda*app
+BOTSORT_APP_THRESH          = float(env("BOTSORT_APP_THRESH", "0.25"))          # Appearance rejection gate distance: reject match if app_cost > thresh (cos < 1-thresh)
+BOTSORT_IOU_THRESH_SECOND   = float(env("BOTSORT_IOU_THRESH_SECOND", "0.5"))     # Strict IoU cost threshold for Stage 2 low-confidence recovery
+
+
+def validate_botsort_config(
+    enabled: bool = BOTSORT_ENABLED,
+    high_conf: float = BOTSORT_HIGH_CONF_THRESH,
+    low_conf: float = BOTSORT_LOW_CONF_THRESH,
+    app_weight: float = BOTSORT_APP_WEIGHT,
+    app_thresh: float = BOTSORT_APP_THRESH,
+    iou_thresh_second: float = BOTSORT_IOU_THRESH_SECOND,
+) -> None:
+    """Validate BoT-SORT configuration parameters and relationships.
+
+    Rejects invalid threshold ranges and relationships with ValueError or TypeError
+    rather than silently accepting corrupted values.
+    """
+    if not isinstance(enabled, bool):
+        raise TypeError(f"BOTSORT_ENABLED must be a bool, got {type(enabled).__name__}")
+    if not isinstance(high_conf, (int, float)):
+        raise TypeError(f"BOTSORT_HIGH_CONF_THRESH must be numeric, got {type(high_conf).__name__}")
+    if not isinstance(low_conf, (int, float)):
+        raise TypeError(f"BOTSORT_LOW_CONF_THRESH must be numeric, got {type(low_conf).__name__}")
+    if not isinstance(app_weight, (int, float)):
+        raise TypeError(f"BOTSORT_APP_WEIGHT must be numeric, got {type(app_weight).__name__}")
+    if not isinstance(app_thresh, (int, float)):
+        raise TypeError(f"BOTSORT_APP_THRESH must be numeric, got {type(app_thresh).__name__}")
+    if not isinstance(iou_thresh_second, (int, float)):
+        raise TypeError(f"BOTSORT_IOU_THRESH_SECOND must be numeric, got {type(iou_thresh_second).__name__}")
+
+    if not (0.0 < high_conf <= 1.0):
+        raise ValueError(f"BOTSORT_HIGH_CONF_THRESH must be in (0.0, 1.0], got {high_conf}")
+    if not (0.0 <= low_conf < 1.0):
+        raise ValueError(f"BOTSORT_LOW_CONF_THRESH must be in [0.0, 1.0), got {low_conf}")
+    if low_conf >= high_conf:
+        raise ValueError(
+            f"BOTSORT_LOW_CONF_THRESH ({low_conf}) must be strictly less than "
+            f"BOTSORT_HIGH_CONF_THRESH ({high_conf})"
+        )
+    if not (0.0 <= app_weight <= 1.0):
+        raise ValueError(f"BOTSORT_APP_WEIGHT must be in [0.0, 1.0], got {app_weight}")
+    if not (0.0 <= app_thresh <= 1.0):
+        raise ValueError(f"BOTSORT_APP_THRESH must be in [0.0, 1.0], got {app_thresh}")
+    if not (0.0 < iou_thresh_second <= 1.0):
+        raise ValueError(f"BOTSORT_IOU_THRESH_SECOND must be in (0.0, 1.0], got {iou_thresh_second}")
+
+
+# Validate defaults upon module import
+validate_botsort_config()
+
 # --- Forward/backward track merge ---
 MERGE_IOU_THRESH = float(env("MERGE_IOU_THRESH", "0.25"))  # Lowered 0.35→0.25: at 0.35, 6 borderline backward tracks became orphans; 0.25 catches more fwd-bwd pairs
 MERGE_MIN_OVERLAP_RATIO = float(env("MERGE_MIN_OVERLAP_RATIO", "0.3"))  # Min co-existing frame fraction

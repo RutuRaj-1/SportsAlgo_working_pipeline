@@ -40,7 +40,7 @@ from .kalman_filter import (
     xyxy_to_cxcyarh,
     cxcyarh_to_xyxy,
 )
-from .matching import cascade_match
+from .matching import cascade_match, botsort_match
 from .gmc import warp_predicted_boxes
 from src.exp_det_track.postprocess.reid_appearance import (
     TrackAppearance,
@@ -325,6 +325,12 @@ class BoostTracker:
         app_match_enabled: bool = False,
         app_match_lambda: float = 0.0,
         app_match_min_age: int = 10,
+        botsort_enabled: bool = False,
+        botsort_high_conf: float = 0.6,
+        botsort_low_conf: float = 0.35,
+        botsort_app_weight: float = 0.2,
+        botsort_app_thresh: float = 0.25,
+        botsort_iou_thresh_second: float = 0.5,
     ) -> None:
         """
         Args:
@@ -343,6 +349,7 @@ class BoostTracker:
                           the Kalman velocity estimate using both the last-seen and new observations.
             oru_min_gap:  Minimum coast gap (frames) before ORU fires (default 2). 1-frame misses
                           don't benefit significantly from ORU.
+            botsort_enabled: Enable BoT-SORT two-stage association with Swin6 appearance fusion.
         """
         self.max_age = max_age
         self.min_hits = min_hits
@@ -374,6 +381,14 @@ class BoostTracker:
         self.app_match_enabled = app_match_enabled
         self.app_match_lambda = app_match_lambda
         self.app_match_min_age = app_match_min_age
+
+        # Combination 2: BoT-SORT two-stage association with Swin6 appearance fusion
+        self.botsort_enabled = botsort_enabled
+        self.botsort_high_conf = botsort_high_conf
+        self.botsort_low_conf = botsort_low_conf
+        self.botsort_app_weight = botsort_app_weight
+        self.botsort_app_thresh = botsort_app_thresh
+        self.botsort_iou_thresh_second = botsort_iou_thresh_second
 
     @property
     def tracks(self) -> List[Track]:
@@ -426,8 +441,8 @@ class BoostTracker:
             # No tracks yet — still call gmc.apply to advance its frame state
             gmc.apply(frame_bgr)
 
-        # --- Step 3: Cascade matching ---
-        # Fix 1: Use is_previously_confirmed() instead of is_confirmed() for cascade pool assignment.
+        # --- Step 3: Association matching ---
+        # Confirmed and tentative track pools
         confirmed_idx = [
             i for i, t in enumerate(self._tracks)
             if t.is_previously_confirmed(self.min_hits) and not t.is_dead(self.max_age)
@@ -437,21 +452,39 @@ class BoostTracker:
             if not t.is_previously_confirmed(self.min_hits) and not t.is_dead(self.max_age)
         ]
 
-        # §9.3: appearance-cost callback for the assignment (geometry still gates acceptance). Built only
-        # when enabled; reuses the SAME appearance math as the §3 veto (aggregate_track_parts +
-        # masked_cosine_with_unmasked_fallback). A[i,j] = 1-cos for mature, non-abstaining pairs, else 0.
-        app_cost_fn = self._build_app_cost_fn(detections) if (
-            self.app_match_enabled and self.app_match_lambda > 0.0) else None
+        if self.botsort_enabled:
+            # Combination 2: BoT-SORT Two-Stage Association with Appearance Fusion and Gating
+            app_dist_fn = self._build_botsort_app_distance_fn(detections) if self.botsort_app_weight > 0.0 else None
+            matches, unmatched_tracks, unmatched_dets = botsort_match(
+                tracks=self._tracks,
+                detections=detections,
+                iou_thresh=self.iou_thresh,
+                iou_thresh_second=self.botsort_iou_thresh_second,
+                high_conf_thresh=self.botsort_high_conf,
+                low_conf_thresh=self.botsort_low_conf,
+                confirmed_indices=confirmed_idx,
+                tentative_indices=tentative_idx,
+                app_distance_fn=app_dist_fn,
+                app_weight=self.botsort_app_weight,
+                app_thresh=self.botsort_app_thresh,
+            )
+        else:
+            # Baseline: Two-stage cascade matching
+            # §9.3: appearance-cost callback for the assignment (geometry still gates acceptance). Built only
+            # when enabled; reuses the SAME appearance math as the §3 veto (aggregate_track_parts +
+            # masked_cosine_with_unmasked_fallback). A[i,j] = 1-cos for mature, non-abstaining pairs, else 0.
+            app_cost_fn = self._build_app_cost_fn(detections) if (
+                self.app_match_enabled and self.app_match_lambda > 0.0) else None
 
-        matches, unmatched_tracks, unmatched_dets = cascade_match(
-            tracks=self._tracks,
-            detections=detections,
-            iou_thresh=self.iou_thresh,
-            confirmed_indices=confirmed_idx,
-            tentative_indices=tentative_idx,
-            app_cost_fn=app_cost_fn,
-            app_lambda=self.app_match_lambda,
-        )
+            matches, unmatched_tracks, unmatched_dets = cascade_match(
+                tracks=self._tracks,
+                detections=detections,
+                iou_thresh=self.iou_thresh,
+                confirmed_indices=confirmed_idx,
+                tentative_indices=tentative_idx,
+                app_cost_fn=app_cost_fn,
+                app_lambda=self.app_match_lambda,
+            )
 
         # --- Step 3.5: §3 in-tracker appearance VETO (post-cascade, pre-update) ---
         # Veto matches where the detection's appearance is confidently different from
@@ -576,6 +609,49 @@ class BoostTracker:
             return A
 
         return app_cost_fn
+
+    def _build_botsort_app_distance_fn(self, detections: List[Detection]):
+        """Build appearance distance matrix and validity mask for BoT-SORT Stage 1 matching."""
+        det_app_cache: dict = {}
+
+        def _det_app(j: int):
+            if j not in det_app_cache:
+                d = detections[j]
+                if d.parts is None or d.vis is None:
+                    det_app_cache[j] = None
+                else:
+                    det_app_cache[j] = aggregate_track_parts(d.parts[None, :, :], d.vis[None, :])
+            return det_app_cache[j]
+
+        def botsort_app_distance_fn(track_indices: List[int], det_indices: List[int]) -> Tuple[np.ndarray, np.ndarray]:
+            M = len(track_indices)
+            N = len(det_indices)
+            dist_mat = np.zeros((M, N), dtype=np.float32)
+            valid_mask = np.zeros((M, N), dtype=bool)
+
+            for m, ti in enumerate(track_indices):
+                trk = self._tracks[ti]
+                trk_app = trk.running_appearance
+                if trk_app is None:
+                    continue
+
+                for n, dj in enumerate(det_indices):
+                    da = _det_app(dj)
+                    if da is None:
+                        continue
+
+                    cos, mode = masked_cosine_with_unmasked_fallback(trk_app, da)
+                    if mode == "abstain" or np.isnan(cos) or np.isinf(cos):
+                        continue
+
+                    # Safe clamp to [-1.0, 1.0]
+                    cos_clamped = max(-1.0, min(1.0, float(cos)))
+                    dist_mat[m, n] = 1.0 - cos_clamped
+                    valid_mask[m, n] = True
+
+            return dist_mat, valid_mask
+
+        return botsort_app_distance_fn
 
     def _birth_allowed(self, det: Detection) -> bool:
         """§9.4 birth gate: may this unmatched detection spawn a NEW track?
