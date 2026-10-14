@@ -46,6 +46,14 @@ from src.config import (
     AFLINK_GEOM_REQUIRE_APP,
     LEVER_LOG_ENABLED,
     LEVER_LOG_FILENAME,
+    SWIN6_RELINK_ENABLED,
+    SWIN6_RELINK_MAX_GAP,
+    SWIN6_RELINK_MAX_SPEED,
+    SWIN6_RELINK_SIM_THRESH,
+    SWIN6_RELINK_MIN_APP_COUNT,
+    SWIN6_RELINK_W_APP,
+    SWIN6_RELINK_W_SPATIAL,
+    SWIN6_RELINK_W_TEMPORAL,
 )
 from src.exp_det_track.utils import (
     pipeline_logger,
@@ -54,6 +62,7 @@ from src.exp_det_track.utils import (
 )
 from src.exp_det_track.postprocess.aflink import run_aflink, run_aflink_appearance_lead
 from src.exp_det_track.postprocess.multicut import run_multicut_merge
+from src.exp_det_track.postprocess.swin6_relink import swin6_offline_relink
 from src.exp_det_track.postprocess.reid_appearance import (
     build_track_appearance,
     load_embeddings,
@@ -89,8 +98,10 @@ def run(
     max_gap: Optional[int] = None,
     max_dist_px: Optional[float] = None,
     score_thresh: Optional[float] = None,
+    swin6_relink_enabled: Optional[bool] = None,
 ) -> Path:
     # --- Resolve parameters (CLI args > config defaults) ---
+    _swin6_relink = swin6_relink_enabled if swin6_relink_enabled is not None else SWIN6_RELINK_ENABLED
     _enabled     = aflink_enabled if aflink_enabled is not None else AFLINK_ENABLED
     _max_gap     = max_gap        if max_gap        is not None else AFLINK_MAX_GAP_FRAMES
     _max_dist    = max_dist_px    if max_dist_px    is not None else float(AFLINK_MAX_DIST_PX)
@@ -123,10 +134,10 @@ def run(
             "Run stage_5_merge_tracks.py first."
         )
 
-    _log.info("[Stage 6] Starting AFLink offline tracklet stitching.")
+    _log.info("[Stage 6] Starting Stage 6 offline tracklet association pass.")
     _log.info(
-        "[Stage 6] Config: AFLINK_ENABLED=%s  max_gap=%d  max_dist_px=%.1f  score_thresh=%.2f",
-        _enabled, _max_gap, _max_dist, _score,
+        "[Stage 6] Config: SWIN6_RELINK_ENABLED=%s  AFLINK_ENABLED=%s  max_gap=%d  max_dist_px=%.1f  score_thresh=%.2f",
+        _swin6_relink, _enabled, _max_gap, _max_dist, _score,
     )
     _log.info(
         "[Stage 6] Config: NEG_GRAPH_ENABLED=%s  NEG_GRAPH_MIN_OVERLAP=%d (§4a veto)",
@@ -157,9 +168,37 @@ def run(
         len(in_df), n_input_tracks,
     )
 
-    if not _enabled:
+    if _swin6_relink:
+        _log.info("[Stage 6] Combination 3: Swin6 offline tracklet re-linking ENABLED.")
+        emb_by_key = None
+        crop_gate_by_key = None
+        emb_path = ckpt_dir / (STAGE_5B_FILENAME if REID_EMBED_MODE == "sampled" else STAGE_2B_FILENAME)
+        if emb_path.exists():
+            emb_df = pd.read_parquet(emb_path)
+            emb_by_key = load_embeddings(emb_df)
+            if REID_CROP_GATE_ENABLED:
+                crop_gate_by_key = load_crop_gate(emb_df)
+            _log.info("[Stage 6][SWIN6-RELINK] Loaded %d embeddings from %s", len(emb_by_key), emb_path.name)
+        else:
+            _log.warning("[Stage 6][SWIN6-RELINK] Embeddings not found at %s. Running without appearance evidence.", emb_path)
+
+        out_df, stats = swin6_offline_relink(
+            df=in_df,
+            emb_by_key=emb_by_key,
+            enabled=True,
+            max_gap=SWIN6_RELINK_MAX_GAP,
+            max_speed=SWIN6_RELINK_MAX_SPEED,
+            sim_thresh=SWIN6_RELINK_SIM_THRESH,
+            min_app_count=SWIN6_RELINK_MIN_APP_COUNT,
+            w_app=SWIN6_RELINK_W_APP,
+            w_spatial=SWIN6_RELINK_W_SPATIAL,
+            w_temporal=SWIN6_RELINK_W_TEMPORAL,
+            crop_gate=crop_gate_by_key,
+            log=_log,
+        )
+    elif not _enabled:
         _log.warning(
-            "[WARNING] AFLINK_ENABLED=false — stitching skipped. "
+            "[WARNING] AFLINK_ENABLED=false and SWIN6_RELINK_ENABLED=false — stitching skipped. "
             "Copying stage 5 output unchanged to stage 6 path."
         )
         out_df = in_df.copy()

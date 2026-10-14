@@ -27,6 +27,14 @@ from src.config import (
     REID_EMBED_MODE,
     TRACKER_ORU_ENABLED,
     TRACKER_ORU_MIN_GAP,
+    OCSORT_ENABLED,
+    OCSORT_MAX_AGE,
+    OCSORT_MIN_HITS,
+    OCSORT_IOU_THRESH,
+    OCSORT_DELTA_T,
+    OCSORT_INERTIA,
+    OCSORT_USE_OCR,
+    OCSORT_OCR_IOU_THRESH,
 )
 from src.exp_det_track.stage_2_nms import load_nms_detections
 from src.exp_det_track.utils import (
@@ -104,11 +112,27 @@ def run(
     iou_thresh: Optional[float] = None,
     gmc_enabled: Optional[bool] = None,
     gmc_downscale: Optional[float] = None,
+    ocsort_enabled: Optional[bool] = None,
+    ocsort_delta_t: Optional[int] = None,
+    ocsort_inertia: Optional[float] = None,
+    ocsort_use_ocr: Optional[bool] = None,
+    ocsort_ocr_iou_thresh: Optional[float] = None,
 ) -> Path:
     # --- Resolve parameters from config defaults ---
-    _max_age     = max_age     if max_age is not None     else TRACKER_MAX_AGE
-    _min_hits    = min_hits    if min_hits is not None    else TRACKER_MIN_HITS
-    _iou_thresh  = iou_thresh  if iou_thresh is not None  else TRACKER_IOU_THRESH
+    _ocsort_enabled = ocsort_enabled if ocsort_enabled is not None else OCSORT_ENABLED
+    _ocsort_delta_t = ocsort_delta_t if ocsort_delta_t is not None else OCSORT_DELTA_T
+    _ocsort_inertia = ocsort_inertia if ocsort_inertia is not None else OCSORT_INERTIA
+    _ocsort_use_ocr = ocsort_use_ocr if ocsort_use_ocr is not None else OCSORT_USE_OCR
+    _ocsort_ocr_iou = ocsort_ocr_iou_thresh if ocsort_ocr_iou_thresh is not None else OCSORT_OCR_IOU_THRESH
+
+    if _ocsort_enabled:
+        _max_age     = max_age     if max_age is not None     else OCSORT_MAX_AGE
+        _min_hits    = min_hits    if min_hits is not None    else OCSORT_MIN_HITS
+        _iou_thresh  = iou_thresh  if iou_thresh is not None  else OCSORT_IOU_THRESH
+    else:
+        _max_age     = max_age     if max_age is not None     else TRACKER_MAX_AGE
+        _min_hits    = min_hits    if min_hits is not None    else TRACKER_MIN_HITS
+        _iou_thresh  = iou_thresh  if iou_thresh is not None  else TRACKER_IOU_THRESH
     _gmc_enabled = gmc_enabled if gmc_enabled is not None else ORB_GMC_ENABLED
     _gmc_ds      = gmc_downscale if gmc_downscale is not None else ORB_GMC_DOWNSCALE
 
@@ -181,6 +205,11 @@ def run(
         veto_min_age=REID_APP_MIN_TRACK_AGE,
         oru_enabled=TRACKER_ORU_ENABLED,
         oru_min_gap=TRACKER_ORU_MIN_GAP,
+        ocsort_enabled=_ocsort_enabled,
+        ocsort_delta_t=_ocsort_delta_t,
+        ocsort_inertia=_ocsort_inertia,
+        ocsort_use_ocr=_ocsort_use_ocr,
+        ocsort_ocr_iou_thresh=_ocsort_ocr_iou,
     )
     # Override the internal ID counter — this is the ONLY change vs stage 3
     tracker._next_id = TRACK_ID_OFFSET + 1   # first ID = 100001
