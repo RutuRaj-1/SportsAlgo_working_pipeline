@@ -452,6 +452,10 @@ REID_BPBREID_OCCDUKE8_PATH = env("REID_BPBREID_OCCDUKE8_PATH", "models/reid/bpbr
 # candidate (ImageNet/timm swin + in-domain football, no occ-duke init) — verified in Part C.4.
 REID_BPBREID_SWIN6_FROM_TEST1_PATH = env("REID_BPBREID_SWIN6_FROM_TEST1_PATH", "models/reid/swin6_from_test1_542081001.pth.tar")
 REID_BPBREID_SWIN6_FROM_TEST2_PATH = env("REID_BPBREID_SWIN6_FROM_TEST2_PATH", "models/reid/swin6_from_test2_390549449.pth.tar")
+REID_BPBREID_SWIN6_CANDIDATE_PATH = env("REID_BPBREID_SWIN6_CANDIDATE_PATH", "models/reid/swin6_from_test2_220294995.pth.tar")
+REID_BPBREID_SWIN6_CANDIDATE_SIZE = int(env("REID_BPBREID_SWIN6_CANDIDATE_SIZE", "1064198809"))
+REID_BPBREID_SWIN6_CANDIDATE_SHA256 = env("REID_BPBREID_SWIN6_CANDIDATE_SHA256", "ed8820feda35323a45b06dc905d210e1a6e048075b0206217d987465633902b0")
+REID_BPBREID_SWIN6_CANDIDATE_SHA256_HEAD = env("REID_BPBREID_SWIN6_CANDIDATE_SHA256_HEAD", "ed8820feda35323a")
 REID_INPUT_H            = int(env("REID_INPUT_H", "384"))
 REID_INPUT_W            = int(env("REID_INPUT_W", "128"))
 # --- C1 aspect arm (2026-07-16 DISPATCH, 1d) — crop resize geometry -------------------------------
@@ -818,6 +822,15 @@ REID_WEIGHT_REGISTRY = {
         "path": REID_BPBREID_SWIN6_FROM_TEST2_PATH, "size": 1064155593, "sha256_head": "cd35ec475d54ea68",
         "md5": None, "url": None, "gdrive_id": None,
     },
+    "bpbreid_swin6_candidate": {
+        "path": REID_BPBREID_SWIN6_CANDIDATE_PATH,
+        "size": REID_BPBREID_SWIN6_CANDIDATE_SIZE,
+        "sha256_head": REID_BPBREID_SWIN6_CANDIDATE_SHA256_HEAD,
+        "sha256_full": REID_BPBREID_SWIN6_CANDIDATE_SHA256,
+        "md5": None,
+        "url": None,
+        "gdrive_id": None,
+    },
 }
 # REID_BACKEND -> player-model weight key. HRNet-W32 backbone is required for the HRNet arms
 # (prtreid/duke5/occduke8) but NOT for the Swin-B arms (see REID_SWIN_BACKENDS below).
@@ -827,11 +840,12 @@ REID_BACKEND_WEIGHT = {
     "bpbreid_occduke8": "bpbreid_occduke8",
     "bpbreid_swin6_from_test1": "bpbreid_swin6_from_test1",
     "bpbreid_swin6_from_test2": "bpbreid_swin6_from_test2",
+    "bpbreid_swin6_candidate":  "bpbreid_swin6_candidate",
 }
 # Swin-B backbone arms — these DO NOT use the HRNet weight and register a timm Swin backbone in
 # prtreid's factory at load (src/exp_det_track/reid_swin_backbone.py). Stage-2b uses this set to
 # skip the HRNet integrity check for these backends.
-REID_SWIN_BACKENDS = {"bpbreid_swin6_from_test1", "bpbreid_swin6_from_test2"}
+REID_SWIN_BACKENDS = {"bpbreid_swin6_from_test1", "bpbreid_swin6_from_test2", "bpbreid_swin6_candidate"}
 
 # --- Negative graph (§5) — shared mutual-exclusion structure ---
 # Two confirmed tracks co-existing > NEG_GRAPH_MIN_OVERLAP frames cannot share an

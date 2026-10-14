@@ -22,6 +22,8 @@ htmlcov/
 ####################################
 venv/
 .venv/
+.venv*/
+.venv_*/
 env/
 .env/
 conda/
