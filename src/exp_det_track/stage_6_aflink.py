@@ -54,6 +54,16 @@ from src.config import (
     SWIN6_RELINK_W_APP,
     SWIN6_RELINK_W_SPATIAL,
     SWIN6_RELINK_W_TEMPORAL,
+    SWIN6_QUALITY_GATED_ENABLED,
+    SWIN6_QUALITY_MIN_THRESH,
+    SWIN6_QUALITY_FLOOR,
+    SWIN6_QUALITY_W_PART,
+    SWIN6_QUALITY_W_SCALE,
+    SWIN6_QUALITY_W_CONF,
+    SWIN6_QUALITY_W_VOL,
+    SWIN6_QUALITY_H_MIN_THRESH,
+    SWIN6_QUALITY_H_TARGET,
+    SWIN6_QUALITY_VOL_SAT,
 )
 from src.exp_det_track.utils import (
     pipeline_logger,
@@ -99,9 +109,16 @@ def run(
     max_dist_px: Optional[float] = None,
     score_thresh: Optional[float] = None,
     swin6_relink_enabled: Optional[bool] = None,
+    quality_gated: Optional[bool] = None,
+    quality_min_thresh: Optional[float] = None,
+    quality_floor: Optional[float] = None,
+    diagnostics_out: Optional[List[Any]] = None,
 ) -> Path:
     # --- Resolve parameters (CLI args > config defaults) ---
     _swin6_relink = swin6_relink_enabled if swin6_relink_enabled is not None else SWIN6_RELINK_ENABLED
+    _quality_gated = quality_gated if quality_gated is not None else SWIN6_QUALITY_GATED_ENABLED
+    _q_min_thresh = quality_min_thresh if quality_min_thresh is not None else SWIN6_QUALITY_MIN_THRESH
+    _q_floor = quality_floor if quality_floor is not None else SWIN6_QUALITY_FLOOR
     _enabled     = aflink_enabled if aflink_enabled is not None else AFLINK_ENABLED
     _max_gap     = max_gap        if max_gap        is not None else AFLINK_MAX_GAP_FRAMES
     _max_dist    = max_dist_px    if max_dist_px    is not None else float(AFLINK_MAX_DIST_PX)
@@ -194,6 +211,17 @@ def run(
             w_spatial=SWIN6_RELINK_W_SPATIAL,
             w_temporal=SWIN6_RELINK_W_TEMPORAL,
             crop_gate=crop_gate_by_key,
+            quality_gated=_quality_gated,
+            quality_min_thresh=_q_min_thresh,
+            quality_floor=_q_floor,
+            quality_w_part=SWIN6_QUALITY_W_PART,
+            quality_w_scale=SWIN6_QUALITY_W_SCALE,
+            quality_w_conf=SWIN6_QUALITY_W_CONF,
+            quality_w_vol=SWIN6_QUALITY_W_VOL,
+            quality_h_min_thresh=SWIN6_QUALITY_H_MIN_THRESH,
+            quality_h_target=SWIN6_QUALITY_H_TARGET,
+            quality_vol_sat=SWIN6_QUALITY_VOL_SAT,
+            diagnostics_out=diagnostics_out,
             log=_log,
         )
     elif not _enabled:

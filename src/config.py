@@ -265,6 +265,47 @@ SWIN6_RELINK_W_APP: float        = float(env("SWIN6_RELINK_W_APP", "0.6"))
 SWIN6_RELINK_W_SPATIAL: float    = float(env("SWIN6_RELINK_W_SPATIAL", "0.25"))
 SWIN6_RELINK_W_TEMPORAL: float   = float(env("SWIN6_RELINK_W_TEMPORAL", "0.15"))
 
+# --- Combination 13: Quality-Gated Part-Aware Swin6 Re-ID (C13) ---
+SWIN6_QUALITY_GATED_ENABLED: bool   = env_bool("SWIN6_QUALITY_GATED_ENABLED", False)
+SWIN6_QUALITY_MIN_THRESH: float     = float(env("SWIN6_QUALITY_MIN_THRESH", "0.0"))
+SWIN6_QUALITY_FLOOR: float          = float(env("SWIN6_QUALITY_FLOOR", "0.0"))
+SWIN6_QUALITY_W_PART: float         = float(env("SWIN6_QUALITY_W_PART", "0.50"))
+SWIN6_QUALITY_W_SCALE: float        = float(env("SWIN6_QUALITY_W_SCALE", "0.20"))
+SWIN6_QUALITY_W_CONF: float         = float(env("SWIN6_QUALITY_W_CONF", "0.15"))
+SWIN6_QUALITY_W_VOL: float          = float(env("SWIN6_QUALITY_W_VOL", "0.15"))
+SWIN6_QUALITY_H_MIN_THRESH: float   = float(env("SWIN6_QUALITY_H_MIN_THRESH", "96.0"))
+SWIN6_QUALITY_H_TARGET: float       = float(env("SWIN6_QUALITY_H_TARGET", "180.0"))
+SWIN6_QUALITY_VOL_SAT: int          = int(env("SWIN6_QUALITY_VOL_SAT", "20"))
+
+
+def validate_swin6_quality_config(
+    enabled: bool = SWIN6_QUALITY_GATED_ENABLED,
+    min_thresh: float = SWIN6_QUALITY_MIN_THRESH,
+    floor: float = SWIN6_QUALITY_FLOOR,
+    w_part: float = SWIN6_QUALITY_W_PART,
+    w_scale: float = SWIN6_QUALITY_W_SCALE,
+    w_conf: float = SWIN6_QUALITY_W_CONF,
+    w_vol: float = SWIN6_QUALITY_W_VOL,
+    h_min_thresh: float = SWIN6_QUALITY_H_MIN_THRESH,
+    h_target: float = SWIN6_QUALITY_H_TARGET,
+    vol_sat: int = SWIN6_QUALITY_VOL_SAT,
+) -> None:
+    """Validate C13 Quality-Gated Swin6 Re-ID configuration parameters."""
+    if not isinstance(enabled, bool):
+        raise TypeError(f"SWIN6_QUALITY_GATED_ENABLED must be bool, got {type(enabled).__name__}")
+    if not isinstance(min_thresh, (int, float)) or not (0.0 <= min_thresh <= 1.0):
+        raise ValueError(f"SWIN6_QUALITY_MIN_THRESH must be float in [0, 1], got {min_thresh}")
+    if not isinstance(floor, (int, float)) or not (0.0 <= floor <= 1.0):
+        raise ValueError(f"SWIN6_QUALITY_FLOOR must be float in [0, 1], got {floor}")
+    for name, val in [("w_part", w_part), ("w_scale", w_scale), ("w_conf", w_conf), ("w_vol", w_vol)]:
+        if not isinstance(val, (int, float)) or val < 0.0:
+            raise ValueError(f"Weight {name} must be non-negative float, got {val}")
+    if h_target <= h_min_thresh:
+        raise ValueError(f"SWIN6_QUALITY_H_TARGET ({h_target}) must exceed H_MIN_THRESH ({h_min_thresh})")
+    if not isinstance(vol_sat, int) or isinstance(vol_sat, bool) or vol_sat < 1:
+        raise ValueError(f"SWIN6_QUALITY_VOL_SAT must be positive int, got {vol_sat}")
+
+
 
 def validate_ocsort_config(
     enabled: bool = OCSORT_ENABLED,
