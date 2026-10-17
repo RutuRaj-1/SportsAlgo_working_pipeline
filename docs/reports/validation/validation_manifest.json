@@ -1,0 +1,261 @@
+{
+  "audit_id": "four-experiments-validation-2026-10-15",
+  "audit_branch": "audit/four-experiments-validation",
+  "audit_branch_parent_commit": "0ffbede5ff4cc29e11f8dab2b6b095edac45af59",
+  "audit_branch_parent_tag": "mot-baseline-v1",
+  "audit_timestamp": "2026-10-15T11:30:00+05:30",
+  "auditor_model": "Claude Sonnet 4.6 (Thinking)",
+  "current_worktree_branch": "exp/04-quality-gated-reid",
+  "current_worktree_head": "0761b1140f58da92d2ca61d3c9e6ecdd3dbd9728",
+  "working_tree_state_at_audit_start": "CLEAN_except_untracked_docs/reports/branch4_c13_final_validation.md",
+
+  "frozen_baseline": {
+    "tag": "mot-baseline-v1",
+    "commit": "0ffbede5ff4cc29e11f8dab2b6b095edac45af59",
+    "tag_object_sha": "bd617dcff8fbbba5937a0d47b4ad22ee9836bbf8",
+    "stage9_path": "output/test_run/stage_9_final.parquet",
+    "stage9_sha256": "1305c6775c92185f65d14cbc692bb8ff6bd12401bcb45dc9e6d09b477866bbdf",
+    "stage9_size_bytes": 506606,
+    "video_sha256": "1ebf52fe617a591616f090b355fe745934a1c3eeafdf53edb5be32e0085ac335",
+    "video_path": "test_video.mp4",
+    "video_size_bytes": 9637632,
+    "independently_computed_total_rows": 16678,
+    "independently_computed_tracks": 119,
+    "independently_computed_synth_rows": 2223,
+    "independently_computed_mean_total_tl": 140.15,
+    "independently_computed_median_total_tl": 86.0
+  },
+
+  "branches": {
+    "exp/01-bytetrack-memory": {
+      "HEAD": "25639bc",
+      "unique_commits_above_baseline": ["25639bc", "6b8746b", "e12d0d8"],
+      "key_changed_files": [
+        "src/exp_det_track/tracker/matching.py",
+        "src/exp_det_track/stage_3_track_forward.py",
+        "src/exp_det_track/tracker/boosttrack.py",
+        "src/config.py",
+        "tests/test_bytetrack_association.py",
+        "scripts/run_c1_phase1_experiment.py",
+        "docs/bytetrack.md"
+      ],
+      "new_algorithm": "bytetrack_two_stage_match() in matching.py",
+      "feature_flags": ["BT2_ENABLED", "BT2_HIGH_CONF_THRESH", "BT2_LOW_CONF_THRESH", "BT2_LOST_MAX_AGE", "BT2_LOST_IOU_THRESH"]
+    },
+    "exp/02-botsort-swin6": {
+      "HEAD": "5d10986",
+      "unique_commits_above_baseline": ["5d10986", "8398667"],
+      "key_changed_files": [
+        "src/exp_det_track/tracker/matching.py",
+        "src/exp_det_track/stage_3_track_forward.py",
+        "src/exp_det_track/tracker/boosttrack.py",
+        "src/config.py",
+        "tests/test_botsort_association.py",
+        "scripts/run_c2_experiment.py",
+        "docs/botsort.md"
+      ],
+      "new_algorithm": "botsort_match() in matching.py",
+      "feature_flags": ["BOTSORT_ENABLED", "BOTSORT_HIGH_CONF_THRESH", "BOTSORT_LOW_CONF_THRESH", "BOTSORT_APP_WEIGHT", "BOTSORT_APP_THRESH", "BOTSORT_IOU_THRESH_SECOND"]
+    },
+    "exp/03-ocsort-relink": {
+      "HEAD": "400c3b0",
+      "unique_commits_above_baseline": ["400c3b0", "13f2ee3"],
+      "key_changed_files": [
+        "src/exp_det_track/postprocess/swin6_relink.py",
+        "src/exp_det_track/stage_6_aflink.py",
+        "src/exp_det_track/stage_2b_embed.py",
+        "src/config.py",
+        "tests/test_ocsort_relink.py",
+        "scripts/run_c3_experiment.py",
+        "docs/ocsort.md"
+      ],
+      "new_modules": ["src/exp_det_track/postprocess/swin6_relink.py"],
+      "feature_flags": ["OCSORT_ENABLED", "SWIN6_RELINK_ENABLED", "SWIN6_RELINK_MAX_GAP", "SWIN6_RELINK_MAX_SPEED", "SWIN6_RELINK_SIM_THRESH", "SWIN6_RELINK_MIN_APP_COUNT"]
+    },
+    "exp/04-quality-gated-reid": {
+      "HEAD": "0761b11",
+      "unique_commits_above_baseline": ["0761b11", "400c3b0", "13f2ee3"],
+      "key_changed_files": [
+        "src/exp_det_track/postprocess/reid_quality.py",
+        "src/exp_det_track/postprocess/swin6_relink.py",
+        "src/exp_det_track/stage_6_aflink.py",
+        "src/config.py",
+        "tests/test_quality_gated_reid.py",
+        "scripts/run_c13_experiment.py"
+      ],
+      "new_modules": ["src/exp_det_track/postprocess/reid_quality.py"],
+      "feature_flags": ["SWIN6_QUALITY_GATED_ENABLED", "SWIN6_QUALITY_MIN_THRESH", "SWIN6_QUALITY_FLOOR", "SWIN6_RELINK_W_APP", "SWIN6_RELINK_W_SPATIAL", "SWIN6_RELINK_W_TEMPORAL"]
+    }
+  },
+
+  "experiment_runs": {
+    "C1_bytetrack_20261014_001727": {
+      "experiment_label": "C1",
+      "branch": "exp/01-bytetrack-memory",
+      "git_commit_at_run": "e12d0d8d78537e551751966cf7709c62331b8032",
+      "run_dir": "../experiments/c1-bytetrack-memory/test_video_c1_20261014_001727",
+      "stage9_path": "../experiments/c1-bytetrack-memory/test_video_c1_20261014_001727/pipeline/stage_9_final.parquet",
+      "stage9_sha256_independently_computed": "01ac4912d81219ce7db7f138f0bfa72fcbc9f98efc8a111e55629f9202d1a11e",
+      "stage9_size_bytes": 431718,
+      "stage1_sha256": "d7f16c58ba42f0b0419745d46c2625a4aa9cc0d2bd0ae58107f91f63efdf93ad",
+      "video_sha256": "1ebf52fe617a591616f090b355fe745934a1c3eeafdf53edb5be32e0085ac335",
+      "total_rows_independently_computed": 14228,
+      "synth_rows_independently_computed": 936,
+      "tracks_independently_computed": 79,
+      "reid_active": false,
+      "appearance_active": false,
+      "run_classification": "BYTETRACK_MOTION_ONLY",
+      "manifest_available": true
+    },
+    "C2_botsort_20261014_111111": {
+      "experiment_label": "C2",
+      "branch": "exp/02-botsort-swin6",
+      "git_commit_at_run": "8398667",
+      "run_dir": "../experiments/c2-botsort-swin6/c2_b_motion_only_20261014_111111",
+      "stage9_path": "../experiments/c2-botsort-swin6/c2_b_motion_only_20261014_111111/pipeline/stage_9_final.parquet",
+      "stage9_sha256_independently_computed": "2583ea241361ce334736c46dde05c5f7a141172033c4fcf0d460e6e7b902de54",
+      "stage9_size_bytes": 428483,
+      "stage1_sha256": "d7f16c58ba42f0b0419745d46c2625a4aa9cc0d2bd0ae58107f91f63efdf93ad",
+      "video_sha256": "1ebf52fe617a591616f090b355fe745934a1c3eeafdf53edb5be32e0085ac335",
+      "total_rows_independently_computed": 14129,
+      "synth_rows_independently_computed": 958,
+      "tracks_independently_computed": 80,
+      "reid_active": false,
+      "appearance_active": false,
+      "run_classification": "BOTSORT_MOTION_ONLY_SWIN6_BLOCKER",
+      "swin6_blocker": "swin6_from_test2_390549449.pth.tar MISSING; prtreid NOT installed",
+      "manifest_available": true
+    },
+    "C3A_ocsort_20261014_122034": {
+      "experiment_label": "C3-A",
+      "branch": "exp/03-ocsort-relink",
+      "git_commit_at_run": "13f2ee3",
+      "run_dir": "../experiments/c3-ocsort-relink/C3-A_20261014_122034",
+      "stage9_path": "../experiments/c3-ocsort-relink/C3-A_20261014_122034/stage_9_final.parquet",
+      "stage9_sha256_independently_computed": "84760403e1446bc1bad206feafd6a0e34651cffb53ded89d1907871fe0252b10",
+      "stage9_size_bytes": 477139,
+      "stage1_sha256": "d7f16c58ba42f0b0419745d46c2625a4aa9cc0d2bd0ae58107f91f63efdf93ad",
+      "video_sha256": "1ebf52fe617a591616f090b355fe745934a1c3eeafdf53edb5be32e0085ac335",
+      "total_rows_independently_computed": 15770,
+      "synth_rows_independently_computed": 1316,
+      "tracks_independently_computed": 150,
+      "reid_active": false,
+      "appearance_active": false,
+      "run_classification": "OCSORT_ONLINE_ONLY",
+      "manifest_available": true
+    },
+    "C3B_swin6_20261015_002550": {
+      "experiment_label": "C3-B",
+      "branch": "exp/03-ocsort-relink",
+      "git_commit_at_run": "400c3b0",
+      "run_dir": "../experiments/c3-ocsort-relink/C3-B_swin6_20261015_002550",
+      "stage9_path": "../experiments/c3-ocsort-relink/C3-B_swin6_20261015_002550/stage_9_final.parquet",
+      "stage9_sha256_independently_computed": "972b389106eacd1423ec7209fa0b8d2ab3a1e7c16b93b710205f4b2b54bc64e7",
+      "stage9_size_bytes": 492280,
+      "swin6_checkpoint_sha256": "ed8820feda35323a45b06dc905d210e1a6e048075b0206217d987465633902b0",
+      "embeddings_sha256": "44e0360cf86276d1656249769091f9bea6131655b01980492a82a928d4f0e117",
+      "stage1_sha256": "d7f16c58ba42f0b0419745d46c2625a4aa9cc0d2bd0ae58107f91f63efdf93ad",
+      "video_sha256": "1ebf52fe617a591616f090b355fe745934a1c3eeafdf53edb5be32e0085ac335",
+      "total_rows_independently_computed": 16362,
+      "synth_rows_independently_computed": 1908,
+      "tracks_independently_computed": 129,
+      "reid_active": true,
+      "appearance_active": true,
+      "accepted_links": 21,
+      "run_classification": "OFFLINE_APPEARANCE_VERIFIED",
+      "manifest_available": true
+    },
+    "C13_NoAdapt_20261015_010703": {
+      "experiment_label": "C13-NoAdapt",
+      "branch": "exp/04-quality-gated-reid",
+      "git_commit_at_run": "400c3b0",
+      "run_dir": "../experiments/c13-quality-relink/C13-NoAdapt_20261015_010703",
+      "stage9_path": "../experiments/c13-quality-relink/C13-NoAdapt_20261015_010703/stage_9_final.parquet",
+      "stage9_sha256_independently_computed": "972b389106eacd1423ec7209fa0b8d2ab3a1e7c16b93b710205f4b2b54bc64e7",
+      "stage9_size_bytes": 492280,
+      "NOTE": "SHA-256 IDENTICAL to C3-B_swin6_20261015_002550 — bit-identical parity CONFIRMED",
+      "parity_with_C3B": true,
+      "total_rows_independently_computed": 16362,
+      "synth_rows_independently_computed": 1908,
+      "tracks_independently_computed": 129,
+      "reid_active": true,
+      "quality_gated_active": true,
+      "adaptive_fusion_active": false,
+      "run_classification": "FIXED_APPEARANCE_VERIFIED",
+      "manifest_available": true
+    },
+    "C13_QualityGated_20261015_010446": {
+      "experiment_label": "C13",
+      "branch": "exp/04-quality-gated-reid",
+      "git_commit_at_run": "0761b11",
+      "run_dir": "../experiments/c13-quality-relink/C13_20261015_010446",
+      "stage9_path": "../experiments/c13-quality-relink/C13_20261015_010446/stage_9_final.parquet",
+      "stage9_sha256_independently_computed": "29df976b4c8db1bc0fb2bfbd3bb0d2c3c5e4c6ec2624a7c4d05add21d1d81857",
+      "stage9_size_bytes": 492550,
+      "swin6_checkpoint_sha256": "ed8820feda35323a45b06dc905d210e1a6e048075b0206217d987465633902b0",
+      "embeddings_sha256": "44e0360cf86276d1656249769091f9bea6131655b01980492a82a928d4f0e117",
+      "total_rows_independently_computed": 16380,
+      "synth_rows_independently_computed": 1926,
+      "tracks_independently_computed": 129,
+      "reid_active": true,
+      "quality_gated_active": true,
+      "adaptive_fusion_active": true,
+      "accepted_links": 21,
+      "links_reallocated_vs_C3B": 3,
+      "implausible_merges_eliminated": 2,
+      "run_classification": "QUALITY_GATED_ADAPTIVE_VERIFIED",
+      "manifest_available": true
+    }
+  },
+
+  "teammate_experiments": {
+    "C4": {
+      "status": "NOT_FOUND_IN_REPOSITORY",
+      "description": "No branch, directory, or artifact labelled C4 (Deep OC-SORT two-stage appearance) was found in the repository. The experiments/ directory contains only c1-, c2-, c3-, and c13- subdirectories. No teammate C4 run artifacts exist.",
+      "evidence_level": "UNAVAILABLE"
+    },
+    "C9": {
+      "status": "NOT_FOUND_IN_REPOSITORY",
+      "description": "No branch, directory, configuration, or artifact labelled C9 (Deep-EIoU + OSNet + GTA-style refinement) was found in the repository. Evidence is UNAVAILABLE.",
+      "evidence_level": "UNAVAILABLE"
+    }
+  },
+
+  "input_video": {
+    "path": "test_video.mp4",
+    "sha256": "1ebf52fe617a591616f090b355fe745934a1c3eeafdf53edb5be32e0085ac335",
+    "size_bytes": 9637632,
+    "frame_count": 768,
+    "fps": 29.892,
+    "width": 1920,
+    "height": 1200,
+    "duration_seconds_calculated": 25.69,
+    "note": "fps=29.892 from overlay validation; duration = 768/29.892 = 25.69s. NOT 30s at 25fps."
+  },
+
+  "test_results": {
+    "executed_on_branch": "exp/04-quality-gated-reid",
+    "pytest_version": "9.1.1",
+    "python_version": "3.11.9",
+    "total_tests": 51,
+    "passed": 51,
+    "failed": 0,
+    "duration_seconds": 17.56,
+    "suites": {
+      "test_branch3_regression.py": {"passed": 6, "failed": 0},
+      "test_ocsort_relink.py": {"passed": 21, "failed": 0},
+      "test_quality_gated_reid.py": {"passed": 16, "failed": 0},
+      "test_render_overlay_paths.py": {"passed": 8, "failed": 0}
+    },
+    "branch1_tests_not_run": "tests/test_bytetrack_association.py exists on exp/01-bytetrack-memory only; not present on current HEAD",
+    "branch2_tests_not_run": "tests/test_botsort_association.py exists on exp/02-botsort-swin6 only; not present on current HEAD"
+  },
+
+  "ground_truth_status": {
+    "manual_annotations_available": false,
+    "annotation_path_searched": ["data/", "annotations/", "gt/", "ground_truth/"],
+    "hota_measurable": false,
+    "idf1_measurable": false,
+    "consequence": "No HOTA, AssA, IDF1, or precise identity-switch counts can be reported. All identity-quality claims are manual visual review only."
+  }
+}
