@@ -100,6 +100,8 @@ outputs/
 logs/
 *.log
 experiments/
+scratch/
+scratch_docx_dump/
 
 ####################################
 # Video & Media (OpenCV temp/eval files)
