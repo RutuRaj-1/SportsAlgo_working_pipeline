@@ -198,7 +198,8 @@ VRAM_SAFETY_MARGIN_GB = float(env("VRAM_SAFETY_MARGIN_GB", "8"))  # Subtracted b
 NMS_IOU_THRESH = float(env("NMS_IOU_THRESH", "0.5"))    # Per-frame NMS IoU threshold (stage_2)
 NMS_CONF_THRESH = float(env("NMS_CONF_THRESH", "0.35")) # Minimum confidence after NMS
 
-# --- Tracker (BoostTrack++) ---
+# --- Tracker (Deep-EIoU / BoostTrack++) ---
+TRACKER_BACKEND = env("TRACKER_BACKEND", "deep_eiou")      # "deep_eiou" (default) | "boosttrack"
 CONCURRENT_TRACKER_PASSES = env_bool("CONCURRENT_TRACKER_PASSES", True)  # Forward+backward as OS processes
 # §6 VALIDATED (session 33, pod run 2026-07-14): frags/player=4.071  HARM=0
 # See: docs/data/changes/2026-07-14_session33_s6_h4_gpu_validation.md
