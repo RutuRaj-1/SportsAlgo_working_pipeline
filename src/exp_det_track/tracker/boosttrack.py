@@ -40,7 +40,7 @@ from .kalman_filter import (
     xyxy_to_cxcyarh,
     cxcyarh_to_xyxy,
 )
-from .matching import cascade_match
+from .matching import cascade_match, ocsort_match
 from .gmc import warp_predicted_boxes
 from src.exp_det_track.postprocess.reid_appearance import (
     TrackAppearance,
@@ -107,6 +107,14 @@ class Track:
         self.hit_streak: int = 1  # consecutive frames with a detection
         self.age: int = 1         # frames since track was first created
         self.time_since_update: int = 0  # frames since last detection hit
+
+        # Observation history for OC-SORT (OCM momentum & OCR recovery)
+        self.last_observation: Optional[np.ndarray] = detection.tlbr.copy()
+        c_init = np.array([
+            (detection.tlbr[0] + detection.tlbr[2]) / 2.0,
+            (detection.tlbr[1] + detection.tlbr[3]) / 2.0,
+        ], dtype=np.float32)
+        self.observations: dict[int, np.ndarray] = {self.age: c_init}
 
         # §3 running appearance accumulator (incremental visibility-weighted mean).
         # Mathematically identical to aggregate_track_parts computed online — NOT a separate EMA.
@@ -208,6 +216,15 @@ class Track:
         self.hits += 1
         self.hit_streak += 1
         self.time_since_update = 0
+        self.last_observation = detection.tlbr.copy()
+        c_new = np.array([
+            (detection.tlbr[0] + detection.tlbr[2]) / 2.0,
+            (detection.tlbr[1] + detection.tlbr[3]) / 2.0,
+        ], dtype=np.float32)
+        self.observations[self.age] = c_new
+        if len(self.observations) > 60:
+            oldest_age = min(self.observations.keys())
+            del self.observations[oldest_age]
         self.update_appearance(detection.parts, detection.vis)
 
     def mark_missed(self) -> None:
@@ -325,6 +342,11 @@ class BoostTracker:
         app_match_enabled: bool = False,
         app_match_lambda: float = 0.0,
         app_match_min_age: int = 10,
+        ocsort_enabled: bool = False,
+        ocsort_delta_t: int = 3,
+        ocsort_inertia: float = 0.2,
+        ocsort_use_ocr: bool = True,
+        ocsort_ocr_iou_thresh: float = 0.3,
     ) -> None:
         """
         Args:
@@ -374,6 +396,13 @@ class BoostTracker:
         self.app_match_enabled = app_match_enabled
         self.app_match_lambda = app_match_lambda
         self.app_match_min_age = app_match_min_age
+
+        # Combination 3: OC-SORT Online Tracking
+        self.ocsort_enabled = ocsort_enabled
+        self.ocsort_delta_t = ocsort_delta_t
+        self.ocsort_inertia = ocsort_inertia
+        self.ocsort_use_ocr = ocsort_use_ocr
+        self.ocsort_ocr_iou_thresh = ocsort_ocr_iou_thresh
 
     @property
     def tracks(self) -> List[Track]:
@@ -443,15 +472,28 @@ class BoostTracker:
         app_cost_fn = self._build_app_cost_fn(detections) if (
             self.app_match_enabled and self.app_match_lambda > 0.0) else None
 
-        matches, unmatched_tracks, unmatched_dets = cascade_match(
-            tracks=self._tracks,
-            detections=detections,
-            iou_thresh=self.iou_thresh,
-            confirmed_indices=confirmed_idx,
-            tentative_indices=tentative_idx,
-            app_cost_fn=app_cost_fn,
-            app_lambda=self.app_match_lambda,
-        )
+        if self.ocsort_enabled:
+            matches, unmatched_tracks, unmatched_dets = ocsort_match(
+                tracks=self._tracks,
+                detections=detections,
+                iou_thresh=self.iou_thresh,
+                delta_t=self.ocsort_delta_t,
+                inertia=self.ocsort_inertia,
+                use_ocr=self.ocsort_use_ocr,
+                ocr_iou_thresh=self.ocsort_ocr_iou_thresh,
+                confirmed_indices=confirmed_idx,
+                tentative_indices=tentative_idx,
+            )
+        else:
+            matches, unmatched_tracks, unmatched_dets = cascade_match(
+                tracks=self._tracks,
+                detections=detections,
+                iou_thresh=self.iou_thresh,
+                confirmed_indices=confirmed_idx,
+                tentative_indices=tentative_idx,
+                app_cost_fn=app_cost_fn,
+                app_lambda=self.app_match_lambda,
+            )
 
         # --- Step 3.5: §3 in-tracker appearance VETO (post-cascade, pre-update) ---
         # Veto matches where the detection's appearance is confidently different from
@@ -494,10 +536,11 @@ class BoostTracker:
                     unmatched_dets.append(det_idx)
 
         # --- Step 4: Update matched tracks ---
+        oru_on = self.oru_enabled or self.ocsort_enabled
         for track_idx, det_idx in matches:
             self._tracks[track_idx].update(
                 detections[det_idx],
-                oru_enabled=self.oru_enabled,
+                oru_enabled=oru_on,
                 oru_min_gap=self.oru_min_gap,
             )
 
@@ -530,10 +573,17 @@ class BoostTracker:
             output = [t for t in self._tracks if t.time_since_update == 0]
         else:
             # Normal operation: only confirmed, actively-updating tracks
-            output = [
-                t for t in self._tracks
-                if t.is_confirmed(self.min_hits) and t.time_since_update == 0
-            ]
+            if self.ocsort_enabled:
+                output = [
+                    t for t in self._tracks
+                    if (t.is_confirmed(self.min_hits) or t.is_previously_confirmed(self.min_hits))
+                    and t.time_since_update == 0
+                ]
+            else:
+                output = [
+                    t for t in self._tracks
+                    if t.is_confirmed(self.min_hits) and t.time_since_update == 0
+                ]
 
         return output
 

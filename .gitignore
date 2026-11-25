@@ -22,6 +22,8 @@ htmlcov/
 ####################################
 venv/
 .venv/
+.venv*/
+.venv_*/
 env/
 .env/
 conda/
@@ -98,6 +100,8 @@ outputs/
 logs/
 *.log
 experiments/
+scratch/
+scratch_docx_dump/
 
 ####################################
 # Video & Media (OpenCV temp/eval files)

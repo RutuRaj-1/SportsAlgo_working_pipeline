@@ -385,6 +385,50 @@ def _load_analysis(analysis_path: Optional[str]) -> Optional[Dict]:
     return data
 
 
+def _resolve_parquet(exp_id: str) -> Path:
+    """Resolve stage_9_final.parquet from the given exp_id.
+
+    Supported layouts (checked in priority order):
+    1. exp_id is (or resolves to) an absolute path
+       → look for pipeline/stage_9_final.parquet inside it.
+    2. exp_id is (or resolves to) an absolute path
+       → look for stage_9_final.parquet at its root.
+    3. Relative exp_id → _REPO_ROOT/data/experiments/<exp_id>/pipeline/stage_9_final.parquet
+       (original / C1-C2 layout).
+    4. Relative exp_id → _REPO_ROOT/data/experiments/<exp_id>/stage_9_final.parquet
+       (C3 root-level layout).
+
+    Raises FileNotFoundError with a clear diagnostic if none is found.
+    """
+    candidates: List[Path] = []
+    exp_path = Path(exp_id)
+
+    if exp_path.is_absolute():
+        # Normalise (resolve any ../.. traversal present in absolute form)
+        exp_path = exp_path.resolve()
+        candidates.append(exp_path / "pipeline" / "stage_9_final.parquet")
+        candidates.append(exp_path / "stage_9_final.parquet")
+    else:
+        # Legacy relative-id resolution (supports relative traversal like ../../../experiments/…)
+        resolved = (_REPO_ROOT / "data" / "experiments" / exp_id).resolve()
+        candidates.append(resolved / "pipeline" / "stage_9_final.parquet")
+        candidates.append(resolved / "stage_9_final.parquet")
+
+    found: List[Path] = [c for c in candidates if c.exists()]
+    if len(found) == 0:
+        checked = "\n  ".join(str(c) for c in candidates)
+        raise FileNotFoundError(
+            f"[render] stage_9_final.parquet not found for exp_id={exp_id!r}.\n"
+            f"  Checked:\n  {checked}"
+        )
+    if len(found) > 1:
+        print(
+            "[render][WARN] Multiple stage_9_final.parquet candidates found; using the first:\n"
+            + "\n".join(f"  {'[USED]' if i == 0 else '[SKIP]'} {p}" for i, p in enumerate(found))
+        )
+    return found[0]
+
+
 def render(
     exp_id:        str,
     video_path:    str,
@@ -398,13 +442,7 @@ def render(
     analysis_path: Optional[str]  = None,
 ) -> None:
     analysis = _load_analysis(analysis_path)
-    pq_path = (
-        _REPO_ROOT
-        / "data" / "experiments" / exp_id / "pipeline"
-        / "stage_9_final.parquet"
-    )
-    if not pq_path.exists():
-        raise FileNotFoundError(f"Parquet not found: {pq_path}")
+    pq_path = _resolve_parquet(exp_id)
 
     print(f"[render] Loading parquet: {pq_path}")
     df = pd.read_parquet(pq_path)

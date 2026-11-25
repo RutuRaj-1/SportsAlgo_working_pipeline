@@ -148,9 +148,10 @@ def estimate_batch_size(
 def get_checkpoint_dir(exp_id: Optional[str] = None) -> Path:
     from src.config import PIPELINE_CHECKPOINT_DIR, PIPELINE_EXP_ID
 
-    # Use explicit override if set
-    if PIPELINE_CHECKPOINT_DIR:
-        ckpt_dir = Path(PIPELINE_CHECKPOINT_DIR)
+    # Use explicit override if set (always check live environment variable first)
+    env_ckpt = os.getenv("PIPELINE_CHECKPOINT_DIR", PIPELINE_CHECKPOINT_DIR)
+    if env_ckpt:
+        ckpt_dir = Path(env_ckpt)
     else:
         resolved_exp_id = exp_id or PIPELINE_EXP_ID
         # Derive repo root from this file: src/exp_det_track/utils.py -> repo root is 2 levels up

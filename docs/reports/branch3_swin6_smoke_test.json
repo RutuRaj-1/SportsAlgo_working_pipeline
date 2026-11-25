@@ -1,0 +1,62 @@
+{
+  "timestamp": "2026-10-14 18:48:42 UTC",
+  "phase": "Phase 4 - One-Crop Swin6 GPU Smoke Test",
+  "device": "cuda:0",
+  "gpu_name": "NVIDIA GeForce RTX 4060 Laptop GPU",
+  "checkpoint": {
+    "path": "C:\\Users\\bhome\\OneDrive\\Desktop\\SportsAlgo\\football_vision_worktree\\models\\reid\\swin6_from_test2_220294995.pth.tar",
+    "size_bytes": 1064198809,
+    "sha256_full": "ed8820feda35323a45b06dc905d210e1a6e048075b0206217d987465633902b0",
+    "integrity_verified": true
+  },
+  "detection_crop": {
+    "frame_id": 0,
+    "det_idx": 0,
+    "bbox_raw": [
+      787.798095703125,
+      484.54412841796875,
+      864.766845703125,
+      663.8423461914062
+    ],
+    "bbox_clamped": [
+      787,
+      484,
+      864,
+      663
+    ],
+    "crop_shape": [
+      179,
+      77,
+      3
+    ],
+    "conf": 0.9029696583747864
+  },
+  "model": {
+    "backend": "bpbreid_swin6_candidate",
+    "num_parts": 6,
+    "embed_dim": 512,
+    "total_emb_dim": 3072,
+    "load_time_seconds": 5.819
+  },
+  "inference": {
+    "device_used": "cuda:0",
+    "inference_time_ms": 20.86,
+    "peak_vram_allocated_mb": 1025.13,
+    "emb_shape": [
+      1,
+      6,
+      512
+    ],
+    "vis_shape": [
+      1,
+      6
+    ],
+    "emb_finite": true,
+    "vis_finite": true,
+    "vis_min": 0.0,
+    "vis_max": 0.0,
+    "vis_mean": 0.0,
+    "l2_norm_combined": 27.8924
+  },
+  "status": "PASSED"
+}

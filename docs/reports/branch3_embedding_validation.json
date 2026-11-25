@@ -1,0 +1,24 @@
+{
+  "timestamp": "2026-10-14 18:52:43 UTC",
+  "phase": "Phase 5 - Stage 2b Swin6 Embedding Extraction",
+  "video_path": "C:\\Users\\bhome\\OneDrive\\Desktop\\SportsAlgo\\football_vision_worktree\\test_video.mp4",
+  "nms_source": "C:\\Users\\bhome\\OneDrive\\Desktop\\SportsAlgo\\football_vision_worktree\\data\\experiments\\exp_test_local\\pipeline\\stage_2_nms_detections.parquet",
+  "output_parquet": "C:\\Users\\bhome\\OneDrive\\Desktop\\SportsAlgo\\football_vision_worktree\\data\\experiments\\c3_swin6_test1\\pipeline\\stage_2b_embeddings.parquet",
+  "output_sha256": "44e0360cf86276d1656249769091f9bea6131655b01980492a82a928d4f0e117",
+  "duration_seconds": 88.9,
+  "total_nms_rows": 15283,
+  "kept_nms_rows": 14613,
+  "embedding_rows": 14613,
+  "embed_valid_rows": 8185,
+  "embed_valid_percent": 56.01,
+  "num_parts": 6,
+  "embed_dim": 512,
+  "total_embedding_dim": 3072,
+  "part_visibility_dim": 6,
+  "skip_reasons": {
+    "below_min_height": 6428
+  },
+  "all_valid_finite": true,
+  "key_alignment_verified": true,
+  "status": "PASSED"
+}
