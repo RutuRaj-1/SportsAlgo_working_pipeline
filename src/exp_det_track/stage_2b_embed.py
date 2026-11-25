@@ -930,7 +930,8 @@ def run(
             "This is a bug in the NMS input or row ordering logic."
         )
 
-    pq.write_table(pa_table, out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa_table, str(out_path))
 
     # Schema validation (column existence + non-empty) — after write so table is still intact
     from src.exp_det_track.utils import validate_schema as _validate_schema, STAGE_SCHEMAS
