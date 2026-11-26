@@ -271,8 +271,19 @@ export const ReferenceLibraryPage: React.FC = () => {
                 className="aspect-square bg-slate-950 relative overflow-hidden cursor-pointer flex items-center justify-center border-b border-slate-800"
                 onClick={() => setPreviewImage(img)}
               >
-                {/* Fallback graphic or image */}
-                <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-slate-900 to-slate-950 p-2">
+                {/* Real photo rendering with fallback */}
+                <img
+                  src={`/api/reference-images/${img.image_id}/file`}
+                  alt={img.filename}
+                  className="w-full h-full object-cover"
+                  onError={(e) => {
+                    // Hide failed image and show fallback
+                    (e.target as HTMLElement).style.display = 'none';
+                    const fallback = (e.target as HTMLElement).nextElementSibling as HTMLElement;
+                    if (fallback) fallback.style.display = 'flex';
+                  }}
+                />
+                <div className="w-full h-full hidden items-center justify-center bg-gradient-to-br from-slate-900 to-slate-950 p-2">
                   <div className="text-center space-y-1">
                     <div className="w-10 h-10 rounded-full bg-slate-800/80 mx-auto flex items-center justify-center text-rose-400 font-bold text-xs border border-slate-700">
                       {img.jersey_number ? `#${img.jersey_number}` : 'REF'}
@@ -507,13 +518,22 @@ export const ReferenceLibraryPage: React.FC = () => {
               </button>
             </div>
 
-            <div className="aspect-video bg-slate-950 rounded border border-slate-800 flex items-center justify-center p-4 text-center">
-              <div className="space-y-2">
+            <div className="aspect-video bg-slate-950 rounded border border-slate-800 flex items-center justify-center overflow-hidden relative">
+              <img
+                src={`/api/reference-images/${previewImage.image_id}/file`}
+                alt={previewImage.filename}
+                className="w-full h-full object-contain"
+                onError={(e) => {
+                  (e.target as HTMLElement).style.display = 'none';
+                  const fallback = (e.target as HTMLElement).nextElementSibling as HTMLElement;
+                  if (fallback) fallback.style.display = 'flex';
+                }}
+              />
+              <div className="hidden flex-col items-center justify-center p-4 text-center space-y-2">
                 <div className="w-12 h-12 rounded-full bg-slate-900 mx-auto flex items-center justify-center text-rose-400 font-bold text-sm border border-slate-800">
                   {previewImage.jersey_number ? `#${previewImage.jersey_number}` : 'REF'}
                 </div>
                 <div className="text-xs text-slate-300 font-mono">{previewImage.filename}</div>
-                <div className="text-[11px] text-slate-400">Stored at: {previewImage.file_path}</div>
               </div>
             </div>
 

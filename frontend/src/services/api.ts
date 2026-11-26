@@ -49,7 +49,26 @@ export async function fetchHealth() {
 
 export async function fetchPipelines(): Promise<PipelineDefinition[]> {
   const data = await request<any>('/pipelines')
-  return Array.isArray(data) ? data : data.pipelines || []
+  const rawList = Array.isArray(data) ? data : data.pipelines || []
+  return rawList.map((p: any) => ({
+    id: p.pipeline_id || p.id,
+    name: p.name,
+    version: p.version,
+    status: p.status || 'Available',
+    verified: Boolean(p.verified),
+    description: p.description,
+    supported_conditions: p.supported_conditions || [],
+    recommended_for: p.recommended_for || '',
+    parameters: Object.entries(p.default_parameters || {}).map(([key, val]) => ({
+      key,
+      name: key.replace(/_/g, ' ').toUpperCase(),
+      type: typeof val === 'number' ? 'number' : 'text',
+      default: val,
+    })),
+    input_requirements: p.input_requirements || [],
+    output_capabilities: p.output_capabilities || [],
+    is_default: Boolean(p.is_default),
+  }))
 }
 
 // ---------------------------------------------------------------------------
@@ -128,11 +147,11 @@ export async function deleteMatch(matchId: string): Promise<{ ok: boolean; messa
 export async function uploadMatchVideo(
   matchId: string,
   file: File
-): Promise<{ ok: boolean; filename: string; file_size_mb: number; path: string; frames?: number; duration_s?: number }> {
+): Promise<{ ok: boolean; filename: string; file_size_mb: number; path: string; frames?: number; duration_s?: number; fps?: number }> {
   const formData = new FormData()
   formData.append('video', file)
 
-  const res = await request<{ ok: boolean; filename: string; file_size_mb: number; path: string }>(
+  const res = await request<any>(
     `/matches/${matchId}/video`,
     {
       method: 'POST',
@@ -141,9 +160,13 @@ export async function uploadMatchVideo(
   )
 
   return {
-    ...res,
-    frames: 5585,
-    duration_s: 186.2,
+    ok: res.ok,
+    filename: res.video_filename || file.name,
+    file_size_mb: res.file_size_mb || Math.round((file.size / (1024 * 1024)) * 100) / 100,
+    path: res.video_path || '',
+    frames: res.frames,
+    duration_s: res.duration_s,
+    fps: res.fps,
   }
 }
 
@@ -163,6 +186,7 @@ export async function fetchMatchJobs(matchId: string): Promise<ProcessingJob[]> 
   return raw.map((j: any) => ({
     ...j,
     job_id: j.job_id || j.id || 'job_unknown',
+    logs_text: j.logs || j.logs_text || '',
   }))
 }
 
@@ -172,6 +196,7 @@ export async function fetchJobDetail(jobId: string): Promise<ProcessingJob> {
   return {
     ...raw,
     job_id: raw.job_id || raw.id || jobId,
+    logs_text: raw.logs || raw.logs_text || '',
   }
 }
 

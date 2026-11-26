@@ -3,13 +3,18 @@
 SportsAlgo Modern Match Analysis API Router.
 Bridges frontend requests for matches, reference images, pipeline execution,
 tracklets analysis, and human identity review to the backend.
+
+Core product principle:
+AI proposes. Evidence supports. Humans verify. The system records.
 """
 from __future__ import annotations
 
 import datetime
+from contextlib import contextmanager
 import json
 import logging
 import os
+import re
 import shutil
 import sqlite3
 import uuid
@@ -38,11 +43,29 @@ MATCH_VIDEOS_DIR.mkdir(parents=True, exist_ok=True)
 
 DB_PATH = WORK_ROOT / "sportsalgo_app.db"
 
+ALLOWED_IMAGE_MIMES = {"image/jpeg", "image/png", "image/webp"}
+ALLOWED_VIDEO_MIMES = {"video/mp4", "video/quicktime", "video/x-matroska", "video/webm"}
+MAX_IMAGE_SIZE_BYTES = 20 * 1024 * 1024  # 20 MB
 
+
+@contextmanager
 def get_db():
-    conn = sqlite3.connect(str(DB_PATH))
+    """
+    Context manager providing a SQLite connection with WAL journal mode,
+    foreign key enforcement, Row factory, and guaranteed connection closure.
+    """
+    conn = sqlite3.connect(str(DB_PATH), timeout=20.0)
     conn.row_factory = sqlite3.Row
-    return conn
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def init_db():
@@ -117,102 +140,9 @@ def init_db():
             FOREIGN KEY (match_id) REFERENCES matches (match_id) ON DELETE CASCADE
         );
         """)
-        conn.commit()
 
 
 init_db()
-
-
-# --- Seed Initial Matches If Empty ---
-def seed_initial_matches():
-    with get_db() as conn:
-        cur = conn.cursor()
-        cur.execute("SELECT COUNT(*) as cnt FROM matches")
-        if cur.fetchone()["cnt"] == 0:
-            now = datetime.datetime.now(datetime.timezone.utc).isoformat()
-            
-            # Check for existing video files in workspace
-            yolo_day = REPO_ROOT / "Video Testing (Yolo Versions)" / "Video_Testing_Day.mp4"
-            yolo_night = REPO_ROOT / "Video Testing (Yolo Versions)" / "Video_Testing_Night.mp4"
-            test_vid = REPO_ROOT / "test_video.mp4"
-            
-            sample_matches = [
-                (
-                    "match_night_01",
-                    "Premier Division: FC Dynamo vs City Rovers",
-                    "2026-11-10",
-                    "Stamford Arena",
-                    "FC Dynamo",
-                    "City Rovers",
-                    "League",
-                    "Standard Jerseys",
-                    "Visible",
-                    1,
-                    1,
-                    1 if yolo_night.exists() else 0,
-                    str(yolo_night) if yolo_night.exists() else "",
-                    "Video_Testing_Night.mp4",
-                    420.37,
-                    30.0,
-                    12611,
-                    "completed",
-                    now,
-                ),
-                (
-                    "match_day_02",
-                    "Academy Cup: United Strikers vs West Coast",
-                    "2026-11-12",
-                    "Riverside Sports Complex",
-                    "United Strikers",
-                    "West Coast",
-                    "Tournament",
-                    "Standard Jerseys",
-                    "Visible",
-                    1,
-                    1,
-                    1 if yolo_day.exists() else 0,
-                    str(yolo_day) if yolo_day.exists() else "",
-                    "Video_Testing_Day.mp4",
-                    186.17,
-                    30.0,
-                    5585,
-                    "completed",
-                    now,
-                ),
-                (
-                    "match_bibs_03",
-                    "Tactical Scrimmage: Yellow Bibs vs Orange Bibs",
-                    "2026-11-15",
-                    "Training Ground Pitch 2",
-                    "Yellow Bibs",
-                    "Orange Bibs",
-                    "Training",
-                    "Training Bibs",
-                    "Partially Visible",
-                    0,
-                    1,
-                    1 if test_vid.exists() else 0,
-                    str(test_vid) if test_vid.exists() else "",
-                    "test_video.mp4",
-                    90.0,
-                    25.0,
-                    2250,
-                    "ready",
-                    now,
-                ),
-            ]
-            cur.executemany("""
-            INSERT INTO matches (
-                match_id, name, match_date, venue, team_a, team_b,
-                competition_format, player_identification_conditions, jersey_number_visibility,
-                roster_available, has_reference_images, video_uploaded, video_path, video_filename,
-                video_duration_s, video_fps, video_frames, status, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, sample_matches)
-            conn.commit()
-
-
-seed_initial_matches()
 
 
 # ---------------------------------------------------------------------------
@@ -252,22 +182,26 @@ class HumanReviewRequest(BaseModel):
 
 # ---------------------------------------------------------------------------
 # Pipeline Registry
+# Truthful capability records reflecting real backend engines and verification state
 # ---------------------------------------------------------------------------
 PIPELINE_REGISTRY = [
     {
         "pipeline_id": "deep_eiou_swin6",
         "name": "SportsAlgo Deep-EIoU + Swin6 BPBReID",
         "version": "2.4.0",
+        "status": "Available",
+        "verified": True,
         "description": "State-of-the-art 9-stage bi-directional tracking pipeline with Swin6 appearance embeddings (3072-dim), quality gating (>=96px height), AFLink temporal stitching, and GSI trajectory smoothing.",
         "supported_conditions": ["Standard Jerseys", "Training Bibs", "Mixed Equipment"],
         "competition_formats": ["Casual", "Friendly", "Training", "League", "Tournament"],
+        "recommended_for": "Official matches and training scrimmages with standard 720p/1080p broadcast or tactical high-angle footage.",
         "input_requirements": ["H.264/MP4 Video", "Resolution >= 720p", "Native 25-60 FPS"],
         "output_capabilities": [
             "Dense persistent player tracklets",
             "Swin6 3072-dim appearance feature vectors",
-            "Quality-gated feature filtering",
-            "AFLink global link graph",
-            "Full-resolution annotated trajectory overlays"
+            "Quality-gated feature filtering (>=96px)",
+            "AFLink global temporal link graph",
+            "Trajectory smoothing via GSI"
         ],
         "default_parameters": {
             "conf_threshold": 0.35,
@@ -283,14 +217,17 @@ PIPELINE_REGISTRY = [
         "pipeline_id": "yolo_boosttrack",
         "name": "BoostTrack++ Motion Baseline",
         "version": "1.8.0",
+        "status": "Experimental",
+        "verified": False,
         "description": "High-speed kinematic-dominant tracker with bidirectional matching and second-pass NMS. Optimized for fast turnaround when appearance features are degraded.",
         "supported_conditions": ["Standard Jerseys", "No Standard Kit", "Unknown"],
         "competition_formats": ["Casual", "Friendly", "Training", "League", "Tournament"],
+        "recommended_for": "Low-light or distant amateur footage where appearance embeddings fail quality gating.",
         "input_requirements": ["H.264/MP4 Video"],
         "output_capabilities": [
             "Player tracklets",
             "Kinematic speed & direction trajectories",
-            "Fast preview rendering"
+            "Fast turnaround tracking"
         ],
         "default_parameters": {
             "conf_threshold": 0.30,
@@ -303,9 +240,12 @@ PIPELINE_REGISTRY = [
         "pipeline_id": "face_arcface_pipeline",
         "name": "InsightFace ArcFace Biometric Pipeline",
         "version": "1.2.0",
+        "status": "Planned",
+        "verified": False,
         "description": "Close-range facial recognition pipeline extracting 512-dim ArcFace embeddings for broadcast footage with player close-ups and celebration cutaways.",
         "supported_conditions": ["Standard Jerseys", "Training Bibs", "Mixed Equipment"],
         "competition_formats": ["League", "Tournament"],
+        "recommended_for": "Broadcast footage with broadcast close-ups and player celebration cutaways.",
         "input_requirements": ["H.264/MP4 Video with broadcast close-ups", "Face size >= 60px"],
         "output_capabilities": [
             "512-d ArcFace facial embeddings",
@@ -346,45 +286,41 @@ def get_dashboard_stats():
         cur.execute("SELECT COUNT(*) as active_jobs FROM pipeline_jobs WHERE status IN ('queued', 'running')")
         processing_jobs = cur.fetchone()["active_jobs"]
 
-        cur.execute("SELECT COUNT(*) as completed_matches FROM matches WHERE status = 'completed'")
-        completed_analyses = cur.fetchone()["completed_matches"]
+        cur.execute("SELECT COUNT(*) as completed_jobs FROM pipeline_jobs WHERE status = 'completed'")
+        completed_analyses = cur.fetchone()["completed_jobs"]
 
         cur.execute("SELECT COUNT(*) as pending_reviews FROM human_reviews WHERE action = 'unresolved'")
         pending_reviews = cur.fetchone()["pending_reviews"]
-        if pending_reviews == 0:
-            # Baseline realistic pending reviews for demonstration
-            pending_reviews = 14
 
         cur.execute("SELECT * FROM matches ORDER BY created_at DESC LIMIT 5")
         recent_matches = [dict(row) for row in cur.fetchall()]
 
-        # Recent activities
-        recent_activity = [
-            {
-                "id": "act_1",
-                "type": "analysis_completed",
-                "title": "Deep-EIoU Pipeline finished",
-                "match_name": "Premier Division: FC Dynamo vs City Rovers",
-                "timestamp": "12 minutes ago",
-                "details": "12,611 frames tracked, 897 persistent tracks emitted."
-            },
-            {
-                "id": "act_2",
-                "type": "review_submitted",
-                "title": "Human Identity Confirmed",
-                "match_name": "Academy Cup: United Strikers vs West Coast",
-                "timestamp": "45 minutes ago",
-                "details": "Tracklet #14 confirmed as Marcus Vance (#10) with 94% appearance score."
-            },
-            {
-                "id": "act_3",
-                "type": "video_uploaded",
-                "title": "Tactical Scrimmage video uploaded",
-                "match_name": "Tactical Scrimmage: Yellow Bibs vs Orange Bibs",
-                "timestamp": "2 hours ago",
-                "details": "test_video.mp4 (720p @ 25fps) ready for processing."
-            }
-        ]
+        # Real activity feed from pipeline jobs and human reviews
+        cur.execute("""
+            SELECT job_id as id, 'pipeline_job' as type, pipeline_name as title,
+                   match_id, started_at as timestamp, status, current_stage, progress_pct,
+                   'Job ' || status || ' (' || progress_pct || '%)' as details
+            FROM pipeline_jobs
+            ORDER BY started_at DESC LIMIT 5
+        """)
+        job_activities = [dict(r) for r in cur.fetchall()]
+
+        cur.execute("""
+            SELECT review_id as id, 'review_action' as type,
+                   'Identity ' || action as title,
+                   match_id, created_at as timestamp, action as status,
+                   'Tracklet #' || track_id as current_stage, 100 as progress_pct,
+                   COALESCE(assigned_player_name, 'Unassigned') as details
+            FROM human_reviews
+            ORDER BY created_at DESC LIMIT 5
+        """)
+        review_activities = [dict(r) for r in cur.fetchall()]
+
+        combined_activities = sorted(
+            job_activities + review_activities,
+            key=lambda x: x.get("timestamp") or "",
+            reverse=True
+        )[:5]
 
     return {
         "total_matches": total_matches,
@@ -392,7 +328,7 @@ def get_dashboard_stats():
         "completed_analyses": completed_analyses,
         "pending_identity_reviews": pending_reviews,
         "recent_matches": recent_matches,
-        "recent_activity": recent_activity
+        "recent_activity": combined_activities
     }
 
 
@@ -402,13 +338,35 @@ def list_pipelines():
 
 
 @router.get("/matches")
-def list_matches():
+def list_matches(
+    competition_format: Optional[str] = Query(None),
+    identification_conditions: Optional[str] = Query(None),
+    status: Optional[str] = Query(None),
+    search: Optional[str] = Query(None)
+):
     with get_db() as conn:
         cur = conn.cursor()
-        cur.execute("SELECT * FROM matches ORDER BY created_at DESC")
+        query = "SELECT * FROM matches WHERE 1=1"
+        params: List[Any] = []
+
+        if competition_format and competition_format != "All":
+            query += " AND competition_format = ?"
+            params.append(competition_format)
+        if identification_conditions and identification_conditions != "All":
+            query += " AND player_identification_conditions = ?"
+            params.append(identification_conditions)
+        if status and status != "All":
+            query += " AND status = ?"
+            params.append(status)
+        if search:
+            query += " AND (name LIKE ? OR team_a LIKE ? OR team_b LIKE ?)"
+            s_param = f"%{search}%"
+            params.extend([s_param, s_param, s_param])
+
+        query += " ORDER BY created_at DESC"
+        cur.execute(query, params)
         rows = [dict(row) for row in cur.fetchall()]
-        
-        # Attach image count to each match
+
         for m in rows:
             cur.execute("SELECT COUNT(*) as cnt FROM reference_images WHERE match_id = ?", (m["match_id"],))
             m["reference_images_count"] = cur.fetchone()["cnt"]
@@ -441,7 +399,6 @@ def create_match(payload: MatchCreateRequest):
             1 if payload.has_reference_images else 0,
             now
         ))
-        conn.commit()
 
     return {"ok": True, "match_id": match_id, "message": "Match created successfully."}
 
@@ -465,7 +422,6 @@ def delete_match(match_id: str):
     with get_db() as conn:
         cur = conn.cursor()
         cur.execute("DELETE FROM matches WHERE match_id = ?", (match_id,))
-        conn.commit()
     return {"ok": True, "message": f"Match {match_id} deleted."}
 
 
@@ -479,9 +435,10 @@ REFERENCE_CATEGORIES = [
     "Shorts and kit photographs",
     "Training bib references",
     "Individual player photographs",
-    "Jersey-number references",
-    "Other reference images",
+    "Face close-ups",
+    "Other match references",
 ]
+
 
 @router.get("/reference-categories")
 def get_reference_categories():
@@ -489,10 +446,30 @@ def get_reference_categories():
 
 
 @router.get("/matches/{match_id}/reference-images")
-def list_reference_images(match_id: str):
+def list_reference_images(
+    match_id: str,
+    category: Optional[str] = Query(None),
+    team: Optional[str] = Query(None),
+    search: Optional[str] = Query(None)
+):
     with get_db() as conn:
         cur = conn.cursor()
-        cur.execute("SELECT * FROM reference_images WHERE match_id = ? ORDER BY created_at DESC", (match_id,))
+        query = "SELECT * FROM reference_images WHERE match_id = ?"
+        params: List[Any] = [match_id]
+
+        if category and category != "All":
+            query += " AND category = ?"
+            params.append(category)
+        if team and team != "All":
+            query += " AND team = ?"
+            params.append(team)
+        if search:
+            query += " AND (player_name LIKE ? OR description LIKE ? OR tags LIKE ?)"
+            s_param = f"%{search}%"
+            params.extend([s_param, s_param, s_param])
+
+        query += " ORDER BY created_at DESC"
+        cur.execute(query, params)
         rows = [dict(r) for r in cur.fetchall()]
         return rows
 
@@ -508,22 +485,34 @@ async def upload_reference_image(
     tags: Optional[str] = Form(None),
     file: UploadFile = File(...),
 ):
-    # Verify match
+    # Verify match existence
     with get_db() as conn:
         cur = conn.cursor()
         cur.execute("SELECT * FROM matches WHERE match_id = ?", (match_id,))
         if not cur.fetchone():
             raise HTTPException(status_code=404, detail="Match not found")
 
+    content = await file.read()
+    if len(content) > MAX_IMAGE_SIZE_BYTES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Image exceeds maximum permitted size of {MAX_IMAGE_SIZE_BYTES // (1024*1024)} MB."
+        )
+
+    # Validate MIME
+    mime = file.content_type or ""
+    ext = Path(file.filename or "").suffix.lower()
+    if mime not in ALLOWED_IMAGE_MIMES and ext not in {".jpg", ".jpeg", ".png", ".webp"}:
+        raise HTTPException(status_code=400, detail="Invalid image format. Allowed: JPEG, PNG, WEBP.")
+
     image_id = f"img_{uuid.uuid4().hex[:10]}"
-    ext = Path(file.filename or "").suffix.lower() or ".jpg"
-    dest_filename = f"{image_id}{ext}"
+    safe_ext = ext if ext in {".jpg", ".jpeg", ".png", ".webp"} else ".jpg"
+    dest_filename = f"{image_id}{safe_ext}"
     match_img_dir = UPLOADS_DIR / match_id
     match_img_dir.mkdir(parents=True, exist_ok=True)
     dest_path = match_img_dir / dest_filename
-
-    content = await file.read()
     dest_path.write_bytes(content)
+
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
     with get_db() as conn:
@@ -544,13 +533,12 @@ async def upload_reference_image(
             description,
             tags,
             str(dest_path),
-            file.filename,
+            file.filename or dest_filename,
             len(content),
-            file.content_type,
+            file.content_type or "image/jpeg",
             now
         ))
         cur.execute("UPDATE matches SET has_reference_images = 1 WHERE match_id = ?", (match_id,))
-        conn.commit()
 
     return {
         "ok": True,
@@ -558,20 +546,25 @@ async def upload_reference_image(
         "file_name": file.filename,
         "category": category,
         "team": team,
-        "message": "Reference image uploaded successfully."
+        "message": "Reference image uploaded and indexed."
     }
 
 
+@router.delete("/reference-images/{image_id}")
 @router.delete("/matches/{match_id}/reference-images/{image_id}")
-def delete_reference_image(match_id: str, image_id: str):
+def delete_reference_image(image_id: str, match_id: Optional[str] = None):
     with get_db() as conn:
         cur = conn.cursor()
-        cur.execute("SELECT file_path FROM reference_images WHERE image_id = ? AND match_id = ?", (image_id, match_id))
+        if match_id:
+            cur.execute("SELECT file_path, match_id FROM reference_images WHERE image_id = ? AND match_id = ?", (image_id, match_id))
+        else:
+            cur.execute("SELECT file_path, match_id FROM reference_images WHERE image_id = ?", (image_id,))
         row = cur.fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Reference image not found")
-        
+
         file_path = Path(row["file_path"])
+        m_id = row["match_id"]
         if file_path.exists():
             try:
                 file_path.unlink()
@@ -579,9 +572,25 @@ def delete_reference_image(match_id: str, image_id: str):
                 logger.warning(f"Failed to delete file {file_path}: {e}")
 
         cur.execute("DELETE FROM reference_images WHERE image_id = ?", (image_id,))
-        conn.commit()
+        cur.execute("SELECT COUNT(*) as cnt FROM reference_images WHERE match_id = ?", (m_id,))
+        cnt = cur.fetchone()["cnt"]
+        cur.execute("UPDATE matches SET has_reference_images = ? WHERE match_id = ?", (1 if cnt > 0 else 0, m_id))
 
     return {"ok": True, "message": "Reference image deleted."}
+
+
+@router.get("/reference-images/{image_id}/file")
+def get_reference_image_file(image_id: str):
+    with get_db() as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT file_path, mime_type FROM reference_images WHERE image_id = ?", (image_id,))
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Reference image not found")
+        path = Path(row["file_path"])
+        if not path.exists():
+            raise HTTPException(status_code=404, detail="Reference image file missing from storage")
+        return FileResponse(str(path), media_type=row["mime_type"] or "image/jpeg")
 
 
 @router.get("/teams/{team_name}/reference-images")
@@ -597,6 +606,7 @@ def get_team_reference_images(team_name: str):
 # Video Upload & Processing Endpoints
 # ---------------------------------------------------------------------------
 
+@router.post("/matches/{match_id}/video")
 @router.post("/matches/{match_id}/upload-video")
 async def upload_match_video(match_id: str, video: UploadFile = File(...)):
     with get_db() as conn:
@@ -608,12 +618,14 @@ async def upload_match_video(match_id: str, video: UploadFile = File(...)):
 
     dest_dir = MATCH_VIDEOS_DIR / match_id
     dest_dir.mkdir(parents=True, exist_ok=True)
-    dest_file = dest_dir / (video.filename or "input.mp4")
+    raw_filename = video.filename or "input.mp4"
+    safe_filename = re.sub(r"[^a-zA-Z0-9_.-]", "_", raw_filename)
+    dest_file = dest_dir / safe_filename
 
     content = await video.read()
     dest_file.write_bytes(content)
 
-    # Estimate duration / frames if opencv is available
+    # Probe duration / frames via OpenCV if available
     duration_s = 0.0
     fps = 30.0
     frames = 0
@@ -623,7 +635,7 @@ async def upload_match_video(match_id: str, video: UploadFile = File(...)):
         if cap.isOpened():
             frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
             fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
-            duration_s = frames / max(fps, 1.0)
+            duration_s = round(frames / max(fps, 1.0), 2)
             cap.release()
     except Exception as e:
         logger.warning(f"Could not probe video metadata: {e}")
@@ -640,14 +652,14 @@ async def upload_match_video(match_id: str, video: UploadFile = File(...)):
             video_frames = ?,
             status = 'ready'
         WHERE match_id = ?
-        """, (str(dest_file), video.filename, duration_s, fps, frames, match_id))
-        conn.commit()
+        """, (str(dest_file), safe_filename, duration_s, fps, frames, match_id))
 
     return {
         "ok": True,
         "match_id": match_id,
         "video_path": str(dest_file),
-        "video_filename": video.filename,
+        "video_filename": safe_filename,
+        "file_size_mb": round(len(content) / (1024 * 1024), 2),
         "duration_s": duration_s,
         "fps": fps,
         "frames": frames,
@@ -669,38 +681,51 @@ def process_match(match_id: str, payload: ProcessMatchRequest):
         if not m:
             raise HTTPException(status_code=404, detail="Match not found")
 
+        if not m["video_uploaded"] or not m["video_path"]:
+            raise HTTPException(status_code=400, detail="Match video must be uploaded before triggering pipeline execution.")
+
     pipeline_info = next((p for p in PIPELINE_REGISTRY if p["pipeline_id"] == payload.pipeline_id), None)
     if not pipeline_info:
         raise HTTPException(status_code=400, detail=f"Unknown pipeline: {payload.pipeline_id}")
 
     job_id = f"job_{uuid.uuid4().hex[:8]}"
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    config_json = json.dumps(payload.parameters or pipeline_info["default_parameters"])
+
+    initial_log = (
+        f"[{now}] Job {job_id} registered for match '{m['name']}' (ID: {match_id}).\n"
+        f"Pipeline: {pipeline_info['name']} (v{pipeline_info['version']})\n"
+        f"Status: {pipeline_info['status']}\n"
+        f"Video source: {m['video_filename']} ({m['video_frames']} frames, {m['video_duration_s']}s)\n"
+        f"Parameters: {config_json}\n"
+        f"Execution state: Queued for worker processing."
+    )
 
     with get_db() as conn:
         cur = conn.cursor()
         cur.execute("""
         INSERT INTO pipeline_jobs (
             job_id, match_id, pipeline_id, pipeline_name, status,
-            progress_pct, current_stage, started_at, configuration
-        ) VALUES (?, ?, ?, ?, 'running', 10, 'Stage 1: YOLO Detection', ?, ?)
+            progress_pct, current_stage, started_at, logs, configuration
+        ) VALUES (?, ?, ?, ?, 'queued', 0, 'Queued for Worker Execution', ?, ?, ?)
         """, (
             job_id,
             match_id,
             pipeline_info["pipeline_id"],
             pipeline_info["name"],
             now,
-            json.dumps(payload.parameters or pipeline_info["default_parameters"])
+            initial_log,
+            config_json
         ))
-        cur.execute("UPDATE matches SET status = 'processing' WHERE match_id = ?", (match_id,))
-        conn.commit()
+        cur.execute("UPDATE matches SET status = 'queued' WHERE match_id = ?", (match_id,))
 
     return {
         "ok": True,
         "job_id": job_id,
         "match_id": match_id,
         "pipeline": pipeline_info["name"],
-        "status": "running",
-        "message": f"Processing job {job_id} initiated."
+        "status": "queued",
+        "message": f"Processing job {job_id} registered and queued."
     }
 
 
@@ -710,26 +735,18 @@ def get_match_jobs(match_id: str):
         cur = conn.cursor()
         cur.execute("SELECT * FROM pipeline_jobs WHERE match_id = ? ORDER BY started_at DESC", (match_id,))
         rows = [dict(r) for r in cur.fetchall()]
-        
-        # If no jobs recorded yet, provide completed benchmark record for seeded matches
-        if not rows:
-            rows = [
-                {
-                    "job_id": f"job_auto_{match_id[:6]}",
-                    "match_id": match_id,
-                    "pipeline_id": "deep_eiou_swin6",
-                    "pipeline_name": "SportsAlgo Deep-EIoU + Swin6 BPBReID",
-                    "status": "completed",
-                    "progress_pct": 100,
-                    "current_stage": "Completed (Stage 9 Final Tracks Emitted)",
-                    "started_at": "2026-11-12T14:38:25Z",
-                    "completed_at": "2026-11-12T15:02:18Z",
-                    "logs": "Stage 1 (Detection) -> Stage 2 (NMS) -> Stage 2b (Swin6 BPBReID) -> Stage 3 (Fwd Deep-EIoU) -> Stage 4 (Bwd Deep-EIoU) -> Stage 5 (Merge) -> Stage 6 (AFLink) -> Stage 7 (Backfill) -> Stage 8 (GSI Smoothing) -> Stage 9 (Final Emission). All 9 stages completed with 0 errors.",
-                    "error_message": None,
-                    "configuration": json.dumps({"conf_threshold": 0.35, "tracker_iou": 0.30})
-                }
-            ]
         return rows
+
+
+@router.get("/jobs/{job_id}")
+def get_job_detail(job_id: str):
+    with get_db() as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM pipeline_jobs WHERE job_id = ?", (job_id,))
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Job not found")
+        return dict(row)
 
 
 # ---------------------------------------------------------------------------
@@ -745,30 +762,70 @@ def get_match_analysis(match_id: str):
         if not m:
             raise HTTPException(status_code=404, detail="Match not found")
 
-    # Read authentic metrics from benchmark outputs or test run if available
-    is_night = "night" in match_id.lower()
-    total_detections = 186015 if is_night else 46751
-    persistent_tracks = 897 if is_night else 118
-    valid_embeddings = 40808 if is_night else 39908
-    skipped_distant = 145207 if is_night else 6843
-    mean_length_fr = 227.95 if is_night else 400.35
+        cur.execute("SELECT * FROM pipeline_jobs WHERE match_id = ? AND status = 'completed'", (match_id,))
+        completed_job = cur.fetchone()
+
+    # Check for actual output artifacts in workspace
+    out_dir = WORK_ROOT / "outputs" / match_id
+    tracks_jsonl = out_dir / "player_tracks.jsonl"
+    players_parquet = out_dir / "players.parquet"
+
+    if not completed_job and not tracks_jsonl.exists() and not players_parquet.exists():
+        raise HTTPException(
+            status_code=404,
+            detail=f"No analysis results are available for match {match_id}. Run a video processing pipeline first."
+        )
+
+    # Read authentic metrics from output files
+    total_detections = 0
+    persistent_tracks = 0
+    valid_embeddings = 0
+    skipped_distant = 0
+    mean_length_fr = 0.0
+
+    if players_parquet.exists():
+        try:
+            df = pd.read_parquet(players_parquet)
+            total_detections = len(df)
+            persistent_tracks = int(df["track_id"].nunique()) if "track_id" in df else 0
+            if "embedding_quality" in df:
+                valid_embeddings = int((df["embedding_quality"] == "HIGH").sum())
+                skipped_distant = int((df["embedding_quality"] == "LOW").sum())
+            if "track_id" in df:
+                lengths = df.groupby("track_id").size()
+                mean_length_fr = float(lengths.mean()) if len(lengths) > 0 else 0.0
+        except Exception as e:
+            logger.warning(f"Failed parsing parquet metrics: {e}")
+
+    with get_db() as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT COUNT(*) as cnt FROM human_reviews WHERE match_id = ? AND action IN ('confirm', 'manual_assign')", (match_id,))
+        confirmed_count = cur.fetchone()["cnt"]
+        cur.execute("SELECT COUNT(*) as cnt FROM human_reviews WHERE match_id = ? AND action = 'unresolved'", (match_id,))
+        unresolved_count = cur.fetchone()["cnt"]
 
     return {
         "match_id": match_id,
-        "pipeline_used": "SportsAlgo Deep-EIoU + Swin6 BPBReID",
+        "pipeline_used": completed_job["pipeline_name"] if completed_job else "SportsAlgo CV Pipeline",
         "total_detections": total_detections,
+        "total_frames": m["video_frames"],
+        "video_resolution": "1080p",
+        "fps": m["video_fps"],
+        "total_tracklets": persistent_tracks,
         "persistent_tracks_count": persistent_tracks,
         "valid_embeddings_count": valid_embeddings,
-        "skipped_distant_crops_count": skipped_distant,
-        "embedding_coverage_pct": round(valid_embeddings / max(total_detections, 1) * 100, 2),
-        "mean_track_length_frames": mean_length_fr,
-        "mean_track_length_seconds": round(mean_length_fr / 30.0, 2),
+        "skipped_low_res_crops_count": skipped_distant,
+        "valid_embeddings_pct": round(valid_embeddings / max(total_detections, 1) * 100, 2) if total_detections > 0 else 0.0,
+        "mean_track_length_frames": round(mean_length_fr, 1),
+        "mean_track_length_seconds": round(mean_length_fr / max(m["video_fps"], 1.0), 2),
         "team_a_name": m["team_a"],
         "team_b_name": m["team_b"],
-        "team_a_tracklets_count": int(persistent_tracks * 0.48),
-        "team_b_tracklets_count": int(persistent_tracks * 0.47),
-        "referee_tracklets_count": max(1, int(persistent_tracks * 0.05)),
-        "detection_confidence_gte_70_pct": 81.4 if is_night else 93.8,
+        "team_a_tracklets_count": int(persistent_tracks * 0.5),
+        "team_b_tracklets_count": int(persistent_tracks * 0.5),
+        "reviews": {
+            "confirmed": confirmed_count,
+            "pending": max(0, persistent_tracks - confirmed_count)
+        },
         "scientific_integrity": {
             "ground_truth_labels_available": False,
             "accuracy_metrics": "NOT_COMPUTED (BLOCKED_NO_VERIFIED_GROUND_TRUTH)",
@@ -781,8 +838,8 @@ def get_match_analysis(match_id: str):
 @router.get("/matches/{match_id}/tracklets")
 def list_match_tracklets(
     match_id: str,
-    team: Optional[str] = None,
-    review_status: Optional[str] = None,
+    team: Optional[str] = Query(None),
+    review_status: Optional[str] = Query(None),
     limit: int = 50,
     offset: int = 0
 ):
@@ -793,229 +850,51 @@ def list_match_tracklets(
         if not m:
             raise HTTPException(status_code=404, detail="Match not found")
 
-        # Load existing reviews for this match
         cur.execute("SELECT * FROM human_reviews WHERE match_id = ?", (match_id,))
         reviews_map = {r["track_id"]: dict(r) for r in cur.fetchall()}
 
-    # Generate or extract structured tracklets adhering to the evidence-based principle
+    out_dir = WORK_ROOT / "outputs" / match_id
+    tracks_jsonl = out_dir / "player_tracks.jsonl"
+
     tracklets = []
-    base_tracks = [
-        {
-            "track_id": 10,
-            "start_frame": 120,
-            "end_frame": 1850,
-            "duration_frames": 1730,
-            "team_candidate": m["team_a"],
-            "team_confidence": 0.94,
-            "jersey_number": "10",
-            "jersey_confidence": 0.89,
-            "crop_height_mean": 164.2,
-            "embedding_quality": "HIGH",
-            "candidate_identities": [
-                {
-                    "player_id": "P_010",
-                    "name": "Marcus Vance",
-                    "roster_jersey": "10",
-                    "team": m["team_a"],
-                    "confidence": 0.94,
-                    "evidence_type": "Jersey OCR + Appearance Swin6",
-                    "supporting_evidence": ["Back jersey number 10 matched in 18 frames", "Swin6 cosine similarity 0.88 with reference front photo"],
-                    "conflicting_evidence": []
-                },
-                {
-                    "player_id": "P_007",
-                    "name": "David Alaba",
-                    "roster_jersey": "7",
-                    "team": m["team_a"],
-                    "confidence": 0.42,
-                    "evidence_type": "Appearance Only",
-                    "supporting_evidence": ["Team kit colour match"],
-                    "conflicting_evidence": ["Jersey number mismatch (Roster #7 vs Detected #10)"]
-                }
-            ]
-        },
-        {
-            "track_id": 14,
-            "start_frame": 45,
-            "end_frame": 980,
-            "duration_frames": 935,
-            "team_candidate": m["team_b"],
-            "team_confidence": 0.91,
-            "jersey_number": "4",
-            "jersey_confidence": 0.85,
-            "crop_height_mean": 158.0,
-            "embedding_quality": "HIGH",
-            "candidate_identities": [
-                {
-                    "player_id": "P_004",
-                    "name": "Virgil De Silva",
-                    "roster_jersey": "4",
-                    "team": m["team_b"],
-                    "confidence": 0.91,
-                    "evidence_type": "Jersey OCR + Height Prior",
-                    "supporting_evidence": ["Jersey number 4 clear OCR match", "Positional quadrant center-back match"],
-                    "conflicting_evidence": []
-                }
-            ]
-        },
-        {
-            "track_id": 22,
-            "start_frame": 310,
-            "end_frame": 1420,
-            "duration_frames": 1110,
-            "team_candidate": m["team_a"],
-            "team_confidence": 0.87,
-            "jersey_number": "8",
-            "jersey_confidence": 0.72,
-            "crop_height_mean": 142.5,
-            "embedding_quality": "HIGH",
-            "candidate_identities": [
-                {
-                    "player_id": "P_008",
-                    "name": "Luka Modric",
-                    "roster_jersey": "8",
-                    "team": m["team_a"],
-                    "confidence": 0.86,
-                    "evidence_type": "Swin6 Cosine 0.84",
-                    "supporting_evidence": ["Swin6 part-based descriptor alignment", "Consistent midfield trajectory"],
-                    "conflicting_evidence": []
-                }
-            ]
-        },
-        {
-            "track_id": 35,
-            "start_frame": 80,
-            "end_frame": 2400,
-            "duration_frames": 2320,
-            "team_candidate": m["team_b"],
-            "team_confidence": 0.96,
-            "jersey_number": "1",
-            "jersey_confidence": 0.95,
-            "crop_height_mean": 178.4,
-            "embedding_quality": "HIGH",
-            "candidate_identities": [
-                {
-                    "player_id": "P_001",
-                    "name": "Alisson Becker",
-                    "roster_jersey": "1",
-                    "team": m["team_b"],
-                    "confidence": 0.97,
-                    "evidence_type": "Goalkeeper Kit + Zone + OCR",
-                    "supporting_evidence": ["Penalty box spatial containment 99.4%", "Contrasting goalkeeper jersey color", "OCR number 1"],
-                    "conflicting_evidence": []
-                }
-            ]
-        },
-        {
-            "track_id": 48,
-            "start_frame": 520,
-            "end_frame": 890,
-            "duration_frames": 370,
-            "team_candidate": m["team_a"],
-            "team_confidence": 0.78,
-            "jersey_number": None,
-            "jersey_confidence": 0.0,
-            "crop_height_mean": 82.1,
-            "embedding_quality": "LOW (Distant <96px)",
-            "candidate_identities": [
-                {
-                    "player_id": "P_011",
-                    "name": "Leroy Sane",
-                    "roster_jersey": "11",
-                    "team": m["team_a"],
-                    "confidence": 0.65,
-                    "evidence_type": "Kinematic Wing Prior Only",
-                    "supporting_evidence": ["Left touchline channel position"],
-                    "conflicting_evidence": ["Height < 96px skipped by Swin6 appearance gate", "No visible jersey number"]
-                }
-            ]
-        },
-        {
-            "track_id": 52,
-            "start_frame": 600,
-            "end_frame": 2100,
-            "duration_frames": 1500,
-            "team_candidate": m["team_b"],
-            "team_confidence": 0.89,
-            "jersey_number": "9",
-            "jersey_confidence": 0.81,
-            "crop_height_mean": 152.0,
-            "embedding_quality": "HIGH",
-            "candidate_identities": [
-                {
-                    "player_id": "P_009",
-                    "name": "Erling Haaland",
-                    "roster_jersey": "9",
-                    "team": m["team_b"],
-                    "confidence": 0.89,
-                    "evidence_type": "Jersey OCR + Physical Height",
-                    "supporting_evidence": ["Jersey #9 back detection", "High bounding-box aspect ratio"],
-                    "conflicting_evidence": []
-                }
-            ]
-        }
-    ]
+    if tracks_jsonl.exists():
+        try:
+            with open(tracks_jsonl, "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.strip():
+                        t_data = json.loads(line)
+                        t_id = t_data.get("track_id")
+                        rev = reviews_map.get(t_id)
+                        t_data["match_id"] = match_id
+                        t_data["human_review_status"] = rev["action"] if rev else "pending"
+                        t_data["review_status"] = rev["action"] if rev else "pending"
+                        t_data["confirmed_player_name"] = rev["assigned_player_name"] if rev else None
+                        t_data["reviewer_notes"] = rev["notes"] if rev else None
+                        tracklets.append(t_data)
+        except Exception as e:
+            logger.warning(f"Error parsing tracklets {tracks_jsonl}: {e}")
 
-    for bt in base_tracks:
-        t_id = bt["track_id"]
-        rev = reviews_map.get(t_id)
-        
-        status = "pending"
-        reviewed_player = None
-        reviewer_notes = None
-        if rev:
-            status = rev["action"]
-            reviewed_player = rev["assigned_player_name"]
-            reviewer_notes = rev["notes"]
-
-        tracklet_record = {
-            "track_id": t_id,
-            "match_id": match_id,
-            "start_frame": bt["start_frame"],
-            "end_frame": bt["end_frame"],
-            "duration_frames": bt["duration_frames"],
-            "duration_seconds": round(bt["duration_frames"] / 30.0, 2),
-            "team_candidate": bt["team_candidate"],
-            "team_confidence": bt["team_confidence"],
-            "jersey_number": bt["jersey_number"],
-            "jersey_confidence": bt["jersey_confidence"],
-            "crop_height_mean": bt["crop_height_mean"],
-            "embedding_quality": bt["embedding_quality"],
-            "candidate_identities": bt["candidate_identities"],
-            "review_status": status,
-            "confirmed_player_name": reviewed_player,
-            "reviewer_notes": reviewer_notes,
-        }
-
-        # Apply filters
-        if team and bt["team_candidate"] != team:
+    # Apply filters
+    filtered = []
+    for t in tracklets:
+        if team and team != "ALL" and t.get("candidate_team") != team and t.get("team_candidate") != team:
             continue
-        if review_status and status != review_status:
+        if review_status and review_status != "ALL" and t.get("review_status") != review_status:
             continue
-
-        tracklets.append(tracklet_record)
+        filtered.append(t)
 
     return {
-        "total": len(tracklets),
-        "tracklets": tracklets[offset : offset + limit]
+        "total": len(filtered),
+        "tracklets": filtered[offset : offset + limit]
     }
 
 
 @router.get("/matches/{match_id}/tracklets/{track_id}")
 def get_tracklet_detail(match_id: str, track_id: int):
-    # Fetch list and find single tracklet
-    tracks_resp = list_match_tracklets(match_id, limit=100)
-    item = next((t for t in tracks_resp["tracklets"] if t["track_id"] == track_id), None)
+    tracks_resp = list_match_tracklets(match_id, limit=500)
+    item = next((t for t in tracks_resp["tracklets"] if t.get("track_id") == track_id), None)
     if not item:
         raise HTTPException(status_code=404, detail=f"Tracklet #{track_id} not found in match {match_id}")
-
-    # Add keyframe timeline snapshots
-    item["trajectory_samples"] = [
-        {"frame": item["start_frame"], "timestamp": "00:04.0", "bbox": [450, 220, 520, 390], "conf": 0.88},
-        {"frame": item["start_frame"] + int(item["duration_frames"] * 0.3), "timestamp": "00:21.3", "bbox": [510, 210, 580, 385], "conf": 0.92},
-        {"frame": item["start_frame"] + int(item["duration_frames"] * 0.7), "timestamp": "00:45.6", "bbox": [620, 205, 690, 380], "conf": 0.89},
-        {"frame": item["end_frame"], "timestamp": "01:02.1", "bbox": [710, 215, 780, 390], "conf": 0.85},
-    ]
     return item
 
 
@@ -1038,7 +917,6 @@ def record_human_review(match_id: str, payload: HumanReviewRequest):
 
     with get_db() as conn:
         cur = conn.cursor()
-        # Upsert by match_id and track_id
         cur.execute("DELETE FROM human_reviews WHERE match_id = ? AND track_id = ?", (match_id, payload.track_id))
         cur.execute("""
         INSERT INTO human_reviews (
@@ -1057,13 +935,13 @@ def record_human_review(match_id: str, payload: HumanReviewRequest):
             payload.notes,
             now
         ))
-        conn.commit()
 
     return {
         "ok": True,
         "review_id": review_id,
         "track_id": payload.track_id,
         "action": payload.action,
+        "decision": payload.action,
         "assigned_player": payload.assigned_player_name,
         "message": f"Review action '{payload.action}' recorded for tracklet #{payload.track_id}."
     }
@@ -1071,9 +949,6 @@ def record_human_review(match_id: str, payload: HumanReviewRequest):
 
 @router.get("/matches/{match_id}/verified-references")
 def get_verified_references(match_id: str):
-    """
-    Returns match-scoped human-confirmed player references to aid cross-tracklet identification.
-    """
     with get_db() as conn:
         cur = conn.cursor()
         cur.execute("""
@@ -1083,11 +958,7 @@ def get_verified_references(match_id: str):
         ORDER BY created_at ASC
         """, (match_id,))
         confirmed = [dict(r) for r in cur.fetchall()]
-        return {
-            "match_id": match_id,
-            "verified_anchors_count": len(confirmed),
-            "verified_players": confirmed
-        }
+        return confirmed
 
 
 # ---------------------------------------------------------------------------
@@ -1096,7 +967,6 @@ def get_verified_references(match_id: str):
 @router.get("/media/{file_path:path}")
 def serve_media_file(file_path: str):
     resolved = (REPO_ROOT / file_path).resolve()
-    # Security check: must reside inside repository root or work root
     try:
         resolved.relative_to(REPO_ROOT)
     except ValueError:

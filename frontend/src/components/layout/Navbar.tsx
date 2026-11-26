@@ -36,9 +36,9 @@ export const Navbar: React.FC = () => {
               onClick={() => setDropdownOpen(!dropdownOpen)}
               className="flex items-center gap-2 px-3 py-1.5 rounded bg-slate-900 border border-slate-700/70 hover:border-slate-600 text-sm font-medium text-slate-200 transition-colors shadow-sm"
             >
-              <div className="w-2 h-2 rounded-full bg-rose-500 animate-pulse" />
+              <div className={`w-2 h-2 rounded-full ${currentMatch ? 'bg-rose-500 animate-pulse' : 'bg-slate-600'}`} />
               <span className="max-w-[260px] truncate">
-                {currentMatch ? currentMatch.name : 'Select Match...'}
+                {currentMatch ? currentMatch.name : 'Select or Create Match...'}
               </span>
               <ChevronDown className="w-4 h-4 text-slate-400 ml-1" />
             </button>

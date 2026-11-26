@@ -64,6 +64,17 @@ export const PipelinesRegistryPage: React.FC = () => {
                     <span className="px-2 py-0.5 rounded font-mono text-xs font-semibold bg-[#162032] text-slate-300 border border-[#1e293b]">
                       v{pipe.version}
                     </span>
+                    <span className={`px-2 py-0.5 rounded text-[11px] font-semibold ${
+                      pipe.status === 'Available'
+                        ? 'bg-emerald-950/80 text-emerald-300 border border-emerald-800/60'
+                        : pipe.status === 'Experimental'
+                        ? 'bg-amber-950/80 text-amber-300 border border-amber-800/60'
+                        : pipe.status === 'Running'
+                        ? 'bg-blue-950/80 text-blue-300 border border-blue-800/60 animate-pulse'
+                        : 'bg-slate-800 text-slate-400 border border-slate-700'
+                    }`}>
+                      {pipe.status || 'Available'}
+                    </span>
                     {pipe.is_default && (
                       <span className="px-2.5 py-0.5 rounded text-xs font-bold bg-[#e11d48] text-white">
                         Production Default
@@ -74,10 +85,17 @@ export const PipelinesRegistryPage: React.FC = () => {
                 </div>
 
                 <div className="shrink-0 text-right">
-                  <span className="text-xs text-emerald-400 font-medium flex items-center gap-1.5 sm:justify-end">
-                    <CheckCircle2 className="w-4 h-4" />
-                    <span>Registered & Verified</span>
-                  </span>
+                  {pipe.verified ? (
+                    <span className="text-xs text-emerald-400 font-medium flex items-center gap-1.5 sm:justify-end">
+                      <CheckCircle2 className="w-4 h-4" />
+                      <span>Verified Engine</span>
+                    </span>
+                  ) : (
+                    <span className="text-xs text-amber-400 font-medium flex items-center gap-1.5 sm:justify-end">
+                      <Info className="w-4 h-4" />
+                      <span>Unverified / Experimental</span>
+                    </span>
+                  )}
                   <span className="text-[11px] text-slate-500 font-mono">Engine: Python 3.11</span>
                 </div>
               </div>

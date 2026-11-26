@@ -13,6 +13,8 @@ import { AnalysisWorkspacePage } from '@/pages/AnalysisWorkspacePage'
 import { HumanReviewPage } from '@/pages/HumanReviewPage'
 import { PipelinesRegistryPage } from '@/pages/PipelinesRegistryPage'
 
+import { useMatchStore } from '@/store/useMatchStore'
+
 const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
@@ -23,9 +25,13 @@ const queryClient = new QueryClient({
   },
 })
 
-// Default match router helper for top-level shortcuts
+// Match router helper: redirects to active match hub or matches list if none selected
 function DefaultMatchRedirect({ target }: { target: string }) {
-  return <Navigate to={`/matches/match_demo_day/${target}`} replace />
+  const activeMatchId = useMatchStore((s) => s.activeMatchId)
+  if (!activeMatchId) {
+    return <Navigate to="/matches" replace />
+  }
+  return <Navigate to={`/matches/${activeMatchId}/${target}`} replace />
 }
 
 export function App() {

@@ -96,6 +96,8 @@ export interface PipelineDefinition {
   id: string
   name: string
   version: string
+  status?: string
+  verified?: boolean
   description: string
   supported_conditions: string[]
   recommended_for: string

@@ -133,13 +133,19 @@ export const MatchesListPage: React.FC = () => {
       ) : data?.matches.length === 0 ? (
         <div className="text-center py-16 bg-[#101726] border border-[#1e293b] rounded-xl space-y-3">
           <Trophy className="w-10 h-10 text-slate-600 mx-auto" />
-          <h3 className="text-base font-semibold text-slate-300">No matches found</h3>
+          <h3 className="text-base font-semibold text-slate-300">
+            {search || competitionFormat !== 'All' || identificationCondition !== 'All' || status !== 'All'
+              ? 'No matches match the selected filters'
+              : 'No matches have been created yet.'}
+          </h3>
           <p className="text-sm text-slate-500 max-w-sm mx-auto">
-            Try adjusting your search filters or create a new match to get started.
+            {search || competitionFormat !== 'All' || identificationCondition !== 'All' || status !== 'All'
+              ? 'Try clearing your search query or dropdown filters.'
+              : 'Create a match to configure teams, upload visual reference photos, and run video tracking.'}
           </p>
           <Link
             to="/matches/new"
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#e11d48] hover:bg-[#be123c] text-white text-xs font-semibold"
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#e11d48] hover:bg-[#be123c] text-white text-xs font-semibold shadow-sm transition-colors"
           >
             <Plus className="w-4 h-4" />
             <span>Create Match</span>

@@ -163,67 +163,84 @@ export const DashboardPage: React.FC = () => {
           </div>
 
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead>
-                <tr className="border-b border-slate-800 text-slate-400 uppercase tracking-wider text-[10px]">
-                  <th className="pb-2.5 font-semibold">Match Details</th>
-                  <th className="pb-2.5 font-semibold">Format & Conditions</th>
-                  <th className="pb-2.5 font-semibold">Status</th>
-                  <th className="pb-2.5 font-semibold text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/60">
-                {stats.recent_matches.map((match) => (
-                  <tr key={match.match_id} className="hover:bg-slate-900/40 transition-colors group">
-                    <td className="py-3 pr-4">
-                      <div className="font-semibold text-slate-200 group-hover:text-white">{match.name}</div>
-                      <div className="text-[11px] text-slate-400 flex items-center gap-2 mt-0.5">
-                        <span className="flex items-center gap-1">
-                          <Calendar className="w-3 h-3 text-slate-400" />
-                          {match.match_date}
-                        </span>
-                        <span>•</span>
-                        <span>{match.team_a} vs {match.team_b}</span>
-                      </div>
-                    </td>
-                    <td className="py-3 pr-4">
-                      <div className="text-slate-300 font-medium">{match.competition_format}</div>
-                      <div className="text-[10px] text-slate-400 mt-0.5">{match.identification_conditions}</div>
-                    </td>
-                    <td className="py-3 pr-4">
-                      <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] font-medium font-mono ${
-                        match.status === 'completed'
-                          ? 'bg-emerald-950/50 text-emerald-300 border border-emerald-800/50'
-                          : match.status === 'processing'
-                          ? 'bg-amber-950/50 text-amber-300 border border-amber-800/50 animate-pulse'
-                          : 'bg-slate-800 text-slate-300'
-                      }`}>
-                        {match.status === 'completed' && <CheckCircle2 className="w-3 h-3 text-emerald-400" />}
-                        {match.status}
-                      </span>
-                    </td>
-                    <td className="py-3 text-right space-x-2">
-                      <Link
-                        to="/analysis"
-                        onClick={() => setActiveMatchId(match.match_id)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition-colors"
-                      >
-                        <Eye className="w-3 h-3" />
-                        <span>Analysis</span>
-                      </Link>
-                      <Link
-                        to="/review"
-                        onClick={() => setActiveMatchId(match.match_id)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-rose-950/60 hover:bg-rose-900/80 text-rose-300 border border-rose-800/40 text-xs font-medium transition-colors"
-                      >
-                        <UserCheck className="w-3 h-3" />
-                        <span>Review</span>
-                      </Link>
-                    </td>
+            {stats.recent_matches.length === 0 ? (
+              <div className="py-12 text-center text-slate-400 space-y-3">
+                <Trophy className="w-8 h-8 text-slate-600 mx-auto" />
+                <div className="text-sm font-medium text-slate-300">No matches have been created yet.</div>
+                <p className="text-xs text-slate-500 max-w-sm mx-auto">
+                  Create a match with competition format, visual conditions, and video to begin analysis.
+                </p>
+                <Link
+                  to="/matches/new"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold shadow-sm transition-colors"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Create First Match</span>
+                </Link>
+              </div>
+            ) : (
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="border-b border-slate-800 text-slate-400 uppercase tracking-wider text-[10px]">
+                    <th className="pb-2.5 font-semibold">Match Details</th>
+                    <th className="pb-2.5 font-semibold">Format & Conditions</th>
+                    <th className="pb-2.5 font-semibold">Status</th>
+                    <th className="pb-2.5 font-semibold text-right">Actions</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60">
+                  {stats.recent_matches.map((match) => (
+                    <tr key={match.match_id} className="hover:bg-slate-900/40 transition-colors group">
+                      <td className="py-3 pr-4">
+                        <div className="font-semibold text-slate-200 group-hover:text-white">{match.name}</div>
+                        <div className="text-[11px] text-slate-400 flex items-center gap-2 mt-0.5">
+                          <span className="flex items-center gap-1">
+                            <Calendar className="w-3 h-3 text-slate-400" />
+                            {match.match_date}
+                          </span>
+                          <span>•</span>
+                          <span>{match.team_a} vs {match.team_b}</span>
+                        </div>
+                      </td>
+                      <td className="py-3 pr-4">
+                        <div className="text-slate-300 font-medium">{match.competition_format}</div>
+                        <div className="text-[10px] text-slate-400 mt-0.5">{match.identification_conditions}</div>
+                      </td>
+                      <td className="py-3 pr-4">
+                        <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] font-medium font-mono ${
+                          match.status === 'completed'
+                            ? 'bg-emerald-950/50 text-emerald-300 border border-emerald-800/50'
+                            : match.status === 'processing'
+                            ? 'bg-amber-950/50 text-amber-300 border border-amber-800/50 animate-pulse'
+                            : 'bg-slate-800 text-slate-300'
+                        }`}>
+                          {match.status === 'completed' && <CheckCircle2 className="w-3 h-3 text-emerald-400" />}
+                          {match.status}
+                        </span>
+                      </td>
+                      <td className="py-3 text-right space-x-2">
+                        <Link
+                          to="/analysis"
+                          onClick={() => setActiveMatchId(match.match_id)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition-colors"
+                        >
+                          <Eye className="w-3 h-3" />
+                          <span>Analysis</span>
+                        </Link>
+                        <Link
+                          to="/review"
+                          onClick={() => setActiveMatchId(match.match_id)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-rose-950/60 hover:bg-rose-900/80 text-rose-300 border border-rose-800/40 text-xs font-medium transition-colors"
+                        >
+                          <UserCheck className="w-3 h-3" />
+                          <span>Review</span>
+                        </Link>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
           </div>
         </div>
 
@@ -238,26 +255,35 @@ export const DashboardPage: React.FC = () => {
           </div>
 
           <div className="space-y-3.5">
-            {stats.recent_activity.map((job) => (
-              <div key={job.job_id} className="p-3 rounded bg-slate-900/60 border border-slate-800/80 space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                    <span>{job.pipeline_name}</span>
-                  </span>
-                  <span className="text-[10px] text-slate-400 flex items-center gap-1 font-mono">
-                    <Clock className="w-3 h-3" /> {new Date(job.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                  </span>
-                </div>
-                <div className="text-[11px] text-slate-400 font-medium truncate">
-                  Match: <span className="text-slate-300 font-mono">{job.match_id}</span>
-                </div>
-                <div className="flex items-center justify-between text-[11px] text-slate-400">
-                  <span>{job.current_stage || 'Complete'}</span>
-                  <span className="font-mono text-rose-400">{job.progress_pct}%</span>
-                </div>
+            {stats.recent_activity.length === 0 ? (
+              <div className="py-12 text-center text-slate-400 space-y-2">
+                <Clock className="w-6 h-6 text-slate-600 mx-auto" />
+                <div className="text-xs text-slate-400 font-medium">No recent activity.</div>
+                <p className="text-[11px] text-slate-500">Pipeline runs and verification events will appear here.</p>
               </div>
-            ))}
+            ) : (
+              stats.recent_activity.map((act: any) => (
+                <div key={act.id} className="p-3 rounded bg-slate-900/60 border border-slate-800/80 space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                      <span>{act.title}</span>
+                    </span>
+                    <span className="text-[10px] text-slate-400 flex items-center gap-1 font-mono">
+                      <Clock className="w-3 h-3" />
+                      {act.timestamp ? new Date(act.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Recent'}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-400 font-medium truncate">
+                    Match: <span className="text-slate-300 font-mono">{act.match_id}</span>
+                  </div>
+                  <div className="flex items-center justify-between text-[11px] text-slate-400">
+                    <span>{act.current_stage || act.details || 'Event logged'}</span>
+                    <span className="font-mono text-rose-400">{act.progress_pct ?? 100}%</span>
+                  </div>
+                </div>
+              ))
+            )}
           </div>
 
           <div className="pt-2 border-t border-slate-800/80">

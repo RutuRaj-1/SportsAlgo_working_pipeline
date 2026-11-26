@@ -14,7 +14,7 @@ interface MatchStoreState {
 export const useMatchStore = create<MatchStoreState>()(
   persist(
     (set) => ({
-      activeMatchId: 'match_night_01',
+      activeMatchId: null,
       activeMatch: null,
       setActiveMatch: (match) => set({ activeMatchId: match.match_id, activeMatch: match }),
       setActiveMatchId: (matchId) => set({ activeMatchId: matchId }),

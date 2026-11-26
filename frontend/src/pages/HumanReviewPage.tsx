@@ -193,44 +193,56 @@ export const HumanReviewPage: React.FC = () => {
 
           {/* Queue List */}
           <div className="space-y-2 max-h-[640px] overflow-y-auto pr-1">
-            {filteredTracklets.map((t: Tracklet) => {
-              const isSelected = activeTracklet?.track_id === t.track_id
-              return (
-                <div
-                  key={t.track_id}
-                  onClick={() => setSelectedTrackletId(t.track_id)}
-                  className={`p-3 rounded-lg border cursor-pointer transition-all ${
-                    isSelected
-                      ? 'bg-[#162032] border-[#e11d48] shadow-md'
-                      : 'bg-[#121927] border-[#1e293b] hover:border-slate-600'
-                  }`}
-                >
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="font-mono font-bold text-white">Tracklet #{t.track_id}</span>
-                    <span
-                      className={`px-2 py-0.5 rounded text-[10px] font-semibold ${
-                        t.human_review_status === 'confirm'
-                          ? 'bg-emerald-950 text-emerald-400 border border-emerald-800'
-                          : t.human_review_status === 'reject'
-                          ? 'bg-rose-950 text-rose-400 border border-rose-800'
-                          : 'bg-amber-950/80 text-amber-400 border border-amber-800/50'
-                      }`}
-                    >
-                      {t.human_review_status.toUpperCase()}
-                    </span>
-                  </div>
+            {filteredTracklets.length === 0 ? (
+              <div className="py-12 text-center text-slate-500 space-y-2">
+                <UserCheck className="w-8 h-8 text-slate-700 mx-auto" />
+                <div className="text-xs font-semibold text-slate-400">No identities awaiting review</div>
+                <p className="text-[11px] text-slate-600">
+                  {filterMode === 'pending'
+                    ? 'All emitted tracklets have been reviewed or no tracklets exist for this match.'
+                    : `No tracklets with review status '${filterMode}'.`}
+                </p>
+              </div>
+            ) : (
+              filteredTracklets.map((t: Tracklet) => {
+                const isSelected = activeTracklet?.track_id === t.track_id
+                return (
+                  <div
+                    key={t.track_id}
+                    onClick={() => setSelectedTrackletId(t.track_id)}
+                    className={`p-3 rounded-lg border cursor-pointer transition-all ${
+                      isSelected
+                        ? 'bg-[#162032] border-[#e11d48] shadow-md'
+                        : 'bg-[#121927] border-[#1e293b] hover:border-slate-600'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-mono font-bold text-white">Tracklet #{t.track_id}</span>
+                      <span
+                        className={`px-2 py-0.5 rounded text-[10px] font-semibold ${
+                          t.human_review_status === 'confirm'
+                            ? 'bg-emerald-950 text-emerald-400 border border-emerald-800'
+                            : t.human_review_status === 'reject'
+                            ? 'bg-rose-950 text-rose-400 border border-rose-800'
+                            : 'bg-amber-950/80 text-amber-400 border border-amber-800/50'
+                        }`}
+                      >
+                        {t.human_review_status.toUpperCase()}
+                      </span>
+                    </div>
 
-                  <div className="mt-2 text-xs font-semibold text-slate-200">
-                    {t.candidates[0]?.name || 'Unidentified'}
-                  </div>
+                    <div className="mt-2 text-xs font-semibold text-slate-200">
+                      {t.candidates?.[0]?.name || 'Unidentified'}
+                    </div>
 
-                  <div className="mt-1 flex items-center justify-between text-[11px] text-slate-500">
-                    <span>{t.candidate_team}</span>
-                    <span className="font-mono">{t.duration_seconds}s</span>
+                    <div className="mt-1 flex items-center justify-between text-[11px] text-slate-500">
+                      <span>{t.candidate_team}</span>
+                      <span className="font-mono">{t.duration_seconds}s</span>
+                    </div>
                   </div>
-                </div>
-              )
-            })}
+                )
+              })
+            )}
           </div>
         </div>
 
@@ -458,8 +470,12 @@ export const HumanReviewPage: React.FC = () => {
               </div>
             </div>
           ) : (
-            <div className="flex items-center justify-center min-h-[400px] text-slate-500 text-xs">
-              Select a tracklet to begin human verification.
+            <div className="flex flex-col items-center justify-center min-h-[420px] text-slate-500 text-xs space-y-3 p-8 text-center bg-[#0d131f] rounded-xl border border-[#1e293b]">
+              <UserCheck className="w-10 h-10 text-slate-700 mx-auto" />
+              <div className="text-sm font-semibold text-slate-300">No Tracklet Selected for Verification</div>
+              <p className="text-xs text-slate-500 max-w-sm">
+                When video tracking completes, candidate tracklets requiring human review will appear in the queue on the left.
+              </p>
             </div>
           )}
         </div>

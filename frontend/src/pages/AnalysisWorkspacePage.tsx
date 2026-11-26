@@ -65,6 +65,40 @@ export const AnalysisWorkspacePage: React.FC = () => {
     loadData()
   }, [activeMatchId, teamFilter, statusFilter])
 
+  if (!loading && !summary && tracklets.length === 0) {
+    return (
+      <div className="space-y-6">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-2 border-b border-slate-800">
+          <div>
+            <h1 className="text-2xl font-bold tracking-tight text-white flex items-center gap-2.5">
+              <Layers className="w-6 h-6 text-rose-500" />
+              <span>Analysis Workspace</span>
+            </h1>
+            <p className="text-xs text-slate-400 mt-1">
+              Inspection workspace for Deep-EIoU tracklets, Swin6 appearance representations, and AI-proposed candidate evidence.
+            </p>
+          </div>
+        </div>
+
+        <div className="py-20 text-center bg-[#0D131F] border border-slate-800 rounded-xl space-y-4">
+          <Layers className="w-12 h-12 text-slate-600 mx-auto" />
+          <h2 className="text-base font-semibold text-slate-200">No analysis results are available for this match.</h2>
+          <p className="text-xs text-slate-400 max-w-md mx-auto">
+            This match has not been processed through the computer vision pipeline yet. Upload a match video and initiate a pipeline job to generate tracklets and appearance representations.
+          </p>
+          <div className="pt-2">
+            <Link
+              to="/processing"
+              className="inline-flex items-center gap-2 px-4 py-2 rounded bg-rose-600 hover:bg-rose-500 text-white font-semibold text-xs tracking-wide uppercase transition-colors shadow-sm"
+            >
+              <span>Go to Video Processing</span>
+            </Link>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
   return (
     <div className="space-y-6">
       {/* Header */}
@@ -183,7 +217,41 @@ export const AnalysisWorkspacePage: React.FC = () => {
               {tracklets.map((t) => {
                 const isSelected = selectedTracklet?.track_id === t.track_id
                 const topCandidate = t.candidates.length > 0 ? t.candidates[0] : null
-                return (
+                if (!loading && !summary && tracklets.length === 0) {
+    return (
+      <div className="space-y-6">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-2 border-b border-slate-800">
+          <div>
+            <h1 className="text-2xl font-bold tracking-tight text-white flex items-center gap-2.5">
+              <Layers className="w-6 h-6 text-rose-500" />
+              <span>Analysis Workspace</span>
+            </h1>
+            <p className="text-xs text-slate-400 mt-1">
+              Inspection workspace for Deep-EIoU tracklets, Swin6 appearance representations, and AI-proposed candidate evidence.
+            </p>
+          </div>
+        </div>
+
+        <div className="py-20 text-center bg-[#0D131F] border border-slate-800 rounded-xl space-y-4">
+          <Layers className="w-12 h-12 text-slate-600 mx-auto" />
+          <h2 className="text-base font-semibold text-slate-200">No analysis results are available for this match.</h2>
+          <p className="text-xs text-slate-400 max-w-md mx-auto">
+            This match has not been processed through the computer vision pipeline yet. Upload a match video and initiate a pipeline job to generate tracklets and appearance representations.
+          </p>
+          <div className="pt-2">
+            <Link
+              to="/processing"
+              className="inline-flex items-center gap-2 px-4 py-2 rounded bg-rose-600 hover:bg-rose-500 text-white font-semibold text-xs tracking-wide uppercase transition-colors shadow-sm"
+            >
+              <span>Go to Video Processing</span>
+            </Link>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  return (
                   <div
                     key={t.track_id}
                     onClick={() => setSelectedTracklet(t)}
