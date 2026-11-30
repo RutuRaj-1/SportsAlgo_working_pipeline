@@ -18,6 +18,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from src.config import (
+    TRACKER_BACKEND,
     TRACKER_MAX_AGE,
     TRACKER_MIN_HITS,
     TRACKER_IOU_THRESH,
@@ -37,6 +38,15 @@ from src.config import (
     STAGE3_APP_MATCH_ENABLED,
     STAGE3_APP_MATCH_LAMBDA,
     STAGE3_APP_MATCH_MIN_AGE,
+    OCSORT_ENABLED,
+    OCSORT_MAX_AGE,
+    OCSORT_MIN_HITS,
+    OCSORT_IOU_THRESH,
+    OCSORT_DELTA_T,
+    OCSORT_INERTIA,
+    OCSORT_USE_OCR,
+    OCSORT_OCR_IOU_THRESH,
+    OCSORT_ORU_MIN_GAP,
 )
 from src.exp_det_track.stage_2_nms import load_nms_detections
 from src.exp_det_track.utils import (
@@ -45,6 +55,9 @@ from src.exp_det_track.utils import (
     validate_schema,
 )
 from src.exp_det_track.tracker.boosttrack import BoostTracker, Detection
+from src.exp_det_track.tracker.deep_eiou import DeepEIoUTracker
+from src.exp_det_track.contracts.schemas import DetectionRecord
+from src.exp_det_track.contracts.config_schema import DeepEIoUTrackerConfig
 from src.exp_det_track.tracker.gmc import ORB_GMC
 from src.exp_det_track.postprocess.reid_appearance import load_embeddings
 
@@ -101,12 +114,28 @@ def run(
     iou_thresh: Optional[float] = None,
     gmc_enabled: Optional[bool] = None,
     gmc_downscale: Optional[float] = None,
+    ocsort_enabled: Optional[bool] = None,
+    ocsort_delta_t: Optional[int] = None,
+    ocsort_inertia: Optional[float] = None,
+    ocsort_use_ocr: Optional[bool] = None,
+    ocsort_ocr_iou_thresh: Optional[float] = None,
 ) -> Path:
 
     # --- Resolve parameters from config defaults ---
-    _max_age     = max_age     if max_age is not None     else TRACKER_MAX_AGE
-    _min_hits    = min_hits    if min_hits is not None    else TRACKER_MIN_HITS
-    _iou_thresh  = iou_thresh  if iou_thresh is not None  else TRACKER_IOU_THRESH
+    _ocsort_enabled = ocsort_enabled if ocsort_enabled is not None else OCSORT_ENABLED
+    _ocsort_delta_t = ocsort_delta_t if ocsort_delta_t is not None else OCSORT_DELTA_T
+    _ocsort_inertia = ocsort_inertia if ocsort_inertia is not None else OCSORT_INERTIA
+    _ocsort_use_ocr = ocsort_use_ocr if ocsort_use_ocr is not None else OCSORT_USE_OCR
+    _ocsort_ocr_iou = ocsort_ocr_iou_thresh if ocsort_ocr_iou_thresh is not None else OCSORT_OCR_IOU_THRESH
+
+    if _ocsort_enabled:
+        _max_age     = max_age     if max_age is not None     else OCSORT_MAX_AGE
+        _min_hits    = min_hits    if min_hits is not None    else OCSORT_MIN_HITS
+        _iou_thresh  = iou_thresh  if iou_thresh is not None  else OCSORT_IOU_THRESH
+    else:
+        _max_age     = max_age     if max_age is not None     else TRACKER_MAX_AGE
+        _min_hits    = min_hits    if min_hits is not None    else TRACKER_MIN_HITS
+        _iou_thresh  = iou_thresh  if iou_thresh is not None  else TRACKER_IOU_THRESH
     _gmc_enabled = gmc_enabled if gmc_enabled is not None else ORB_GMC_ENABLED
     _gmc_ds      = gmc_downscale if gmc_downscale is not None else ORB_GMC_DOWNSCALE
 
@@ -167,23 +196,43 @@ def run(
         _log.info("[Stage 3] §3 veto + §9.3 app-match: DISABLED (no per-det embeddings loaded)")
 
     # --- Initialise tracker ---
-    tracker = BoostTracker(
-        max_age=_max_age,
-        min_hits=_min_hits,
-        iou_thresh=_iou_thresh,
-        veto_enabled=REID_INTRACK_VETO_ENABLED,
-        veto_floor=REID_INTRACK_VETO_FLOOR,
-        veto_min_age=REID_APP_MIN_TRACK_AGE,
-        oru_enabled=TRACKER_ORU_ENABLED,
-        oru_min_gap=TRACKER_ORU_MIN_GAP,
-        birth_gate_enabled=BIRTH_GATE_ENABLED,
-        birth_min_conf=BIRTH_MIN_CONF,
-        birth_min_h=BIRTH_MIN_H,
-        birth_edge_margin=BIRTH_EDGE_MARGIN,
-        app_match_enabled=STAGE3_APP_MATCH_ENABLED,
-        app_match_lambda=STAGE3_APP_MATCH_LAMBDA,
-        app_match_min_age=STAGE3_APP_MATCH_MIN_AGE,
-    )
+    _tracker_backend = TRACKER_BACKEND
+    if _tracker_backend == "deep_eiou":
+        _log.info("[Stage 3] Initializing DeepEIoUTracker (backend=deep_eiou, scales=[1.0, 1.1, 1.2, 1.3])")
+        tracker = DeepEIoUTracker(
+            config=DeepEIoUTrackerConfig(
+                max_age=_max_age,
+                min_hits=_min_hits,
+                iou_threshold=_iou_thresh,
+                track_thresh=0.60,
+                low_thresh=0.10,
+                scale_list=(1.0, 1.1, 1.2, 1.3),
+            )
+        )
+    else:
+        _log.info("[Stage 3] Initializing BoostTracker (backend=boosttrack)")
+        tracker = BoostTracker(
+            max_age=_max_age,
+            min_hits=_min_hits,
+            iou_thresh=_iou_thresh,
+            veto_enabled=REID_INTRACK_VETO_ENABLED,
+            veto_floor=REID_INTRACK_VETO_FLOOR,
+            veto_min_age=REID_APP_MIN_TRACK_AGE,
+            oru_enabled=TRACKER_ORU_ENABLED,
+            oru_min_gap=TRACKER_ORU_MIN_GAP,
+            birth_gate_enabled=BIRTH_GATE_ENABLED,
+            birth_min_conf=BIRTH_MIN_CONF,
+            birth_min_h=BIRTH_MIN_H,
+            birth_edge_margin=BIRTH_EDGE_MARGIN,
+            app_match_enabled=STAGE3_APP_MATCH_ENABLED,
+            app_match_lambda=STAGE3_APP_MATCH_LAMBDA,
+            app_match_min_age=STAGE3_APP_MATCH_MIN_AGE,
+            ocsort_enabled=_ocsort_enabled,
+            ocsort_delta_t=_ocsort_delta_t,
+            ocsort_inertia=_ocsort_inertia,
+            ocsort_use_ocr=_ocsort_use_ocr,
+            ocsort_ocr_iou_thresh=_ocsort_ocr_iou,
+        )
 
     # --- Initialise GMC ---
     gmc: Optional[ORB_GMC] = None
@@ -195,7 +244,7 @@ def run(
 
     # --- Video reader (for GMC) ---
     video_reader: Optional[_VideoFrameReader] = None
-    if _gmc_enabled:
+    if _gmc_enabled and _tracker_backend != "deep_eiou":
         video_reader = _VideoFrameReader(str(video_path_obj))
 
     # --- Forward tracking loop ---
@@ -213,53 +262,98 @@ def run(
         all_frame_ids = range(0, max_frame + 1)
 
         for frame_id in all_frame_ids:
-            # --- Build detection list for this frame ---
-            if frame_id in det_groups:
-                grp = det_groups[frame_id]
-                frame_dets: List[Detection] = []
-                for row in grp.itertuples(index=False):
-                    _det_idx = int(row.det_idx)
-                    _emb = emb_by_key.get((frame_id, _det_idx)) if emb_by_key is not None else None
-                    frame_dets.append(Detection(
-                        tlbr=np.array([row.x1, row.y1, row.x2, row.y2], dtype=np.float32),
-                        conf=float(row.conf),
-                        det_idx=_det_idx,
-                        parts=_emb[0] if _emb is not None else None,
-                        vis=_emb[1] if _emb is not None else None,
-                    ))
-            else:
-                # Frame with no detections — pass empty list; tracker ages all tracks
-                frame_dets = []
+            if _tracker_backend == "deep_eiou":
+                frame_dets_eiou: List[DetectionRecord] = []
+                if frame_id in det_groups:
+                    grp = det_groups[frame_id]
+                    for row in grp.itertuples(index=False):
+                        frame_dets_eiou.append(DetectionRecord(
+                            sequence_id=exp_id or "seq",
+                            frame_id=frame_id,
+                            det_idx=int(row.det_idx),
+                            x1=float(row.x1),
+                            y1=float(row.y1),
+                            x2=float(row.x2),
+                            y2=float(row.y2),
+                            detector_confidence=float(row.conf),
+                            source_video_hash="",
+                            class_id=0,
+                            nms_kept=True,
+                        ))
 
-            # --- Read frame BGR (for GMC) ---
-            frame_bgr: Optional[np.ndarray] = None
-            if video_reader is not None:
-                frame_bgr = video_reader.read(frame_id)
-                if frame_bgr is None:
-                    _log.warning("[Stage 3] Failed to read frame %d for GMC — skipping warp", frame_id)
-
-            # --- Tracker update ---
-            active_tracks = tracker.update(
-                detections=frame_dets,
-                frame_bgr=frame_bgr,
-                gmc=gmc,
-            )
-
-            # --- Collect output rows ---
-            if active_tracks:
-                frames_with_tracks += 1
-                for track in active_tracks:
-                    state = track.get_state()
-                    state["frame_id"] = frame_id
-                    all_rows.append(state)
-
-            # Progress heartbeat every 100 frames
-            if frame_id % 100 == 0:
-                n_alive = len(tracker.tracks)
-                _log.info(
-                    "[Stage 3] frame=%d  dets=%d  active_tracks=%d  alive=%d  total_rows=%d",
-                    frame_id, len(frame_dets), len(active_tracks), n_alive, len(all_rows),
+                active_obs = tracker.update(
+                    detections=frame_dets_eiou,
+                    frame_id=frame_id,
                 )
+
+                if active_obs:
+                    frames_with_tracks += 1
+                    for obs in active_obs:
+                        all_rows.append({
+                            "frame_id": frame_id,
+                            "track_id": int(obs.tracklet_id),
+                            "x1": float(obs.x1),
+                            "y1": float(obs.y1),
+                            "x2": float(obs.x2),
+                            "y2": float(obs.y2),
+                            "conf": float(obs.detector_confidence),
+                            "src_det_idx": int(obs.det_idx),
+                        })
+
+                if frame_id % 100 == 0:
+                    n_alive = len(tracker.tracked_stracks)
+                    _log.info(
+                        "[Stage 3] frame=%d  dets=%d  active_tracks=%d  alive=%d  total_rows=%d",
+                        frame_id, len(frame_dets_eiou), len(active_obs), n_alive, len(all_rows),
+                    )
+            else:
+                # --- Build detection list for this frame ---
+                if frame_id in det_groups:
+                    grp = det_groups[frame_id]
+                    frame_dets: List[Detection] = []
+                    for row in grp.itertuples(index=False):
+                        _det_idx = int(row.det_idx)
+                        _emb = emb_by_key.get((frame_id, _det_idx)) if emb_by_key is not None else None
+                        frame_dets.append(Detection(
+                            tlbr=np.array([row.x1, row.y1, row.x2, row.y2], dtype=np.float32),
+                            conf=float(row.conf),
+                            det_idx=_det_idx,
+                            parts=_emb[0] if _emb is not None else None,
+                            vis=_emb[1] if _emb is not None else None,
+                        ))
+                else:
+                    # Frame with no detections — pass empty list; tracker ages all tracks
+                    frame_dets = []
+
+                # --- Read frame BGR (for GMC) ---
+                frame_bgr: Optional[np.ndarray] = None
+                if video_reader is not None:
+                    frame_bgr = video_reader.read(frame_id)
+                    if frame_bgr is None:
+                        _log.warning("[Stage 3] Failed to read frame %d for GMC — skipping warp", frame_id)
+
+                # --- Tracker update ---
+                active_tracks = tracker.update(
+                    detections=frame_dets,
+                    frame_bgr=frame_bgr,
+                    gmc=gmc,
+                )
+
+                # --- Collect output rows ---
+                if active_tracks:
+                    frames_with_tracks += 1
+                    for track in active_tracks:
+                        state = track.get_state()
+                        state["frame_id"] = frame_id
+                        all_rows.append(state)
+
+                # Progress heartbeat every 100 frames
+                if frame_id % 100 == 0:
+                    n_alive = len(tracker.tracks)
+                    _log.info(
+                        "[Stage 3] frame=%d  dets=%d  active_tracks=%d  alive=%d  total_rows=%d",
+                        frame_id, len(frame_dets), len(active_tracks), n_alive, len(all_rows),
+                    )
 
     finally:
         # Always release video reader even if an exception occurs

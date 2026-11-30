@@ -198,7 +198,8 @@ VRAM_SAFETY_MARGIN_GB = float(env("VRAM_SAFETY_MARGIN_GB", "8"))  # Subtracted b
 NMS_IOU_THRESH = float(env("NMS_IOU_THRESH", "0.5"))    # Per-frame NMS IoU threshold (stage_2)
 NMS_CONF_THRESH = float(env("NMS_CONF_THRESH", "0.35")) # Minimum confidence after NMS
 
-# --- Tracker (BoostTrack++) ---
+# --- Tracker (Deep-EIoU / BoostTrack++) ---
+TRACKER_BACKEND = env("TRACKER_BACKEND", "deep_eiou")      # "deep_eiou" (default) | "boosttrack"
 CONCURRENT_TRACKER_PASSES = env_bool("CONCURRENT_TRACKER_PASSES", True)  # Forward+backward as OS processes
 # §6 VALIDATED (session 33, pod run 2026-07-14): frags/player=4.071  HARM=0
 # See: docs/data/changes/2026-07-14_session33_s6_h4_gpu_validation.md
@@ -243,6 +244,163 @@ BIRTH_GATE_ENABLED  = env_bool("BIRTH_GATE_ENABLED", False)          # master ga
 BIRTH_MIN_CONF      = float(env("BIRTH_MIN_CONF", "0.0"))            # suppress birth if det.conf < this (0 = inactive)
 BIRTH_MIN_H         = float(env("BIRTH_MIN_H", "0.0"))              # suppress birth if box height(px) < this (0 = inactive)
 BIRTH_EDGE_MARGIN   = float(env("BIRTH_EDGE_MARGIN", "0.0"))        # suppress birth if box within this many px of a frame edge (0 = inactive)
+
+# --- Combination 3: OC-SORT Online Tracking + Swin6 Offline Tracklet Re-Linking ---
+OCSORT_ENABLED: bool       = env_bool("OCSORT_ENABLED", False)
+OCSORT_DET_THRESH: float   = float(env("OCSORT_DET_THRESH", "0.6"))
+OCSORT_MAX_AGE: int        = int(env("OCSORT_MAX_AGE", "30"))
+OCSORT_MIN_HITS: int       = int(env("OCSORT_MIN_HITS", "3"))
+OCSORT_IOU_THRESH: float   = float(env("OCSORT_IOU_THRESH", "0.3"))
+OCSORT_DELTA_T: int        = int(env("OCSORT_DELTA_T", "3"))
+OCSORT_INERTIA: float      = float(env("OCSORT_INERTIA", "0.2"))
+OCSORT_USE_OCR: bool       = env_bool("OCSORT_USE_OCR", True)
+OCSORT_OCR_IOU_THRESH: float = float(env("OCSORT_OCR_IOU_THRESH", "0.3"))
+OCSORT_ORU_MIN_GAP: int    = int(env("OCSORT_ORU_MIN_GAP", "2"))
+
+SWIN6_RELINK_ENABLED: bool       = env_bool("SWIN6_RELINK_ENABLED", False)
+SWIN6_RELINK_MAX_GAP: int        = int(env("SWIN6_RELINK_MAX_GAP", "60"))
+SWIN6_RELINK_MAX_SPEED: float    = float(env("SWIN6_RELINK_MAX_SPEED", "30.0"))
+SWIN6_RELINK_SIM_THRESH: float   = float(env("SWIN6_RELINK_SIM_THRESH", "0.65"))
+SWIN6_RELINK_MIN_APP_COUNT: int  = int(env("SWIN6_RELINK_MIN_APP_COUNT", "3"))
+SWIN6_RELINK_W_APP: float        = float(env("SWIN6_RELINK_W_APP", "0.6"))
+SWIN6_RELINK_W_SPATIAL: float    = float(env("SWIN6_RELINK_W_SPATIAL", "0.25"))
+SWIN6_RELINK_W_TEMPORAL: float   = float(env("SWIN6_RELINK_W_TEMPORAL", "0.15"))
+
+# --- Combination 13: Quality-Gated Part-Aware Swin6 Re-ID (C13) ---
+SWIN6_QUALITY_GATED_ENABLED: bool   = env_bool("SWIN6_QUALITY_GATED_ENABLED", False)
+SWIN6_QUALITY_MIN_THRESH: float     = float(env("SWIN6_QUALITY_MIN_THRESH", "0.0"))
+SWIN6_QUALITY_FLOOR: float          = float(env("SWIN6_QUALITY_FLOOR", "0.0"))
+SWIN6_QUALITY_W_PART: float         = float(env("SWIN6_QUALITY_W_PART", "0.50"))
+SWIN6_QUALITY_W_SCALE: float        = float(env("SWIN6_QUALITY_W_SCALE", "0.20"))
+SWIN6_QUALITY_W_CONF: float         = float(env("SWIN6_QUALITY_W_CONF", "0.15"))
+SWIN6_QUALITY_W_VOL: float          = float(env("SWIN6_QUALITY_W_VOL", "0.15"))
+SWIN6_QUALITY_H_MIN_THRESH: float   = float(env("SWIN6_QUALITY_H_MIN_THRESH", "96.0"))
+SWIN6_QUALITY_H_TARGET: float       = float(env("SWIN6_QUALITY_H_TARGET", "180.0"))
+SWIN6_QUALITY_VOL_SAT: int          = int(env("SWIN6_QUALITY_VOL_SAT", "20"))
+
+
+def validate_swin6_quality_config(
+    enabled: bool = SWIN6_QUALITY_GATED_ENABLED,
+    min_thresh: float = SWIN6_QUALITY_MIN_THRESH,
+    floor: float = SWIN6_QUALITY_FLOOR,
+    w_part: float = SWIN6_QUALITY_W_PART,
+    w_scale: float = SWIN6_QUALITY_W_SCALE,
+    w_conf: float = SWIN6_QUALITY_W_CONF,
+    w_vol: float = SWIN6_QUALITY_W_VOL,
+    h_min_thresh: float = SWIN6_QUALITY_H_MIN_THRESH,
+    h_target: float = SWIN6_QUALITY_H_TARGET,
+    vol_sat: int = SWIN6_QUALITY_VOL_SAT,
+) -> None:
+    """Validate C13 Quality-Gated Swin6 Re-ID configuration parameters."""
+    if not isinstance(enabled, bool):
+        raise TypeError(f"SWIN6_QUALITY_GATED_ENABLED must be bool, got {type(enabled).__name__}")
+    if not isinstance(min_thresh, (int, float)) or not (0.0 <= min_thresh <= 1.0):
+        raise ValueError(f"SWIN6_QUALITY_MIN_THRESH must be float in [0, 1], got {min_thresh}")
+    if not isinstance(floor, (int, float)) or not (0.0 <= floor <= 1.0):
+        raise ValueError(f"SWIN6_QUALITY_FLOOR must be float in [0, 1], got {floor}")
+    for name, val in [("w_part", w_part), ("w_scale", w_scale), ("w_conf", w_conf), ("w_vol", w_vol)]:
+        if not isinstance(val, (int, float)) or val < 0.0:
+            raise ValueError(f"Weight {name} must be non-negative float, got {val}")
+    if h_target <= h_min_thresh:
+        raise ValueError(f"SWIN6_QUALITY_H_TARGET ({h_target}) must exceed H_MIN_THRESH ({h_min_thresh})")
+    if not isinstance(vol_sat, int) or isinstance(vol_sat, bool) or vol_sat < 1:
+        raise ValueError(f"SWIN6_QUALITY_VOL_SAT must be positive int, got {vol_sat}")
+
+
+
+def validate_ocsort_config(
+    enabled: bool = OCSORT_ENABLED,
+    det_thresh: float = OCSORT_DET_THRESH,
+    max_age: int = OCSORT_MAX_AGE,
+    min_hits: int = OCSORT_MIN_HITS,
+    iou_thresh: float = OCSORT_IOU_THRESH,
+    delta_t: int = OCSORT_DELTA_T,
+    inertia: float = OCSORT_INERTIA,
+    ocr_iou_thresh: float = OCSORT_OCR_IOU_THRESH,
+    oru_min_gap: int = OCSORT_ORU_MIN_GAP,
+) -> None:
+    """Validate OC-SORT configuration parameters and ranges."""
+    if not isinstance(enabled, bool):
+        raise TypeError(f"OCSORT_ENABLED must be bool, got {type(enabled).__name__}")
+    if not isinstance(det_thresh, (int, float)):
+        raise TypeError(f"OCSORT_DET_THRESH must be numeric, got {type(det_thresh).__name__}")
+    if not isinstance(max_age, int) or isinstance(max_age, bool):
+        raise TypeError(f"OCSORT_MAX_AGE must be int, got {type(max_age).__name__}")
+    if not isinstance(min_hits, int) or isinstance(min_hits, bool):
+        raise TypeError(f"OCSORT_MIN_HITS must be int, got {type(min_hits).__name__}")
+    if not isinstance(iou_thresh, (int, float)):
+        raise TypeError(f"OCSORT_IOU_THRESH must be numeric, got {type(iou_thresh).__name__}")
+    if not isinstance(delta_t, int) or isinstance(delta_t, bool):
+        raise TypeError(f"OCSORT_DELTA_T must be int, got {type(delta_t).__name__}")
+    if not isinstance(inertia, (int, float)):
+        raise TypeError(f"OCSORT_INERTIA must be numeric, got {type(inertia).__name__}")
+    if not isinstance(ocr_iou_thresh, (int, float)):
+        raise TypeError(f"OCSORT_OCR_IOU_THRESH must be numeric, got {type(ocr_iou_thresh).__name__}")
+    if not isinstance(oru_min_gap, int) or isinstance(oru_min_gap, bool):
+        raise TypeError(f"OCSORT_ORU_MIN_GAP must be int, got {type(oru_min_gap).__name__}")
+
+    if not (0.0 < det_thresh <= 1.0):
+        raise ValueError(f"OCSORT_DET_THRESH must be in (0.0, 1.0], got {det_thresh}")
+    if max_age <= 0:
+        raise ValueError(f"OCSORT_MAX_AGE must be > 0, got {max_age}")
+    if min_hits <= 0:
+        raise ValueError(f"OCSORT_MIN_HITS must be > 0, got {min_hits}")
+    if not (0.0 < iou_thresh <= 1.0):
+        raise ValueError(f"OCSORT_IOU_THRESH must be in (0.0, 1.0], got {iou_thresh}")
+    if delta_t <= 0:
+        raise ValueError(f"OCSORT_DELTA_T must be > 0, got {delta_t}")
+    if not (0.0 <= inertia <= 1.0):
+        raise ValueError(f"OCSORT_INERTIA must be in [0.0, 1.0], got {inertia}")
+    if not (0.0 < ocr_iou_thresh <= 1.0):
+        raise ValueError(f"OCSORT_OCR_IOU_THRESH must be in (0.0, 1.0], got {ocr_iou_thresh}")
+    if oru_min_gap < 1:
+        raise ValueError(f"OCSORT_ORU_MIN_GAP must be >= 1, got {oru_min_gap}")
+
+
+def validate_swin6_relink_config(
+    enabled: bool = SWIN6_RELINK_ENABLED,
+    max_gap: int = SWIN6_RELINK_MAX_GAP,
+    max_speed: float = SWIN6_RELINK_MAX_SPEED,
+    sim_thresh: float = SWIN6_RELINK_SIM_THRESH,
+    min_app_count: int = SWIN6_RELINK_MIN_APP_COUNT,
+    w_app: float = SWIN6_RELINK_W_APP,
+    w_spatial: float = SWIN6_RELINK_W_SPATIAL,
+    w_temporal: float = SWIN6_RELINK_W_TEMPORAL,
+) -> None:
+    """Validate Swin6 offline tracklet re-linking configuration parameters."""
+    if not isinstance(enabled, bool):
+        raise TypeError(f"SWIN6_RELINK_ENABLED must be bool, got {type(enabled).__name__}")
+    if not isinstance(max_gap, int) or isinstance(max_gap, bool):
+        raise TypeError(f"SWIN6_RELINK_MAX_GAP must be int, got {type(max_gap).__name__}")
+    if not isinstance(max_speed, (int, float)):
+        raise TypeError(f"SWIN6_RELINK_MAX_SPEED must be numeric, got {type(max_speed).__name__}")
+    if not isinstance(sim_thresh, (int, float)):
+        raise TypeError(f"SWIN6_RELINK_SIM_THRESH must be numeric, got {type(sim_thresh).__name__}")
+    if not isinstance(min_app_count, int) or isinstance(min_app_count, bool):
+        raise TypeError(f"SWIN6_RELINK_MIN_APP_COUNT must be int, got {type(min_app_count).__name__}")
+    if not isinstance(w_app, (int, float)):
+        raise TypeError(f"SWIN6_RELINK_W_APP must be numeric, got {type(w_app).__name__}")
+    if not isinstance(w_spatial, (int, float)):
+        raise TypeError(f"SWIN6_RELINK_W_SPATIAL must be numeric, got {type(w_spatial).__name__}")
+    if not isinstance(w_temporal, (int, float)):
+        raise TypeError(f"SWIN6_RELINK_W_TEMPORAL must be numeric, got {type(w_temporal).__name__}")
+
+    if max_gap <= 0:
+        raise ValueError(f"SWIN6_RELINK_MAX_GAP must be > 0, got {max_gap}")
+    if max_speed <= 0.0:
+        raise ValueError(f"SWIN6_RELINK_MAX_SPEED must be > 0.0, got {max_speed}")
+    if not (-1.0 <= sim_thresh <= 1.0):
+        raise ValueError(f"SWIN6_RELINK_SIM_THRESH must be in [-1.0, 1.0], got {sim_thresh}")
+    if min_app_count < 1:
+        raise ValueError(f"SWIN6_RELINK_MIN_APP_COUNT must be >= 1, got {min_app_count}")
+    if w_app < 0.0 or w_spatial < 0.0 or w_temporal < 0.0:
+        raise ValueError("SWIN6_RELINK weights must be non-negative")
+    if (w_app + w_spatial + w_temporal) <= 0.0:
+        raise ValueError("Sum of SWIN6_RELINK weights must be > 0.0")
+
+
+validate_ocsort_config()
+validate_swin6_relink_config()
 
 # --- Forward/backward track merge ---
 MERGE_IOU_THRESH = float(env("MERGE_IOU_THRESH", "0.25"))  # Lowered 0.35→0.25: at 0.35, 6 borderline backward tracks became orphans; 0.25 catches more fwd-bwd pairs
@@ -336,6 +494,10 @@ REID_BPBREID_OCCDUKE8_PATH = env("REID_BPBREID_OCCDUKE8_PATH", "models/reid/bpbr
 # candidate (ImageNet/timm swin + in-domain football, no occ-duke init) — verified in Part C.4.
 REID_BPBREID_SWIN6_FROM_TEST1_PATH = env("REID_BPBREID_SWIN6_FROM_TEST1_PATH", "models/reid/swin6_from_test1_542081001.pth.tar")
 REID_BPBREID_SWIN6_FROM_TEST2_PATH = env("REID_BPBREID_SWIN6_FROM_TEST2_PATH", "models/reid/swin6_from_test2_390549449.pth.tar")
+REID_BPBREID_SWIN6_CANDIDATE_PATH = env("REID_BPBREID_SWIN6_CANDIDATE_PATH", "models/reid/swin6_from_test2_220294995.pth.tar")
+REID_BPBREID_SWIN6_CANDIDATE_SIZE = int(env("REID_BPBREID_SWIN6_CANDIDATE_SIZE", "1064198809"))
+REID_BPBREID_SWIN6_CANDIDATE_SHA256 = env("REID_BPBREID_SWIN6_CANDIDATE_SHA256", "ed8820feda35323a45b06dc905d210e1a6e048075b0206217d987465633902b0")
+REID_BPBREID_SWIN6_CANDIDATE_SHA256_HEAD = env("REID_BPBREID_SWIN6_CANDIDATE_SHA256_HEAD", "ed8820feda35323a")
 REID_INPUT_H            = int(env("REID_INPUT_H", "384"))
 REID_INPUT_W            = int(env("REID_INPUT_W", "128"))
 # --- C1 aspect arm (2026-07-16 DISPATCH, 1d) — crop resize geometry -------------------------------
@@ -702,6 +864,15 @@ REID_WEIGHT_REGISTRY = {
         "path": REID_BPBREID_SWIN6_FROM_TEST2_PATH, "size": 1064155593, "sha256_head": "cd35ec475d54ea68",
         "md5": None, "url": None, "gdrive_id": None,
     },
+    "bpbreid_swin6_candidate": {
+        "path": REID_BPBREID_SWIN6_CANDIDATE_PATH,
+        "size": REID_BPBREID_SWIN6_CANDIDATE_SIZE,
+        "sha256_head": REID_BPBREID_SWIN6_CANDIDATE_SHA256_HEAD,
+        "sha256_full": REID_BPBREID_SWIN6_CANDIDATE_SHA256,
+        "md5": None,
+        "url": None,
+        "gdrive_id": None,
+    },
 }
 # REID_BACKEND -> player-model weight key. HRNet-W32 backbone is required for the HRNet arms
 # (prtreid/duke5/occduke8) but NOT for the Swin-B arms (see REID_SWIN_BACKENDS below).
@@ -711,11 +882,12 @@ REID_BACKEND_WEIGHT = {
     "bpbreid_occduke8": "bpbreid_occduke8",
     "bpbreid_swin6_from_test1": "bpbreid_swin6_from_test1",
     "bpbreid_swin6_from_test2": "bpbreid_swin6_from_test2",
+    "bpbreid_swin6_candidate":  "bpbreid_swin6_candidate",
 }
 # Swin-B backbone arms — these DO NOT use the HRNet weight and register a timm Swin backbone in
 # prtreid's factory at load (src/exp_det_track/reid_swin_backbone.py). Stage-2b uses this set to
 # skip the HRNet integrity check for these backends.
-REID_SWIN_BACKENDS = {"bpbreid_swin6_from_test1", "bpbreid_swin6_from_test2"}
+REID_SWIN_BACKENDS = {"bpbreid_swin6_from_test1", "bpbreid_swin6_from_test2", "bpbreid_swin6_candidate"}
 
 # --- Negative graph (§5) — shared mutual-exclusion structure ---
 # Two confirmed tracks co-existing > NEG_GRAPH_MIN_OVERLAP frames cannot share an

@@ -379,3 +379,167 @@ def cascade_match(
     all_matches = matches_stage1 + matches_stage2
     all_unmatched_tracks = unmatched_conf + unmatched_tent
     return all_matches, all_unmatched_tracks, final_unmatched_dets
+
+
+# ---------------------------------------------------------------------------
+# OC-SORT matching (Observation-Centric Momentum + Recovery)
+# ---------------------------------------------------------------------------
+
+def ocsort_match(
+    tracks: list,
+    detections: list,
+    iou_thresh: float = 0.3,
+    delta_t: int = 3,
+    inertia: float = 0.2,
+    use_ocr: bool = True,
+    ocr_iou_thresh: float = 0.3,
+    confirmed_indices: Optional[List[int]] = None,
+    tentative_indices: Optional[List[int]] = None,
+) -> Tuple[List[Tuple[int, int]], List[int], List[int]]:
+    """
+    OC-SORT observation-centric association (Cao et al., CVPR 2023).
+
+    Key mechanisms:
+      1. Observation-Centric Momentum (OCM): Adds a motion direction consistency cost
+         between the track's historical velocity vector (over delta_t frames) and the
+         candidate detection velocity vector.
+      2. Observation-Centric Recovery (OCR): Re-checks unmatched confirmed tracks against
+         unmatched detections using their last observed bounding box (bypassing Kalman drift).
+      3. Tentative matching: Matches remaining tentative tracks on pure geometry.
+
+    Args:
+        tracks:             All Track objects.
+        detections:         All Detection namedtuples.
+        iou_thresh:         Standard IoU threshold (cost threshold = 1 - iou_thresh).
+        delta_t:            Number of frames back to compute historical velocity direction.
+        inertia:            Weight for velocity direction consistency cost (lambda_ocm).
+        use_ocr:            Whether to run second-stage observation-centric recovery.
+        ocr_iou_thresh:     IoU threshold for OCR pass.
+        confirmed_indices:  Indices of confirmed tracks.
+        tentative_indices:  Indices of tentative tracks.
+
+    Returns:
+        (matches, unmatched_tracks, unmatched_dets)
+    """
+    all_det_indices = list(range(len(detections)))
+    if confirmed_indices is None:
+        confirmed_indices = list(range(len(tracks)))
+    if tentative_indices is None:
+        tentative_indices = []
+
+    thresh = 1.0 - iou_thresh
+
+    # --- Stage 1: Confirmed tracks with Observation-Centric Momentum (OCM) ---
+    if confirmed_indices and all_det_indices:
+        g = iou_cost(tracks, detections, confirmed_indices, all_det_indices)
+        m = np.zeros_like(g, dtype=np.float32)
+
+        if inertia > 0.0:
+            for i, trk_idx in enumerate(confirmed_indices):
+                trk = tracks[trk_idx]
+                # Center of last observation
+                last_box = getattr(trk, "last_observation", None)
+                if last_box is None:
+                    last_box = trk.tlbr
+                c_last = np.array([
+                    (last_box[0] + last_box[2]) / 2.0,
+                    (last_box[1] + last_box[3]) / 2.0,
+                ], dtype=np.float32)
+
+                # Historical observation delta_t frames ago
+                obs_dict = getattr(trk, "observations", {})
+                if obs_dict:
+                    # Find observation closest to age - delta_t
+                    valid_ages = [a for a in obs_dict.keys() if a < trk.age]
+                    if valid_ages:
+                        target_age = max(min(valid_ages), trk.age - delta_t)
+                        closest_age = min(valid_ages, key=lambda a: abs(a - target_age))
+                        c_prev = obs_dict[closest_age]
+                        v_trk = c_last - c_prev
+                    else:
+                        v_trk = np.zeros(2, dtype=np.float32)
+                else:
+                    v_trk = np.zeros(2, dtype=np.float32)
+
+                v_trk_norm = np.linalg.norm(v_trk)
+
+                for j, det_idx in enumerate(all_det_indices):
+                    det = detections[det_idx]
+                    c_det = np.array([
+                        (det.tlbr[0] + det.tlbr[2]) / 2.0,
+                        (det.tlbr[1] + det.tlbr[3]) / 2.0,
+                    ], dtype=np.float32)
+                    v_cand = c_det - c_last
+                    v_cand_norm = np.linalg.norm(v_cand)
+
+                    if v_trk_norm >= 1.0 and v_cand_norm >= 1.0:
+                        cos_angle = np.dot(v_trk, v_cand) / (v_trk_norm * v_cand_norm)
+                        cos_angle = np.clip(cos_angle, -1.0, 1.0)
+                        angle_diff = np.arccos(cos_angle)
+                        m[i, j] = angle_diff / np.pi  # normalized to [0, 1]
+                    else:
+                        m[i, j] = 0.0
+
+        cost_stage1 = g + inertia * m
+        matches_conf, unmatched_conf_tracks, unmatched_dets_after_conf = hungarian_match(
+            cost_stage1, thresh, gate_matrix=g
+        )
+
+        matches_stage1 = [
+            (confirmed_indices[r], all_det_indices[c])
+            for r, c in matches_conf
+        ]
+        remaining_dets = [all_det_indices[i] for i in unmatched_dets_after_conf]
+        unmatched_conf = [confirmed_indices[i] for i in unmatched_conf_tracks]
+    else:
+        matches_stage1 = []
+        remaining_dets = list(all_det_indices)
+        unmatched_conf = list(confirmed_indices)
+
+    # --- Stage 2: Observation-Centric Recovery (OCR) for unmatched confirmed tracks ---
+    if use_ocr and unmatched_conf and remaining_dets:
+        ocr_boxes_trk = []
+        valid_ocr_trks = []
+        for trk_idx in unmatched_conf:
+            trk = tracks[trk_idx]
+            last_box = getattr(trk, "last_observation", None)
+            if last_box is not None:
+                ocr_boxes_trk.append(last_box)
+                valid_ocr_trks.append(trk_idx)
+
+        if ocr_boxes_trk:
+            boxes_det = np.array([detections[d].tlbr for d in remaining_dets], dtype=np.float32)
+            iou_ocr = iou_batch(np.array(ocr_boxes_trk, dtype=np.float32), boxes_det)
+            cost_ocr = 1.0 - iou_ocr
+            thresh_ocr = 1.0 - ocr_iou_thresh
+
+            m_ocr_conf, unm_ocr_trks, unm_ocr_dets = hungarian_match(cost_ocr, thresh_ocr)
+
+            for r, c in m_ocr_conf:
+                t_idx = valid_ocr_trks[r]
+                d_idx = remaining_dets[c]
+                matches_stage1.append((t_idx, d_idx))
+                unmatched_conf.remove(t_idx)
+
+            remaining_dets = [remaining_dets[i] for i in unm_ocr_dets]
+
+    # --- Stage 3: Tentative tracks against remaining detections ---
+    if tentative_indices and remaining_dets:
+        g_tent = iou_cost(tracks, detections, tentative_indices, remaining_dets)
+        matches_tent, unmatched_tent_tracks, unmatched_dets_after_tent = hungarian_match(
+            g_tent, thresh
+        )
+        matches_stage2 = [
+            (tentative_indices[r], remaining_dets[c])
+            for r, c in matches_tent
+        ]
+        final_unmatched_dets = [remaining_dets[i] for i in unmatched_dets_after_tent]
+        unmatched_tent = [tentative_indices[i] for i in unmatched_tent_tracks]
+    else:
+        matches_stage2 = []
+        final_unmatched_dets = list(remaining_dets)
+        unmatched_tent = list(tentative_indices)
+
+    all_matches = matches_stage1 + matches_stage2
+    all_unmatched_tracks = unmatched_conf + unmatched_tent
+    return all_matches, all_unmatched_tracks, final_unmatched_dets

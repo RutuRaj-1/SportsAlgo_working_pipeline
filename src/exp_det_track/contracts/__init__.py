@@ -1,0 +1,101 @@
+# src/exp_det_track/contracts/__init__.py
+"""
+Contracts package for Deep-EIoU Reliable Re-ID.
+"""
+from .schemas import (
+    DetectionRecord,
+    EmbeddingRecord,
+    TrackletObservationRecord,
+    TrackletSummaryRecord,
+    IdentityExemplarRecord,
+    CandidatePairRecord,
+    AssociationDecisionRecord,
+    CanonicalIdentityRecord,
+    make_detection_key,
+    parse_detection_key,
+    make_tracklet_key,
+    make_candidate_id,
+)
+
+from .validators import (
+    Severity,
+    ValidationError,
+    ValidationException,
+    validate_detection_record,
+    validate_embedding_record,
+    validate_tracklet_observation,
+    validate_candidate_pair,
+    validate_association_decision,
+    validate_canonical_identity,
+    validate_all_or_raise,
+)
+
+from .config_schema import (
+    DeepEIoUTrackerConfig,
+    ExternalReIDAppearanceConfig,
+    IdentityMemoryConfig,
+    AssociationPolicyConfig,
+    GlobalReconciliationConfig,
+    ReIDExperimentConfig,
+)
+
+__all__ = [
+    "DetectionRecord",
+    "EmbeddingRecord",
+    "TrackletObservationRecord",
+    "TrackletSummaryRecord",
+    "IdentityExemplarRecord",
+    "CandidatePairRecord",
+    "AssociationDecisionRecord",
+    "CanonicalIdentityRecord",
+    "make_detection_key",
+    "parse_detection_key",
+    "make_tracklet_key",
+    "make_candidate_id",
+    "Severity",
+    "ValidationError",
+    "ValidationException",
+    "validate_detection_record",
+    "validate_embedding_record",
+    "validate_tracklet_observation",
+    "validate_candidate_pair",
+    "validate_association_decision",
+    "validate_canonical_identity",
+    "validate_all_or_raise",
+    "DeepEIoUTrackerConfig",
+    "ExternalReIDAppearanceConfig",
+    "IdentityMemoryConfig",
+    "AssociationPolicyConfig",
+    "GlobalReconciliationConfig",
+    "ReIDExperimentConfig",
+    "IdentityLabel",
+    "AnnotationConfidence",
+    "AnnotationReviewStatus",
+    "CoPresenceLabel",
+    "CoPresenceReviewStatus",
+    "AnnotationEvidenceType",
+    "AnnotationPriority",
+    "MasterPairCategory",
+    "IdentityPairAnnotationRecord",
+    "CannotLinkAnnotationRecord",
+    "MasterPairRecord",
+    "validate_identity_annotation",
+    "validate_cannot_link_annotation",
+]
+
+from .annotation_schemas import (
+    IdentityLabel,
+    AnnotationConfidence,
+    AnnotationReviewStatus,
+    CoPresenceLabel,
+    CoPresenceReviewStatus,
+    AnnotationEvidenceType,
+    AnnotationPriority,
+    MasterPairCategory,
+    IdentityPairAnnotationRecord,
+    CannotLinkAnnotationRecord,
+    MasterPairRecord,
+    validate_identity_annotation,
+    validate_cannot_link_annotation,
+)
+

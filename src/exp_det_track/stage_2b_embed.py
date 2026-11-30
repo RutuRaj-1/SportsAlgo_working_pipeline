@@ -123,6 +123,14 @@ def _verify_or_download(path: Path, url: str, expected_md5: str) -> None:
     _log.info("[Stage 2b] MD5 verified post-download: %s (%s)", path.name, actual)
 
 
+def _sha256_full(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(8 * 1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def _sha256_head(path: Path, n_hex: int = 16) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -131,8 +139,8 @@ def _sha256_head(path: Path, n_hex: int = 16) -> str:
     return h.hexdigest()[:n_hex]
 
 
-def _verify_size_sha(path: Path, size: int, sha256_head: str) -> None:
-    """Integrity check for a weight file by exact byte size + sha256 head. LOUD-FAIL on mismatch.
+def _verify_size_sha(path: Path, size: int, sha256_head: str, sha256_full: Optional[str] = None) -> None:
+    """Integrity check for a weight file by exact byte size + sha256 head/full. LOUD-FAIL on mismatch.
     Used for the BPBReID arms (no Zenodo MD5; size+sha are the integrity constants we hold)."""
     if not path.exists():
         raise RuntimeError(
@@ -144,13 +152,22 @@ def _verify_size_sha(path: Path, size: int, sha256_head: str) -> None:
         raise RuntimeError(
             f"[Stage 2b] LOUD-FAIL: size mismatch for {path.name}: expected={size} got={actual_size}."
         )
-    actual_sha = _sha256_head(path)
-    if actual_sha != sha256_head:
-        raise RuntimeError(
-            f"[Stage 2b] LOUD-FAIL: sha256 head mismatch for {path.name}: "
-            f"expected={sha256_head} got={actual_sha}."
-        )
-    _log.info("[Stage 2b] Integrity OK: %s (size=%d sha256_head=%s)", path.name, actual_size, actual_sha)
+    if sha256_full:
+        actual_full = _sha256_full(path)
+        if actual_full.lower() != sha256_full.lower():
+            raise RuntimeError(
+                f"[Stage 2b] LOUD-FAIL: sha256 full mismatch for {path.name}: "
+                f"expected={sha256_full} got={actual_full}."
+            )
+        _log.info("[Stage 2b] Integrity OK: %s (size=%d sha256_full=%s)", path.name, actual_size, actual_full)
+    else:
+        actual_sha = _sha256_head(path)
+        if actual_sha.lower() != sha256_head.lower():
+            raise RuntimeError(
+                f"[Stage 2b] LOUD-FAIL: sha256 head mismatch for {path.name}: "
+                f"expected={sha256_head} got={actual_sha}."
+            )
+        _log.info("[Stage 2b] Integrity OK: %s (size=%d sha256_head=%s)", path.name, actual_size, actual_sha)
 
 
 def _load_nms_from_dir(nms_dir: Path) -> pd.DataFrame:
@@ -572,7 +589,7 @@ def run(
         reg  = REID_WEIGHT_REGISTRY[REID_BACKEND_WEIGHT[REID_BACKEND]]
         model_path = Path(reg["path"])
         _log.info("[Stage 2b] REID_BACKEND=%s  model=%s", REID_BACKEND, model_path)
-        _verify_size_sha(model_path, reg["size"], reg["sha256_head"])
+        _verify_size_sha(model_path, reg["size"], reg["sha256_head"], reg.get("sha256_full"))
         if REID_BACKEND not in REID_SWIN_BACKENDS:
             # HRNet-backbone arms (duke5/occduke8) require the shared HRNet weight; Swin-B arms do not.
             hreg = REID_WEIGHT_REGISTRY["hrnet"]
@@ -913,7 +930,8 @@ def run(
             "This is a bug in the NMS input or row ordering logic."
         )
 
-    pq.write_table(pa_table, out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa_table, str(out_path))
 
     # Schema validation (column existence + non-empty) — after write so table is still intact
     from src.exp_det_track.utils import validate_schema as _validate_schema, STAGE_SCHEMAS
