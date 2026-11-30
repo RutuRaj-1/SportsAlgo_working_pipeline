@@ -22,6 +22,7 @@ htmlcov/
 ####################################
 venv/
 .venv/
+.venv_sportsalgo/
 .venv*/
 .venv_*/
 env/
@@ -29,6 +30,13 @@ env/
 conda/
 miniconda/
 .conda/
+
+####################################
+# Frontend build artifacts
+####################################
+frontend/dist/
+frontend/dist-ssr/
+frontend/.env.local
 
 ####################################
 # Jupyter
