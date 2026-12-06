@@ -19,8 +19,8 @@ except ImportError:
     Redis = None
     Queue = None
 
-WORK_ROOT = Path(os.getenv("WORK_ROOT", "/app/work"))
-WORK_ROOT.mkdir(parents=True, exist_ok=True)
+REPO_ROOT = Path(__file__).resolve().parents[1]
+WORK_ROOT = Path(os.getenv("WORK_ROOT", str(REPO_ROOT / "data" / "work")))
 
 PUBLIC_HOST = (
     os.getenv("PUBLIC_HOST")
@@ -43,6 +43,18 @@ AWS_SECRET_ACCESS_KEY = os.getenv("AWS_SECRET_ACCESS_KEY")
 
 ENABLE_ENROLL = os.getenv("ENABLE_ENROLL", "1") == "1"
 
+# Initialize authoritative local filesystem storage root for modern workflow
+LOCAL_STORAGE_HEALTH = {"storage_ready": False}
+try:
+    from src.storage import get_local_store
+
+    _local_store = get_local_store()
+    LOCAL_STORAGE_HEALTH = _local_store.get_health_info()
+    print(f"[OK] SportsAlgo Local Store ready at {_local_store.get_public_root_label()}")
+except Exception as e:
+    LOCAL_STORAGE_HEALTH = {"storage_ready": False, "error": str(e)}
+    print("[WARN] Failed to initialize SportsAlgo Local Store:", e)
+
 app = FastAPI(title="Football Vision MVP")
 
 # Enable CORS for modern React frontend
@@ -62,6 +74,30 @@ try:
     print("[OK] SportsAlgo Modern API router mounted at /api")
 except Exception as e:
     print("[WARN] Failed to load modern API router:", e)
+
+
+@app.on_event("startup")
+def _on_startup_recover_jobs():
+    try:
+        from src.pipeline import get_pipeline_runner
+        from src.storage import get_local_store
+
+        st = get_local_store()
+        resumed = get_pipeline_runner().recover_queued_jobs(st)
+        if resumed:
+            print(f"[OK] Resumed {len(resumed)} queued CV job(s) on startup.")
+    except Exception as exc:
+        print("[WARN] Startup queued CV job recovery failed:", exc)
+
+
+@app.on_event("shutdown")
+def _on_shutdown_pipeline_runner():
+    try:
+        from src.pipeline import get_pipeline_runner
+
+        get_pipeline_runner().shutdown(wait=False)
+    except Exception:
+        pass
 
 # Mount compiled modern React frontend if available
 FRONTEND_DIST = Path(__file__).resolve().parents[1] / "frontend" / "dist"

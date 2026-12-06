@@ -1,100 +1,115 @@
 // frontend/src/pages/AnalysisWorkspacePage.tsx
-import React, { useEffect, useState } from 'react'
-import { Link } from 'react-router-dom'
+import React, { useEffect, useMemo, useState } from 'react'
+import { Link, useParams } from 'react-router-dom'
 import {
-  Layers,
-  Shield,
-  UserCheck,
-  Search,
-  Filter,
+  Activity,
+  BarChart3,
   CheckCircle2,
-  XCircle,
-  AlertCircle,
-  HelpCircle,
-  Clock,
   Eye,
-  Shirt,
-  Sparkles,
-  ChevronRight,
-  TrendingUp,
-  Cpu
+  Film,
+  Info,
+  Layers,
+  Loader2,
+  Search,
+  ShieldCheck,
+  UserCheck,
 } from 'lucide-react'
-import { api } from '../services/api'
+import { fetchAnalysisSummary, fetchMatch, fetchPlayerAnalytics, fetchTracklets } from '../services/api'
 import { useMatchStore } from '../store/useMatchStore'
-import type { AnalysisSummary, Tracklet, Match } from '../types'
+import { StatusBadge } from '../components/ui/StatusBadge'
+import { cn } from '../lib/utils'
+import type { AnalysisSummary, Match, MatchPlayerAnalytics, Tracklet } from '../types'
 
 export const AnalysisWorkspacePage: React.FC = () => {
-  const { activeMatchId } = useMatchStore()
+  const { matchId: routeMatchId } = useParams<{ matchId: string }>()
+  const { activeMatchId, setActiveMatch } = useMatchStore()
+  const matchId = routeMatchId || activeMatchId
+
   const [match, setMatch] = useState<Match | null>(null)
   const [summary, setSummary] = useState<AnalysisSummary | null>(null)
+  const [playerAnalytics, setPlayerAnalytics] = useState<MatchPlayerAnalytics | null>(null)
   const [tracklets, setTracklets] = useState<Tracklet[]>([])
-  const [selectedTracklet, setSelectedTracklet] = useState<Tracklet | null>(null)
+  const [selectedTrack, setSelectedTrack] = useState<Tracklet | null>(null)
+  const [searchQuery, setSearchQuery] = useState('')
+  const [statusFilter, setStatusFilter] = useState<string>('all')
+
   const [loading, setLoading] = useState(true)
-
-  // Filters
-  const [teamFilter, setTeamFilter] = useState('ALL')
-  const [statusFilter, setStatusFilter] = useState('ALL')
-
-  const loadData = async () => {
-    if (!activeMatchId) return
-    setLoading(true)
-    try {
-      const [m, s, tRes] = await Promise.all([
-        api.getMatch(activeMatchId),
-        api.getMatchAnalysis(activeMatchId),
-        api.listMatchTracklets(activeMatchId, {
-          team: teamFilter === 'ALL' ? undefined : teamFilter,
-          review_status: statusFilter === 'ALL' ? undefined : statusFilter,
-        }),
-      ])
-      setMatch(m)
-      setSummary(s)
-      const trackletList = tRes.tracklets || []
-      setTracklets(trackletList)
-      if (trackletList.length > 0 && !selectedTracklet) {
-        setSelectedTracklet(trackletList[0])
-      }
-    } catch (err) {
-      console.error(err)
-    } finally {
-      setLoading(false)
-    }
-  }
+  const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
-    loadData()
-  }, [activeMatchId, teamFilter, statusFilter])
+    const load = async () => {
+      if (!matchId) {
+        setLoading(false)
+        return
+      }
+      try {
+        setLoading(true)
+        setError(null)
+        const [matchRes, summaryRes, trackletsRes, playerRes] = await Promise.all([
+          fetchMatch(matchId),
+          fetchAnalysisSummary(matchId),
+          fetchTracklets(matchId).catch(() => ({ tracklets: [], total: 0 })),
+          fetchPlayerAnalytics(matchId).catch(() => null),
+        ])
+        setMatch(matchRes)
+        setActiveMatch(matchRes)
+        setSummary(summaryRes)
+        setPlayerAnalytics(playerRes)
+        const list = trackletsRes.tracklets || []
+        setTracklets(list)
+        setSelectedTrack(list[0] || null)
+      } catch (err: any) {
+        setError(err?.message || 'Failed to inspect match analysis state.')
+      } finally {
+        setLoading(false)
+      }
+    }
+    load()
+  }, [matchId])
 
-  if (!loading && !summary && tracklets.length === 0) {
+  const filteredTracklets = useMemo(() => {
+    return tracklets.filter((t) => {
+      if (statusFilter !== 'all' && t.human_review_status !== statusFilter) return false
+      if (searchQuery.trim()) {
+        const q = searchQuery.toLowerCase()
+        const hay = [
+          String(t.track_id),
+          t.candidate_team || '',
+          t.confirmed_player_name || '',
+          t.detected_jersey_number || '',
+          t.human_review_status,
+        ]
+          .join(' ')
+          .toLowerCase()
+        if (!hay.includes(q)) return false
+      }
+      return true
+    })
+  }, [tracklets, statusFilter, searchQuery])
+
+  if (!matchId) {
     return (
-      <div className="space-y-6">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-2 border-b border-slate-800">
-          <div>
-            <h1 className="text-2xl font-bold tracking-tight text-white flex items-center gap-2.5">
-              <Layers className="w-6 h-6 text-rose-500" />
-              <span>Analysis Workspace</span>
-            </h1>
-            <p className="text-xs text-slate-400 mt-1">
-              Inspection workspace for Deep-EIoU tracklets, Swin6 appearance representations, and AI-proposed candidate evidence.
-            </p>
-          </div>
-        </div>
+      <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-10 text-center max-w-xl mx-auto mt-8">
+        <BarChart3 className="w-10 h-10 text-slate-500 mx-auto mb-3" />
+        <h2 className="text-lg font-semibold text-white">No Match Selected</h2>
+        <p className="text-sm text-slate-400 mt-1 mb-5">
+          Select a match first to inspect tracking summaries, embeddings, and candidate tracklets.
+        </p>
+        <Link
+          to="/matches"
+          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-semibold text-sm"
+        >
+          Browse Matches
+        </Link>
+      </div>
+    )
+  }
 
-        <div className="py-20 text-center bg-[#0D131F] border border-slate-800 rounded-xl space-y-4">
-          <Layers className="w-12 h-12 text-slate-600 mx-auto" />
-          <h2 className="text-base font-semibold text-slate-200">No analysis results are available for this match.</h2>
-          <p className="text-xs text-slate-400 max-w-md mx-auto">
-            This match has not been processed through the computer vision pipeline yet. Upload a match video and initiate a pipeline job to generate tracklets and appearance representations.
-          </p>
-          <div className="pt-2">
-            <Link
-              to="/processing"
-              className="inline-flex items-center gap-2 px-4 py-2 rounded bg-rose-600 hover:bg-rose-500 text-white font-semibold text-xs tracking-wide uppercase transition-colors shadow-sm"
-            >
-              <span>Go to Video Processing</span>
-            </Link>
-          </div>
-        </div>
+  if (loading) {
+    return (
+      <div className="flex items-center justify-center py-20 text-slate-400 gap-2 text-sm">
+        <Loader2 className="w-5 h-5 animate-spin text-emerald-400" />
+        Loading analysis workspace...
       </div>
     )
   }
@@ -102,317 +117,496 @@ export const AnalysisWorkspacePage: React.FC = () => {
   return (
     <div className="space-y-6">
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-2 border-b border-slate-800">
+      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight text-white flex items-center gap-2.5">
-            <Layers className="w-6 h-6 text-rose-500" />
-            <span>Analysis Workspace</span>
+          <div className="flex items-center gap-2 text-xs text-slate-400 mb-1">
+            <Link to={`/matches/${matchId}`} className="hover:text-slate-200">
+              {match?.name || 'Match'}
+            </Link>
+            <span>/</span>
+            <span className="text-emerald-400 font-medium">Analysis Workspace</span>
+          </div>
+          <h1 className="text-2xl font-bold text-white tracking-tight">
+            Tracking & Appearance Analysis Workspace
           </h1>
-          <p className="text-xs text-slate-400 mt-1">
-            Inspection workspace for Deep-EIoU tracklets, Swin6 appearance representations, and AI-proposed candidate evidence.
+          <p className="text-sm text-slate-400 mt-1">
+            Inspect verified CV outputs, tracklet continuity, Swin6 quality gates, and identity proposals.
           </p>
         </div>
-        <div className="flex items-center gap-3">
+
+        <div className="flex flex-wrap items-center gap-3">
           <Link
-            to="/review"
-            className="inline-flex items-center gap-2 px-4 py-2 rounded bg-rose-600 hover:bg-rose-500 text-white font-medium text-xs tracking-wide shadow-sm shadow-rose-950 transition-colors"
+            to={`/matches/${matchId}/processing`}
+            className="px-3.5 py-2 rounded-lg border border-slate-700 hover:border-slate-600 bg-slate-900 text-slate-200 text-sm font-medium"
+          >
+            Processing Config
+          </Link>
+          <Link
+            to={`/matches/${matchId}/review`}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-semibold text-sm"
           >
             <UserCheck className="w-4 h-4" />
-            <span>Open Human Identity Review</span>
+            Human Verification Queue
           </Link>
         </div>
       </div>
 
-      {/* Summary KPI Strip */}
-      {summary && (
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-          <div className="p-3.5 rounded-lg bg-[#0F1623] border border-slate-800 space-y-1">
-            <span className="text-[10px] uppercase font-bold text-slate-400 tracking-wider">Frames Analyzed</span>
-            <div className="text-xl font-extrabold text-white font-mono">{summary.total_frames.toLocaleString()}</div>
-            <div className="text-[10px] text-slate-400 font-mono">{summary.video_resolution} @ {summary.fps}fps</div>
-          </div>
-
-          <div className="p-3.5 rounded-lg bg-[#0F1623] border border-slate-800 space-y-1">
-            <span className="text-[10px] uppercase font-bold text-slate-400 tracking-wider">Raw Detections</span>
-            <div className="text-xl font-extrabold text-white font-mono">{summary.total_detections.toLocaleString()}</div>
-            <div className="text-[10px] text-slate-400">Stage 1 YOLO</div>
-          </div>
-
-          <div className="p-3.5 rounded-lg bg-[#0F1623] border border-slate-800 space-y-1">
-            <span className="text-[10px] uppercase font-bold text-rose-400 tracking-wider">Valid Swin6 Embeds</span>
-            <div className="text-xl font-extrabold text-rose-400 font-mono">
-              {summary.valid_embeddings_count.toLocaleString()}
-            </div>
-            <div className="text-[10px] text-slate-400 font-mono">
-              {summary.valid_embeddings_pct}% (&ge;96px gate)
-            </div>
-          </div>
-
-          <div className="p-3.5 rounded-lg bg-[#0F1623] border border-slate-800 space-y-1">
-            <span className="text-[10px] uppercase font-bold text-slate-400 tracking-wider">Skipped Crops</span>
-            <div className="text-xl font-extrabold text-slate-300 font-mono">
-              {summary.skipped_low_res_crops_count.toLocaleString()}
-            </div>
-            <div className="text-[10px] text-slate-400">&lt;96px (Distant scale)</div>
-          </div>
-
-          <div className="p-3.5 rounded-lg bg-[#0F1623] border border-slate-800 space-y-1">
-            <span className="text-[10px] uppercase font-bold text-emerald-400 tracking-wider">Persistent Tracks</span>
-            <div className="text-xl font-extrabold text-emerald-400 font-mono">{summary.total_tracklets}</div>
-            <div className="text-[10px] text-slate-400 font-mono">Avg {summary.mean_track_length_frames} fr</div>
-          </div>
-
-          <div className="p-3.5 rounded-lg bg-[#0F1623] border border-slate-800 space-y-1">
-            <span className="text-[10px] uppercase font-bold text-amber-400 tracking-wider">Identity Review</span>
-            <div className="text-xl font-extrabold text-amber-400 font-mono">
-              {summary.reviews.confirmed} / {summary.reviews.confirmed + summary.reviews.pending}
-            </div>
-            <div className="text-[10px] text-slate-400">{summary.reviews.pending} pending sign-off</div>
-          </div>
+      {error && (
+        <div className="bg-rose-500/10 border border-rose-500/30 text-rose-300 text-sm px-4 py-3 rounded-lg">
+          {error}
         </div>
       )}
 
-      {/* Main Dual-Pane: Tracklet Table on Left, Detailed Telemetry on Right */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        {/* Tracklet Table (7 cols) */}
-        <div className="lg:col-span-7 rounded-lg bg-[#0D131F] border border-slate-800 p-4 space-y-3 flex flex-col justify-between">
-          <div className="space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-3 pb-2 border-b border-slate-800">
-              <div className="flex items-center gap-2">
-                <span className="text-xs font-bold text-white uppercase tracking-wider">
-                  Emitted Tracklets ({tracklets.length})
+      {/* Explicit State When Real Analysis Output Does Not Exist (HTTP 404 -> summary === null) */}
+      {!summary ? (
+        <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-8 space-y-5">
+          <div className="flex items-start gap-4">
+            <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-400 shrink-0">
+              <Info className="w-6 h-6" />
+            </div>
+            <div className="space-y-2">
+              <h2 className="text-lg font-semibold text-white">
+                No Completed CV Analysis Artifacts Found for This Match
+              </h2>
+              <p className="text-sm text-slate-300 leading-relaxed max-w-3xl">
+                `/api/matches/{matchId}/analysis-summary` returned no generated analysis record (HTTP 404).
+                No fabricated tracklets, fake accuracy numbers, or dummy heatmaps are shown.
+              </p>
+              <p className="text-xs text-slate-400 leading-relaxed max-w-3xl">
+                Real Parquet tracklet telemetry (`stage_9_final.parquet`), Swin6 embedding quality metrics
+                (`stage_2b_embeddings.parquet`), and artifact manifests appear here once a CV pipeline run completes.
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2">
+            <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-4">
+              <div className="text-xs text-slate-500 mb-1">Match Footage Status</div>
+              <div className="text-sm font-medium text-white">
+                {match?.video_uploaded ? match.video_filename : 'No video uploaded yet'}
+              </div>
+            </div>
+            <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-4">
+              <div className="text-xs text-slate-500 mb-1">Current Match State</div>
+              {match ? <StatusBadge status={match.status} /> : <span className="text-sm text-slate-400">—</span>}
+            </div>
+            <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-4">
+              <div className="text-xs text-slate-500 mb-1">Next Operational Step</div>
+              <Link
+                to={`/matches/${matchId}/processing`}
+                className="text-sm font-medium text-emerald-400 hover:text-emerald-300"
+              >
+                Upload video & review processing config →
+              </Link>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <>
+          {/* Real Analysis Summary KPIs */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-4">
+              <div className="flex items-center justify-between text-xs text-slate-400">
+                <span>Total Detections</span>
+                <Film className="w-4 h-4 text-sky-400" />
+              </div>
+              <div className="text-2xl font-bold text-white tabular-nums mt-2">
+                {summary.total_detections.toLocaleString()}
+              </div>
+              <div className="text-[11px] text-slate-500 mt-1 tabular-nums">
+                {summary.total_frames.toLocaleString()} frames @ {summary.fps.toFixed(1)} fps
+              </div>
+            </div>
+
+            <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-4">
+              <div className="flex items-center justify-between text-xs text-slate-400">
+                <span>Tracklets / Persistent</span>
+                <Layers className="w-4 h-4 text-emerald-400" />
+              </div>
+              <div className="text-2xl font-bold text-white tabular-nums mt-2">
+                {summary.total_tracklets.toLocaleString()}
+              </div>
+              <div className="text-[11px] text-slate-500 mt-1 tabular-nums">
+                {summary.persistent_tracks_count} persistent • mean {summary.mean_track_length_seconds.toFixed(1)}s
+              </div>
+            </div>
+
+            <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-4">
+              <div className="flex items-center justify-between text-xs text-slate-400">
+                <span>Valid Swin6 Embeddings</span>
+                <Activity className="w-4 h-4 text-amber-400" />
+              </div>
+              <div className="text-2xl font-bold text-white tabular-nums mt-2">
+                {summary.valid_embeddings_pct.toFixed(1)}%
+              </div>
+              <div className="text-[11px] text-slate-500 mt-1 tabular-nums">
+                {summary.valid_embeddings_count} valid • {summary.skipped_low_res_crops_count} low-res skipped
+              </div>
+            </div>
+
+            <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-4">
+              <div className="flex items-center justify-between text-xs text-slate-400">
+                <span>Human Verification</span>
+                <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+              </div>
+              <div className="text-2xl font-bold text-white tabular-nums mt-2">
+                {summary.reviews.confirmed} / {summary.reviews.confirmed + summary.reviews.pending}
+              </div>
+              <div className="text-[11px] text-slate-500 mt-1 tabular-nums">
+                {summary.reviews.pending} pending analyst review
+              </div>
+            </div>
+          </div>
+
+          {summary.scientific_integrity && (
+            <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-4 flex flex-wrap items-center gap-4 text-xs text-slate-300">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-400">
+                <ShieldCheck className="w-4 h-4" />
+                Scientific Integrity Notice
+              </span>
+              <span>Pipeline: {summary.pipeline_used}</span>
+              <span>Ground Truth Labels: {summary.scientific_integrity.ground_truth_labels_available ? 'Yes' : 'Unavailable'}</span>
+              <span>Accuracy Metrics: {summary.scientific_integrity.accuracy_metrics}</span>
+            </div>
+          )}
+
+          {summary.tracking_metrics?.summary && (
+            <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-semibold text-white">
+                  Stage 1–9 Tracking & Fragmentation Telemetry (Parquet-Verified)
+                </h2>
+                <span className="text-xs text-slate-400 tabular-nums">
+                  {summary.tracking_metrics.execution?.total_duration_sec ?? '—'}s • Peak VRAM{' '}
+                  {summary.tracking_metrics.execution?.peak_vram_mb ? `${summary.tracking_metrics.execution.peak_vram_mb} MB` : 'n/a'}
                 </span>
               </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3 text-xs">
+                <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
+                  <span className="text-slate-500 block">Fwd → Bwd</span>
+                  <span className="text-white font-semibold tabular-nums">
+                    {summary.tracking_metrics.summary.forward_track_count ?? '—'} → {summary.tracking_metrics.summary.backward_track_count ?? '—'}
+                  </span>
+                </div>
+                <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
+                  <span className="text-slate-500 block">Merged → Stitched</span>
+                  <span className="text-white font-semibold tabular-nums">
+                    {summary.tracking_metrics.summary.merged_track_count ?? '—'} → {summary.tracking_metrics.summary.stitched_track_count ?? '—'}
+                  </span>
+                </div>
+                <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
+                  <span className="text-slate-500 block">Final Tracks</span>
+                  <span className="text-white font-semibold tabular-nums">
+                    {summary.tracking_metrics.summary.final_track_count ?? '—'}
+                  </span>
+                </div>
+                <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
+                  <span className="text-slate-500 block">Short Tracklets (&lt;5 / &lt;10)</span>
+                  <span className="text-white font-semibold tabular-nums">
+                    {summary.tracking_metrics.summary.final_short_tracklets_lt5 ?? '—'} / {summary.tracking_metrics.summary.final_short_tracklets_lt10 ?? '—'}
+                  </span>
+                </div>
+                <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
+                  <span className="text-slate-500 block">Gap Events / Backfill</span>
+                  <span className="text-white font-semibold tabular-nums">
+                    {summary.tracking_metrics.summary.final_gap_events ?? '—'} / {summary.tracking_metrics.summary.final_synthetic_backfill_pct ?? 0}%
+                  </span>
+                </div>
+                <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
+                  <span className="text-slate-500 block">Overlap Pairs (IoU ≥ 0.65)</span>
+                  <span className="text-white font-semibold tabular-nums">
+                    {summary.tracking_metrics.summary.final_duplicate_overlap_pairs ?? '—'}
+                  </span>
+                </div>
+              </div>
+              <p className="text-[11px] text-slate-400">
+                Track IDs represent spatiotemporal player trajectories, not confirmed roster identities (candidate identity association belongs to Prompt 06).
+              </p>
+            </div>
+          )}
 
-              {/* Filters */}
-              <div className="flex items-center gap-3">
-                {match && (
-                  <select
-                    value={teamFilter}
-                    onChange={(e) => setTeamFilter(e.target.value)}
-                    className="px-2 py-1 rounded bg-slate-900 border border-slate-700 text-xs text-slate-200"
-                  >
-                    <option value="ALL">All Teams</option>
-                    <option value={match.team_a}>{match.team_a}</option>
-                    <option value={match.team_b}>{match.team_b}</option>
-                  </select>
-                )}
+          {playerAnalytics && (
+            <section className="bg-slate-900/60 border border-slate-800 rounded-xl p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-base font-semibold text-white">
+                    Verified Player Match Analytics & Observed Duration
+                  </h2>
+                  <p className="text-xs text-slate-400">
+                    Computed from unique observed frame unions across human-confirmed tracklets (zero double counting).
+                  </p>
+                </div>
+                <div className="flex items-center gap-3 text-xs text-slate-300 tabular-nums">
+                  <span>Review Completion: <strong>{playerAnalytics.summary.review_completion_pct}%</strong></span>
+                  <span>Unresolved Tracklets: <strong>{playerAnalytics.summary.unresolved_tracklets}</strong></span>
+                  <span>Verified Players: <strong>{playerAnalytics.summary.verified_players_count}</strong></span>
+                </div>
+              </div>
 
+              {playerAnalytics.team_coverage.length > 0 && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {playerAnalytics.team_coverage.map((tc) => (
+                    <div key={tc.team_id} className="bg-slate-950/70 border border-slate-800 rounded-lg p-3 flex items-center justify-between text-xs">
+                      <div>
+                        <span className="font-semibold text-white">{tc.team_name}</span>
+                        <span className="text-slate-400 block">
+                          {tc.verified_players_count} verified player(s) • {tc.unique_frames_with_verified_player} unique frames
+                        </span>
+                      </div>
+                      <span className="text-emerald-400 font-semibold tabular-nums">
+                        {tc.observed_duration_s != null ? `${tc.observed_duration_s.toFixed(1)}s` : `${tc.frame_coverage_pct}%`}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {playerAnalytics.per_player.length === 0 ? (
+                <div className="bg-slate-950/60 border border-slate-800 rounded-lg p-4 text-xs text-slate-400">
+                  No players confirmed in Human Review yet. Confirm tracklets on the Human Review page to compute per-player observed durations.
+                </div>
+              ) : (
+                <div className="overflow-x-auto border border-slate-800 rounded-lg">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-slate-950 text-slate-400 border-b border-slate-800">
+                      <tr>
+                        <th className="py-2.5 px-3">Player</th>
+                        <th className="py-2.5 px-3">Team</th>
+                        <th className="py-2.5 px-3">Tracklets</th>
+                        <th className="py-2.5 px-3">Unique Frames</th>
+                        <th className="py-2.5 px-3">Observed Player Duration</th>
+                        <th className="py-2.5 px-3">First-to-Last Span</th>
+                        <th className="py-2.5 px-3">Gaps</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/70">
+                      {playerAnalytics.per_player.map((p) => (
+                        <tr key={p.player_id}>
+                          <td className="py-2.5 px-3 font-semibold text-white">
+                            {p.player_name} {p.jersey_number ? `#${p.jersey_number}` : ''}
+                          </td>
+                          <td className="py-2.5 px-3 text-slate-300">{p.team_name}</td>
+                          <td className="py-2.5 px-3 text-slate-300 tabular-nums">
+                            {p.associated_tracklets_count} ({p.associated_tracklet_ids.join(', ')})
+                          </td>
+                          <td className="py-2.5 px-3 text-slate-300 tabular-nums">{p.total_unique_observed_frames}</td>
+                          <td className="py-2.5 px-3 text-emerald-300 font-semibold tabular-nums">
+                            {p.observed_player_duration_s != null ? `${p.observed_player_duration_s.toFixed(2)}s` : 'FPS n/a'}
+                          </td>
+                          <td className="py-2.5 px-3 text-slate-300 tabular-nums">
+                            {p.first_to_last_observation_span_s != null ? `${p.first_to_last_observation_span_s.toFixed(2)}s` : `${p.first_to_last_observation_span_frames} fr`}
+                          </td>
+                          <td className="py-2.5 px-3 text-slate-400 tabular-nums">{p.tracklet_gaps.length}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {playerAnalytics.visibility_timeline.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                    Observed Visibility Timeline (Tracklets vs Verified Players per Frame Window)
+                  </div>
+                  <div className="flex items-end gap-1 h-16 bg-slate-950/60 border border-slate-800 rounded-lg p-2 overflow-x-auto">
+                    {playerAnalytics.visibility_timeline.map((bin, idx) => {
+                      const pctTrack = Math.min(100, Math.max(8, bin.observed_tracklet_count * 10))
+                      return (
+                        <div
+                          key={idx}
+                          title={`Frames ${bin.start_frame}–${bin.end_frame}: ${bin.observed_tracklet_count} tracklet(s), ${bin.verified_player_count} verified player(s)`}
+                          className="flex-1 min-w-[10px] flex flex-col justify-end h-full bg-slate-900 rounded-sm overflow-hidden"
+                        >
+                          <div style={{ height: `${pctTrack}%` }} className="bg-sky-500/40 relative">
+                            {bin.verified_player_count > 0 && (
+                              <div className="absolute inset-x-0 bottom-0 bg-emerald-400" style={{ height: '55%' }} />
+                            )}
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div className="text-[11px] text-slate-400 bg-slate-950/60 border border-slate-800 rounded p-2.5">
+                {playerAnalytics.metric_integrity.note} Unsupported without pitch calibration/events:{' '}
+                {playerAnalytics.metric_integrity.unsupported_metrics.join(', ')}.
+              </div>
+            </section>
+          )}
+
+          {/* Tracklets Table + Detail Inspector */}
+          <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
+            <div className="xl:col-span-2 bg-slate-900/60 border border-slate-800 rounded-xl overflow-hidden flex flex-col">
+              <div className="p-4 border-b border-slate-800 flex flex-col sm:flex-row gap-3 justify-between">
+                <div className="relative flex-1">
+                  <Search className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Filter track ID, team, or confirmed player..."
+                    className="w-full pl-9 pr-3 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-100 placeholder:text-slate-500"
+                  />
+                </div>
                 <select
                   value={statusFilter}
                   onChange={(e) => setStatusFilter(e.target.value)}
-                  className="px-2 py-1 rounded bg-slate-900 border border-slate-700 text-xs text-slate-200"
+                  className="px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-100"
                 >
-                  <option value="ALL">All Review Statuses</option>
+                  <option value="all">All Review States</option>
                   <option value="pending">Pending</option>
                   <option value="confirm">Confirmed</option>
+                  <option value="manual_assign">Manual Assigned</option>
                   <option value="reject">Rejected</option>
                   <option value="unresolved">Unresolved</option>
                 </select>
               </div>
-            </div>
 
-            {/* Tracklet Rows */}
-            <div className="space-y-2 max-h-[560px] overflow-y-auto pr-1">
-              {tracklets.map((t) => {
-                const isSelected = selectedTracklet?.track_id === t.track_id
-                const topCandidate = t.candidates.length > 0 ? t.candidates[0] : null
-                if (!loading && !summary && tracklets.length === 0) {
-    return (
-      <div className="space-y-6">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-2 border-b border-slate-800">
-          <div>
-            <h1 className="text-2xl font-bold tracking-tight text-white flex items-center gap-2.5">
-              <Layers className="w-6 h-6 text-rose-500" />
-              <span>Analysis Workspace</span>
-            </h1>
-            <p className="text-xs text-slate-400 mt-1">
-              Inspection workspace for Deep-EIoU tracklets, Swin6 appearance representations, and AI-proposed candidate evidence.
-            </p>
-          </div>
-        </div>
-
-        <div className="py-20 text-center bg-[#0D131F] border border-slate-800 rounded-xl space-y-4">
-          <Layers className="w-12 h-12 text-slate-600 mx-auto" />
-          <h2 className="text-base font-semibold text-slate-200">No analysis results are available for this match.</h2>
-          <p className="text-xs text-slate-400 max-w-md mx-auto">
-            This match has not been processed through the computer vision pipeline yet. Upload a match video and initiate a pipeline job to generate tracklets and appearance representations.
-          </p>
-          <div className="pt-2">
-            <Link
-              to="/processing"
-              className="inline-flex items-center gap-2 px-4 py-2 rounded bg-rose-600 hover:bg-rose-500 text-white font-semibold text-xs tracking-wide uppercase transition-colors shadow-sm"
-            >
-              <span>Go to Video Processing</span>
-            </Link>
-          </div>
-        </div>
-      </div>
-    )
-  }
-
-  return (
-                  <div
-                    key={t.track_id}
-                    onClick={() => setSelectedTracklet(t)}
-                    className={`p-3 rounded-lg border cursor-pointer transition-all ${
-                      isSelected
-                        ? 'bg-rose-950/20 border-rose-600/70 shadow-sm'
-                        : 'bg-slate-900/60 border-slate-800/80 hover:border-slate-700'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between text-xs">
-                      <div className="flex items-center gap-2">
-                        <span className="font-bold text-white font-mono bg-slate-800 px-1.5 py-0.5 rounded text-[11px]">
-                          #{t.track_id}
-                        </span>
-                        <span className="font-semibold text-slate-200">
-                          {topCandidate ? topCandidate.name : 'Unassigned Tracklet'}
-                        </span>
-                        {t.detected_jersey_number && (
-                          <span className="text-[10px] px-1.5 py-0.2 rounded bg-rose-950 text-rose-300 font-mono font-bold">
-                            #{t.detected_jersey_number}
-                          </span>
-                        )}
-                      </div>
-
-                      <span className={`text-[10px] font-mono px-2 py-0.5 rounded font-medium ${
-                        t.human_review_status === 'confirm'
-                          ? 'bg-emerald-950 text-emerald-300 border border-emerald-800/60'
-                          : t.human_review_status === 'reject'
-                          ? 'bg-red-950 text-red-300 border border-red-800/60'
-                          : 'bg-slate-800 text-slate-400'
-                      }`}>
-                        {t.human_review_status.toUpperCase()}
-                      </span>
-                    </div>
-
-                    <div className="flex items-center justify-between text-[11px] text-slate-400 mt-2 font-mono">
-                      <span>Frames: {t.start_frame}–{t.end_frame} ({t.duration_seconds}s)</span>
-                      <span className={t.mean_crop_height >= 96 ? 'text-emerald-400' : 'text-slate-500'}>
-                        Crop: {t.mean_crop_height.toFixed(0)}px ({t.embedding_quality})
-                      </span>
-                    </div>
-
-                    {topCandidate && (
-                      <div className="text-[11px] text-slate-300 mt-1 flex items-center justify-between">
-                        <span className="truncate max-w-[200px] text-slate-400">Team: <strong className="text-slate-200">{t.candidate_team}</strong></span>
-                        <span className="text-rose-400 font-semibold font-mono">
-                          Confidence: {(topCandidate.confidence * 100).toFixed(0)}%
-                        </span>
-                      </div>
-                    )}
-                  </div>
-                )
-              })}
-            </div>
-          </div>
-        </div>
-
-        {/* Detailed Telemetry & Evidence Inspector on Right (5 cols) */}
-        <div className="lg:col-span-5 rounded-lg bg-[#0D131F] border border-slate-800 p-5 space-y-4">
-          <div className="pb-2 border-b border-slate-800 flex items-center justify-between">
-            <h3 className="text-xs font-bold uppercase tracking-wider text-rose-400 flex items-center gap-1.5">
-              <Shield className="w-4 h-4" />
-              <span>Tracklet Telemetry & Evidence Breakdown</span>
-            </h3>
-            {selectedTracklet && (
-              <span className="text-xs font-mono font-bold text-white bg-slate-900 px-2 py-0.5 rounded border border-slate-700">
-                Track #{selectedTracklet.track_id}
-              </span>
-            )}
-          </div>
-
-          {selectedTracklet ? (
-            <div className="space-y-4">
-              {/* Representative Crop Box */}
-              <div className="aspect-video bg-black/60 rounded-lg border border-slate-800 flex items-center justify-center p-4 relative overflow-hidden">
-                <div className="text-center space-y-1.5">
-                  <div className="w-12 h-12 rounded-full bg-slate-900 border border-slate-700 flex items-center justify-center mx-auto text-rose-400 font-bold font-mono">
-                    {selectedTracklet.detected_jersey_number ? `#${selectedTracklet.detected_jersey_number}` : '#?'}
-                  </div>
-                  <div className="text-xs text-slate-200 font-semibold">
-                    {selectedTracklet.candidates[0]?.name || 'Unknown Candidate'}
-                  </div>
-                  <div className="text-[10px] text-slate-400 font-mono">
-                    Frames: {selectedTracklet.start_frame} &rarr; {selectedTracklet.end_frame} ({selectedTracklet.duration_frames} frames)
-                  </div>
+              {filteredTracklets.length === 0 ? (
+                <div className="p-10 text-center text-sm text-slate-400">
+                  No tracklets available matching current filters.
                 </div>
-                <div className="absolute top-2 left-2 text-[10px] px-1.5 py-0.5 rounded bg-slate-900/90 text-slate-300 border border-slate-800 font-mono">
-                  Swin6: {selectedTracklet.embedding_quality}
-                </div>
-              </div>
-
-              {/* Multimodal Candidate Evidence List */}
-              <div className="space-y-2.5">
-                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-300 block">
-                  AI Proposed Candidate Evidence
-                </span>
-
-                {selectedTracklet.candidates.map((cand, idx) => (
-                  <div key={idx} className="p-3 rounded bg-slate-900/80 border border-slate-800 space-y-2 text-xs">
-                    <div className="flex items-center justify-between">
-                      <span className="font-bold text-white text-sm">{cand.name}</span>
-                      <span className="text-rose-400 font-bold font-mono text-sm">
-                        {(cand.confidence * 100).toFixed(1)}% Match
-                      </span>
-                    </div>
-
-                    <div className="text-[11px] text-slate-400 font-mono flex items-center gap-3">
-                      <span>Roster Jersey: #{cand.jersey}</span>
-                      <span>•</span>
-                      <span>Team: {cand.team}</span>
-                    </div>
-
-                    {/* Supporting Evidence */}
-                    <div className="space-y-1 pt-1">
-                      <span className="text-[10px] font-semibold text-emerald-400 uppercase tracking-wider block">
-                        Supporting Evidence:
-                      </span>
-                      {cand.supporting_evidence.map((ev, i) => (
-                        <div key={i} className="text-[11px] text-slate-300 flex items-start gap-1.5">
-                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
-                          <span>{ev}</span>
-                        </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-slate-950 text-slate-400 border-b border-slate-800">
+                      <tr>
+                        <th className="py-2.5 px-3">Track</th>
+                        <th className="py-2.5 px-3">Frames</th>
+                        <th className="py-2.5 px-3">Duration</th>
+                        <th className="py-2.5 px-3">Candidate Team</th>
+                        <th className="py-2.5 px-3">Review Status</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/70">
+                      {filteredTracklets.map((t) => (
+                        <tr
+                          key={t.track_id}
+                          onClick={() => setSelectedTrack(t)}
+                          className={cn(
+                            'cursor-pointer transition-colors',
+                            selectedTrack?.track_id === t.track_id
+                              ? 'bg-emerald-500/10'
+                              : 'hover:bg-slate-950/60'
+                          )}
+                        >
+                          <td className="py-2.5 px-3 font-semibold text-white tabular-nums">
+                            #{t.track_id}
+                          </td>
+                          <td className="py-2.5 px-3 text-slate-300 tabular-nums">
+                            {t.start_frame}–{t.end_frame}
+                          </td>
+                          <td className="py-2.5 px-3 text-slate-300 tabular-nums">
+                            {t.duration_seconds.toFixed(1)}s
+                          </td>
+                          <td className="py-2.5 px-3 text-slate-300">
+                            {t.candidate_team || 'Unassigned'}
+                          </td>
+                          <td className="py-2.5 px-3">
+                            <StatusBadge status={t.human_review_status} />
+                          </td>
+                        </tr>
                       ))}
-                    </div>
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
 
-                    {/* Conflicting Evidence */}
-                    {cand.conflicting_evidence.length > 0 && (
-                      <div className="space-y-1 pt-1">
-                        <span className="text-[10px] font-semibold text-red-400 uppercase tracking-wider block">
-                          Conflicting Indicators:
-                        </span>
-                        {cand.conflicting_evidence.map((ev, i) => (
-                          <div key={i} className="text-[11px] text-red-300 flex items-start gap-1.5">
-                            <XCircle className="w-3.5 h-3.5 text-red-400 shrink-0 mt-0.5" />
-                            <span>{ev}</span>
-                          </div>
-                        ))}
+            {/* Selected Track Inspector */}
+            <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-5 space-y-4">
+              <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                <Eye className="w-4 h-4 text-emerald-400" />
+                Tracklet Evidence Inspector
+              </div>
+
+              {selectedTrack ? (
+                <div className="space-y-4 text-xs">
+                  <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+                    <div>
+                      <div className="text-base font-bold text-white tabular-nums">
+                        Track #{selectedTrack.track_id}
                       </div>
+                      <div className="text-slate-400 tabular-nums">
+                        {selectedTrack.duration_frames} frames ({selectedTrack.duration_seconds.toFixed(1)}s)
+                      </div>
+                    </div>
+                    <StatusBadge status={selectedTrack.human_review_status} />
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
+                      <span className="text-slate-500 block">Mean Crop Height</span>
+                      <span className="text-white font-medium tabular-nums">
+                        {selectedTrack.mean_crop_height != null
+                          ? `${selectedTrack.mean_crop_height} px`
+                          : 'Unavailable'}
+                      </span>
+                    </div>
+                    <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
+                      <span className="text-slate-500 block">Embedding Gate</span>
+                      <span className="text-white font-medium">
+                        {selectedTrack.embedding_status || selectedTrack.embedding_quality || 'Unavailable'}
+                      </span>
+                    </div>
+                    <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
+                      <span className="text-slate-500 block">Team Confidence</span>
+                      <span className="text-white font-medium tabular-nums">
+                        {selectedTrack.team_confidence != null
+                          ? `${(selectedTrack.team_confidence * 100).toFixed(0)}%`
+                          : 'Unavailable'}
+                      </span>
+                    </div>
+                    <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
+                      <span className="text-slate-500 block">Confirmed Identity</span>
+                      <span className="text-white font-medium">
+                        {selectedTrack.confirmed_player_name || 'Pending Review'}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="space-y-2">
+                    <div className="text-slate-400 font-medium">
+                      Candidate Proposals ({selectedTrack.candidates.length})
+                    </div>
+                    {selectedTrack.candidates.length === 0 ? (
+                      <div className="text-slate-500 bg-slate-950/50 border border-slate-800 rounded-lg p-3">
+                        No automated candidate proposals stored for this tracklet.
+                      </div>
+                    ) : (
+                      selectedTrack.candidates.map((cand) => (
+                        <div
+                          key={cand.player_id}
+                          className="bg-slate-950/70 border border-slate-800 rounded-lg p-3 space-y-1"
+                        >
+                          <div className="flex items-center justify-between">
+                            <span className="font-semibold text-white">{cand.name}</span>
+                            <span className="text-emerald-400 tabular-nums">
+                              {cand.confidence != null
+                                ? `${(cand.confidence * 100).toFixed(0)}%`
+                                : 'Score n/a'}
+                            </span>
+                          </div>
+                          <div className="text-slate-400">
+                            {cand.team} • Evidence: {cand.evidence_type}
+                          </div>
+                        </div>
+                      ))
                     )}
                   </div>
-                ))}
-              </div>
-
-              {/* Action Button to Review */}
-              <div className="pt-2 border-t border-slate-800">
-                <Link
-                  to="/review"
-                  className="w-full flex items-center justify-center gap-2 py-2.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-semibold text-xs tracking-wide transition-colors shadow-sm"
-                >
-                  <UserCheck className="w-4 h-4" />
-                  <span>Verify Identity in Review Center &rarr;</span>
-                </Link>
-              </div>
+                </div>
+              ) : (
+                <div className="text-xs text-slate-400">
+                  Select a tracklet row to inspect frame span, embedding quality, and evidence.
+                </div>
+              )}
             </div>
-          ) : (
-            <div className="py-12 text-center text-slate-400 text-xs">
-              Select a tracklet from the left panel to inspect visual telemetry.
-            </div>
-          )}
-        </div>
-      </div>
+          </div>
+        </>
+      )}
     </div>
   )
 }

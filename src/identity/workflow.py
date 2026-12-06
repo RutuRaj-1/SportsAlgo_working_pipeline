@@ -1,0 +1,336 @@
+"""Phase K orchestrator: job-scoped identity generation, manifest, staleness & queries."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from src.pipeline.model_registry import compute_sha256
+from src.storage.local_store import LocalStorageService, StorageNotFoundError, _utc_now, get_local_store
+from .candidate_ranker import generate_candidates_for_job, inspect_calibrator_safety
+from .human_review import (
+    IdentityDecisionState,
+    get_job_decision_state_map,
+    get_player_tracklet_associations,
+    list_review_audit_history,
+)
+from .player_analytics import compute_player_analytics
+from .reference_index import FeatureExtractorFn, build_reference_embedding_index
+from .roster_manager import RosterManager
+from .tracklet_crops import extract_tracklet_crops
+from .tracklet_layer import build_tracklet_representations
+
+IDENTITY_MANIFEST_SCHEMA_VERSION = "1.0.0"
+
+
+def _compute_ref_checksums(st: LocalStorageService, match_id: str) -> Dict[str, Optional[str]]:
+    refs = st.list_reference_images(match_id)
+    out: Dict[str, Optional[str]] = {}
+    for r in refs:
+        out[r["image_id"]] = r.get("sha256")
+    return out
+
+
+def resolve_latest_cv_job(match_id: str, *, store: Optional[LocalStorageService] = None) -> Optional[Dict[str, Any]]:
+    st = store or get_local_store()
+    jobs = [
+        j
+        for j in st.list_match_jobs(match_id)
+        if j.get("pipeline_id") != "input_analysis" and j.get("status") == "completed"
+    ]
+    if not jobs:
+        return None
+    for j in jobs:
+        out_dir = st.get_job_output_dir(match_id, j["job_id"])
+        if (out_dir / "stage_9_final.parquet").is_file():
+            return j
+    return None
+
+
+def check_identity_staleness(
+    match_id: str,
+    job_id: str,
+    *,
+    store: Optional[LocalStorageService] = None,
+) -> Dict[str, Any]:
+    st = store or get_local_store()
+    out_dir = st.get_job_output_dir(match_id, job_id)
+    man_path = out_dir / "identity" / "identity_manifest.json"
+    if not man_path.is_file():
+        return {"exists": False, "is_stale": False, "stale_reasons": []}
+
+    man = json.loads(man_path.read_text(encoding="utf-8"))
+    reasons: List[str] = []
+
+    video_meta = st.get_video_metadata(match_id)
+    cur_vid_sha = video_meta.sha256 if video_meta else None
+    if man.get("source_video_sha256") and cur_vid_sha and man["source_video_sha256"] != cur_vid_sha:
+        reasons.append("Match source video changed after identity artifacts were generated.")
+
+    s9_path = out_dir / "stage_9_final.parquet"
+    if s9_path.is_file() and man.get("stage_9_sha256"):
+        if compute_sha256(s9_path) != man["stage_9_sha256"]:
+            reasons.append("Tracking Parquet stage_9_final.parquet changed after identity generation.")
+
+    cur_refs = _compute_ref_checksums(st, match_id)
+    if cur_refs != (man.get("reference_checksums") or {}):
+        reasons.append("Match reference image library changed since last candidate indexing.")
+
+    roster = RosterManager(st).get_roster(match_id)
+    if man.get("roster_updated_at") and roster.updated_at != man.get("roster_updated_at"):
+        reasons.append("Match team/player roster changed since last candidate generation.")
+
+    return {
+        "exists": True,
+        "is_stale": len(reasons) > 0,
+        "stale_reasons": reasons,
+        "generated_at": man.get("generated_at"),
+    }
+
+
+def run_identity_generation(
+    match_id: str,
+    job_id: str,
+    *,
+    store: Optional[LocalStorageService] = None,
+    feature_extractor: Optional[FeatureExtractorFn] = None,
+    extract_crops: bool = True,
+    max_crops_per_track: int = 3,
+    min_appearance_similarity: float = -1.0,
+) -> Dict[str, Any]:
+    """
+    Execute complete Prompt 06 identity preparation + candidate ranking + analytics
+    scoped cleanly to (match_id, job_id).
+    """
+    st = store or get_local_store()
+    st.get_match(match_id)
+    job = st.get_job(job_id, match_id=match_id)
+    if job.get("pipeline_id") == "input_analysis":
+        raise ValueError(f"Job '{job_id}' is input_analysis; provide a completed CV job_id.")
+
+    out_dir = st.get_job_output_dir(match_id, job_id)
+    tracklets_idx = build_tracklet_representations(match_id, job_id, store=st)
+
+    crop_stats = None
+    if extract_crops:
+        crop_stats = extract_tracklet_crops(
+            match_id,
+            job_id,
+            max_crops_per_track=max_crops_per_track,
+            store=st,
+        )
+        # Reload enriched index containing extracted crops provenance
+        tracklets_idx = json.loads((out_dir / "identity" / "tracklets_index.json").read_text(encoding="utf-8"))
+
+    ref_manifest = build_reference_embedding_index(
+        match_id,
+        job_id,
+        store=st,
+        feature_extractor=feature_extractor,
+    )
+
+    existing_assocs = get_player_tracklet_associations(match_id, job_id, store=st)
+    cand_summary = generate_candidates_for_job(
+        match_id,
+        job_id,
+        store=st,
+        min_appearance_similarity=min_appearance_similarity,
+        existing_assignments_by_player=existing_assocs,
+    )
+
+    analytics = compute_player_analytics(match_id, job_id, store=st)
+    roster = RosterManager(st).get_roster(match_id)
+    video_meta = st.get_video_metadata(match_id)
+    job_manifest = st.get_job_output_manifest(match_id, job_id) or {}
+
+    identity_manifest = {
+        "schema_version": IDENTITY_MANIFEST_SCHEMA_VERSION,
+        "match_id": match_id,
+        "job_id": job_id,
+        "generated_at": _utc_now(),
+        "source_video_sha256": video_meta.sha256 if video_meta else None,
+        "stage_9_sha256": tracklets_idx.get("stage_9_sha256"),
+        "stage_2b_sha256": tracklets_idx.get("stage_2b_sha256"),
+        "reid_backend": ref_manifest.get("reid_backend"),
+        "reid_checkpoint_sha256": ref_manifest.get("expected_checkpoint_sha256") or job_manifest.get("reid_sha256"),
+        "reference_checksums": _compute_ref_checksums(st, match_id),
+        "roster_updated_at": roster.updated_at,
+        "calibration_safety": inspect_calibrator_safety(),
+        "counts": {
+            "tracklets": tracklets_idx["tracklet_count"],
+            "crops_extracted": (crop_stats or {}).get("crops_extracted", 0),
+            "crops_failed": (crop_stats or {}).get("crops_failed", 0),
+            "total_references": ref_manifest["total_references"],
+            "valid_reference_features": ref_manifest["valid_feature_count"],
+            "tracklets_with_candidates": cand_summary["tracklets_with_candidates"],
+            "unresolved_without_candidates": cand_summary["unresolved_without_candidates"],
+            "ambiguous_tracklets": cand_summary["ambiguous_tracklets"],
+            "verified_players": analytics["summary"]["verified_players_count"],
+        },
+        "is_stale": False,
+        "stale_reasons": [],
+    }
+    (out_dir / "identity" / "identity_manifest.json").write_text(
+        json.dumps(identity_manifest, indent=2), encoding="utf-8"
+    )
+    return {
+        "manifest": identity_manifest,
+        "tracklets_index": tracklets_idx,
+        "reference_index": ref_manifest,
+        "candidates_summary": cand_summary,
+        "analytics": analytics,
+    }
+
+
+def list_enriched_tracklets_for_job(
+    match_id: str,
+    job_id: str,
+    *,
+    store: Optional[LocalStorageService] = None,
+) -> Dict[str, Any]:
+    st = store or get_local_store()
+    out_dir = st.get_job_output_dir(match_id, job_id)
+    identity_dir = out_dir / "identity"
+    idx_path = identity_dir / "tracklets_index.json"
+    if not idx_path.is_file():
+        return {"match_id": match_id, "job_id": job_id, "initialized": False, "tracklets": [], "total": 0}
+
+    idx_data = json.loads(idx_path.read_text(encoding="utf-8"))
+    dec_by_trk = get_job_decision_state_map(match_id, job_id, store=st)
+    roster = RosterManager(st).get_roster(match_id)
+    teams_by_id = {t.team_id: t for t in roster.teams}
+    players_by_id = {p.player_id: p for p in roster.players}
+    staleness = check_identity_staleness(match_id, job_id, store=st)
+    refs_list = {r["image_id"]: r for r in st.list_reference_images(match_id)}
+
+    enriched: List[Dict[str, Any]] = []
+    for trk in idx_data.get("tracklets", []):
+        trk_id = trk["tracklet_id"]
+        cand_path = identity_dir / "player_candidates" / f"{trk_id}.json"
+        cand_data = json.loads(cand_path.read_text(encoding="utf-8")) if cand_path.is_file() else {"candidates": []}
+        raw_cands = cand_data.get("candidates", [])
+        dec = dec_by_trk.get(trk_id)
+        rejected_cids = set((dec or {}).get("rejected_candidate_ids", []))
+
+        if dec:
+            lifecycle_state = dec["lifecycle_state"]
+        elif raw_cands:
+            lifecycle_state = IdentityDecisionState.CANDIDATE_AVAILABLE.value
+        else:
+            lifecycle_state = IdentityDecisionState.UNREVIEWED.value
+
+        # Build API-safe crop list with retrieval URL
+        crops_api = []
+        for c in trk.get("crops", []):
+            rel = c.get("relative_path")
+            crops_api.append(
+                {
+                    **c,
+                    "url": f"/api/matches/{match_id}/jobs/{job_id}/identity/crop/{rel}" if rel else None,
+                }
+            )
+
+        # Format candidates with referenced image URLs & rejection history markers
+        cands_api = []
+        for cand in raw_cands:
+            ref_previews = []
+            for aid in cand.get("supporting_reference_asset_ids", []):
+                ref_obj = refs_list.get(aid)
+                if ref_obj:
+                    ref_previews.append(
+                        {
+                            "asset_id": aid,
+                            "filename": ref_obj.get("file_name") or ref_obj.get("filename"),
+                            "url": f"/api/reference-images/{aid}/file",
+                        }
+                    )
+            cands_api.append(
+                {
+                    **cand,
+                    "player_id": cand["candidate_player_id"],
+                    "name": cand["candidate_player_name"],
+                    "team": cand["candidate_team_name"],
+                    "roster_jersey": cand.get("supplied_jersey_number"),
+                    "similarity_score": cand.get("appearance_similarity_mean"),
+                    "evidence_type": "swin6_appearance_and_roster",
+                    "supporting_evidence": cand.get("inclusion_reasons", []),
+                    "conflicting_evidence": cand.get("contradiction_warnings", []),
+                    "supporting_references": ref_previews,
+                    "previously_rejected": cand["candidate_id"] in rejected_cids,
+                }
+            )
+
+        assigned_pid = (dec or {}).get("assigned_player_id")
+        assigned_plr = players_by_id.get(assigned_pid) if assigned_pid else None
+        assigned_team = teams_by_id.get(assigned_plr.team_id) if assigned_plr else None
+
+        emb_prov = trk["embedding_provenance"]
+        app_status = emb_prov["appearance_status"]
+        compat_status = (
+            "valid"
+            if app_status == "READY"
+            else "limited"
+            if app_status == "LIMITED"
+            else "none"
+        )
+
+        # Compatibility fields for existing frontend components + rich Prompt 06 fields
+        enriched.append(
+            {
+                "tracklet_id": trk_id,
+                "track_id": trk["original_track_id"],
+                "original_track_id": trk["original_track_id"],
+                "match_id": match_id,
+                "job_id": job_id,
+                "start_frame": trk["first_frame"],
+                "end_frame": trk["last_frame"],
+                "first_timestamp_s": trk["first_timestamp_s"],
+                "last_timestamp_s": trk["last_timestamp_s"],
+                "duration_frames": trk["unique_observed_frames"],
+                "observation_count": trk["observation_count"],
+                "span_frames": trk["span_frames"],
+                "duration_seconds": trk["observed_duration_s"] if trk["observed_duration_s"] is not None else 0.0,
+                "observed_duration_s": trk["observed_duration_s"],
+                "first_to_last_span_s": trk["first_to_last_span_s"],
+                "internal_gap_count": trk["internal_gap_count"],
+                "total_gap_frames": trk["total_gap_frames"],
+                "mean_crop_height": trk["bbox_stats"]["mean_height_px"],
+                "bbox_stats": trk["bbox_stats"],
+                "embedding_quality": app_status,
+                "embedding_status": compat_status,
+                "valid_embedding_count": emb_prov["valid_embedding_count"],
+                "embedding_coverage_ratio": emb_prov["embedding_coverage_ratio"],
+                "embedding_provenance": emb_prov,
+                "crops": crops_api,
+                "candidates": cands_api,
+                "ambiguity_detected": cand_data.get("ambiguity_detected", False),
+                "missing_evidence": cand_data.get("missing_evidence", []),
+                "lifecycle_state": lifecycle_state,
+                "human_review_status": (dec or {}).get("action") or "pending",
+                "review_status": lifecycle_state,
+                "assigned_player_id": assigned_pid,
+                "confirmed_player_name": (dec or {}).get("assigned_player_name"),
+                "confirmed_team_name": assigned_team.team_name if assigned_team else None,
+                "candidate_team": assigned_team.team_name if assigned_team else (cands_api[0]["candidate_team_name"] if cands_api else None),
+                "reviewer": (dec or {}).get("reviewer"),
+                "reviewed_at": (dec or {}).get("timestamp"),
+                "reviewer_notes": (dec or {}).get("notes"),
+                "temporal_conflict_warning": bool((dec or {}).get("temporal_conflict_warning", False)),
+                "previous_decision_id": (dec or {}).get("previous_decision_id"),
+            }
+        )
+
+    man_path = identity_dir / "identity_manifest.json"
+    man = json.loads(man_path.read_text(encoding="utf-8")) if man_path.is_file() else None
+
+    return {
+        "match_id": match_id,
+        "job_id": job_id,
+        "initialized": True,
+        "staleness": staleness,
+        "manifest": man,
+        "total": len(enriched),
+        "tracklets": enriched,
+        "audit_history": list_review_audit_history(match_id, job_id=job_id, store=st),
+    }

@@ -22,6 +22,10 @@ from src.config import (
     TRACKER_MAX_AGE,
     TRACKER_MIN_HITS,
     TRACKER_IOU_THRESH,
+    DEEP_EIOU_TRACK_THRESH,
+    DEEP_EIOU_LOW_THRESH,
+    DEEP_EIOU_SCALES,
+    DEEP_EIOU_TENTATIVE_MAX_MISSES,
     ORB_GMC_ENABLED,
     ORB_GMC_DOWNSCALE,
     PIPELINE_FORCE_RERUN,
@@ -198,15 +202,20 @@ def run(
     # --- Initialise tracker ---
     _tracker_backend = TRACKER_BACKEND
     if _tracker_backend == "deep_eiou":
-        _log.info("[Stage 3] Initializing DeepEIoUTracker (backend=deep_eiou, scales=[1.0, 1.1, 1.2, 1.3])")
+        _scales = tuple(float(s.strip()) for s in str(DEEP_EIOU_SCALES).split(",") if s.strip()) or (1.0, 1.1, 1.2, 1.3)
+        _log.info(
+            "[Stage 3] Initializing DeepEIoUTracker (backend=deep_eiou, track_thresh=%.2f, low_thresh=%.2f, scales=%s, tent_miss=%d)",
+            DEEP_EIOU_TRACK_THRESH, DEEP_EIOU_LOW_THRESH, _scales, DEEP_EIOU_TENTATIVE_MAX_MISSES,
+        )
         tracker = DeepEIoUTracker(
             config=DeepEIoUTrackerConfig(
                 max_age=_max_age,
                 min_hits=_min_hits,
                 iou_threshold=_iou_thresh,
-                track_thresh=0.60,
-                low_thresh=0.10,
-                scale_list=(1.0, 1.1, 1.2, 1.3),
+                track_thresh=DEEP_EIOU_TRACK_THRESH,
+                low_thresh=DEEP_EIOU_LOW_THRESH,
+                scale_list=_scales,
+                tentative_max_misses=DEEP_EIOU_TENTATIVE_MAX_MISSES,
             )
         )
     else:

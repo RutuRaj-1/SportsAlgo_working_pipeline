@@ -1,512 +1,1060 @@
 // frontend/src/pages/VideoProcessingPage.tsx
-import React, { useEffect, useState, useRef } from 'react'
-import { Link } from 'react-router-dom'
+import React, { useEffect, useMemo, useState } from 'react'
+import { Link, useParams } from 'react-router-dom'
 import {
-  Video,
-  Upload,
-  Play,
+  AlertTriangle,
   CheckCircle2,
-  AlertCircle,
+  ChevronDown,
+  ChevronRight,
   Clock,
-  Layers,
-  Settings,
-  Terminal,
-  RefreshCw,
   Cpu,
   FileVideo,
-  Eye,
-  Check
+  HardDrive,
+  Info,
+  Loader2,
+  Play,
+  RotateCcw,
+  Settings2,
+  Sliders,
+  Upload,
 } from 'lucide-react'
-import { api } from '../services/api'
+import {
+  fetchInputAnalysisOverview,
+  fetchJobEvents,
+  fetchJobManifest,
+  fetchMatch,
+  fetchMatchJobs,
+  fetchPipelines,
+  fetchSystemCapabilities,
+  startPipelineProcessing,
+  uploadMatchVideo,
+} from '../services/api'
 import { useMatchStore } from '../store/useMatchStore'
-import type { Match, PipelineDefinition, ProcessingJob } from '../types'
+import { PARAMETER_GROUPS, PARAMETER_REGISTRY } from '../config/parameterRegistry'
+import { StatusBadge } from '../components/ui/StatusBadge'
+import { cn, formatDurationSeconds, formatIsoTimestamp } from '../lib/utils'
+import type {
+  InputAnalysisOverviewResponse,
+  JobEventRecord,
+  JobManifestResponse,
+  Match,
+  PipelineDefinition,
+  ProcessingJob,
+  SystemCapabilities,
+} from '../types'
+
+const CONFIGURABILITY_LABELS = {
+  'api-payload': {
+    label: 'API Payload (Editable)',
+    cls: 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30',
+  },
+  'env-only': {
+    label: 'Env / CLI Only',
+    cls: 'bg-amber-500/10 text-amber-300 border-amber-500/30',
+  },
+  hardcoded: {
+    label: 'Hardcoded in Module',
+    cls: 'bg-slate-700/40 text-slate-300 border-slate-600/40',
+  },
+} as const
 
 export const VideoProcessingPage: React.FC = () => {
-  const { activeMatchId } = useMatchStore()
+  const { matchId: routeMatchId } = useParams<{ matchId: string }>()
+  const { activeMatchId, setActiveMatch } = useMatchStore()
+  const matchId = routeMatchId || activeMatchId
+
   const [match, setMatch] = useState<Match | null>(null)
   const [pipelines, setPipelines] = useState<PipelineDefinition[]>([])
-  const [selectedPipelineId, setSelectedPipelineId] = useState('deep_eiou_swin6')
-  const [pipelineParams, setPipelineParams] = useState<Record<string, any>>({
-    detector_backend: 'YOLO11m',
-    conf_thresh: 0.35,
-    iou_thresh: 0.30,
-    swin6_crop_gate: 96,
-    aflink_gap: 30,
-    smoothing_method: 'gsi',
-  })
+  const [capabilities, setCapabilities] = useState<SystemCapabilities | null>(null)
   const [jobs, setJobs] = useState<ProcessingJob[]>([])
+  const [inputOverview, setInputOverview] = useState<InputAnalysisOverviewResponse | null>(null)
+  const [acknowledgeWarnings, setAcknowledgeWarnings] = useState(false)
+  const [selectedJobId, setSelectedJobId] = useState<string | null>(null)
+  const [jobEvents, setJobEvents] = useState<JobEventRecord[]>([])
+  const [jobManifestData, setJobManifestData] = useState<JobManifestResponse | null>(null)
+  const [showLogsJobId, setShowLogsJobId] = useState<string | null>(null)
+
+  const [selectedPipelineId, setSelectedPipelineId] = useState<string>('deep_eiou_swin6')
+  const [paramsState, setParamsState] = useState<Record<string, any>>({})
+
   const [loading, setLoading] = useState(true)
+  const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
 
-  // Upload Video State
-  const [uploadFile, setUploadFile] = useState<File | null>(null)
+  const [videoFile, setVideoFile] = useState<File | null>(null)
   const [uploadingVideo, setUploadingVideo] = useState(false)
-  const [videoUploadSuccess, setVideoUploadSuccess] = useState<string | null>(null)
-  const [videoUploadError, setVideoUploadError] = useState<string | null>(null)
+  const [submittingJob, setSubmittingJob] = useState(false)
 
-  // Trigger Job State
-  const [triggeringJob, setTriggeringJob] = useState(false)
-  const [jobError, setJobError] = useState<string | null>(null)
+  // Level 3 collapsible state
+  const [advancedOpen, setAdvancedOpen] = useState(false)
+  const [advancedGroupFilter, setAdvancedGroupFilter] = useState<string>('all')
 
-  const videoInputRef = useRef<HTMLInputElement | null>(null)
+  const cvJobs = useMemo(
+    () => jobs.filter((j) => j.pipeline_id !== 'input_analysis'),
+    [jobs]
+  )
+  const activeCvJob = useMemo(
+    () => cvJobs.find((j) => j.status === 'queued' || j.status === 'running') || null,
+    [cvJobs]
+  )
+  const inspectedJob = useMemo(
+    () => cvJobs.find((j) => j.job_id === selectedJobId) || activeCvJob || cvJobs[0] || null,
+    [cvJobs, selectedJobId, activeCvJob]
+  )
 
-  const loadData = async () => {
-    if (!activeMatchId) return
-    try {
-      const [m, pList, jList] = await Promise.all([
-        api.getMatch(activeMatchId),
-        api.getPipelines(),
-        api.getMatchJobs(activeMatchId),
-      ])
-      setMatch(m)
-      setPipelines(pList)
-      setJobs(jList)
+  const loadJobTelemetry = async (mId: string, jId: string) => {
+    const [evRes, manRes] = await Promise.all([
+      fetchJobEvents(mId, jId).catch(() => []),
+      fetchJobManifest(mId, jId).catch(() => null),
+    ])
+    setJobEvents(evRes)
+    setJobManifestData(manRes)
+  }
+
+  const loadAll = async () => {
+    if (!matchId) {
       setLoading(false)
-    } catch (err) {
-      console.error(err)
+      return
+    }
+    try {
+      setLoading(true)
+      setError(null)
+      const [matchRes, pipesRes, capRes, jobsRes, inputRes] = await Promise.all([
+        fetchMatch(matchId),
+        fetchPipelines(),
+        fetchSystemCapabilities().catch(() => null),
+        fetchMatchJobs(matchId).catch(() => []),
+        fetchInputAnalysisOverview(matchId).catch(() => null),
+      ])
+      setMatch(matchRes)
+      setActiveMatch(matchRes)
+      setPipelines(pipesRes)
+      setCapabilities(capRes)
+      setJobs(jobsRes)
+      setInputOverview(inputRes)
+
+      const cvList = jobsRes.filter((j) => j.pipeline_id !== 'input_analysis')
+      if (cvList.length > 0) {
+        const targetId = selectedJobId && cvList.some((j) => j.job_id === selectedJobId) ? selectedJobId : cvList[0].job_id
+        setSelectedJobId(targetId)
+        await loadJobTelemetry(matchId, targetId)
+      }
+
+      const defaultPipe =
+        pipesRes.find((p) => p.id === (matchRes.current_pipeline || selectedPipelineId)) ||
+        pipesRes.find((p) => p.is_default) ||
+        pipesRes[0]
+
+      if (defaultPipe) {
+        setSelectedPipelineId(defaultPipe.id)
+        setParamsState({ ...(defaultPipe.default_parameters || {}) })
+      }
+    } catch (err: any) {
+      setError(err?.message || 'Failed to load match processing context.')
+    } finally {
       setLoading(false)
     }
   }
 
   useEffect(() => {
-    loadData()
-    const interval = setInterval(() => {
-      if (activeMatchId) {
-        api.getMatchJobs(activeMatchId).then(setJobs).catch(() => {})
-      }
-    }, 4000)
-    return () => clearInterval(interval)
-  }, [activeMatchId])
+    loadAll()
+  }, [matchId])
 
-  const handleVideoSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (e.target.files && e.target.files.length > 0) {
-      const file = e.target.files[0]
-      if (!['video/mp4', 'video/quicktime', 'video/x-matroska'].includes(file.type) && !file.name.endsWith('.mp4')) {
-        setVideoUploadError('Please select a valid MP4/MOV video container.')
-        return
+  useEffect(() => {
+    if (!matchId || !activeCvJob) return
+    const timer = window.setInterval(async () => {
+      try {
+        const [jobsRes, matchRes] = await Promise.all([
+          fetchMatchJobs(matchId),
+          fetchMatch(matchId),
+        ])
+        setJobs(jobsRes)
+        setMatch(matchRes)
+        const targetId = inspectedJob?.job_id || activeCvJob.job_id
+        await loadJobTelemetry(matchId, targetId)
+      } catch {
+        // silent poll retry
       }
-      setUploadFile(file)
-      setVideoUploadError(null)
-    }
+    }, 2000)
+    return () => window.clearInterval(timer)
+  }, [matchId, activeCvJob?.job_id, inspectedJob?.job_id])
+
+  const selectedPipeline = useMemo(
+    () => pipelines.find((p) => p.id === selectedPipelineId) || pipelines[0] || null,
+    [pipelines, selectedPipelineId]
+  )
+
+  const handleSelectPipeline = (pipeline: PipelineDefinition) => {
+    setSelectedPipelineId(pipeline.id)
+    setParamsState({ ...(pipeline.default_parameters || {}) })
+    setNotice(null)
+  }
+
+  const handleResetDefaults = () => {
+    if (!selectedPipeline) return
+    setParamsState({ ...(selectedPipeline.default_parameters || {}) })
+    setNotice(`Reset Level 2 parameters to verified defaults for ${selectedPipeline.name}.`)
   }
 
   const handleVideoUpload = async () => {
-    if (!activeMatchId || !uploadFile) return
-    setUploadingVideo(true)
-    setVideoUploadError(null)
-    setVideoUploadSuccess(null)
+    if (!matchId || !videoFile) return
     try {
-      const res = await api.uploadMatchVideo(activeMatchId, uploadFile)
-      setVideoUploadSuccess(`Video ${uploadFile.name} attached (${res.frames} frames, ${res.duration_s}s)`)
-      setUploadFile(null)
-      loadData()
+      setUploadingVideo(true)
+      setError(null)
+      setNotice(null)
+      await uploadMatchVideo(matchId, videoFile)
+      setVideoFile(null)
+      setNotice(`Uploaded "${videoFile.name}" and extracted frame/FPS metadata.`)
+      await loadAll()
     } catch (err: any) {
-      setVideoUploadError(err.message || 'Video upload failed')
+      setError(err?.message || 'Failed to upload match video.')
     } finally {
       setUploadingVideo(false)
     }
   }
 
-  const handleStartProcessing = async () => {
-    if (!activeMatchId) return
-    setTriggeringJob(true)
-    setJobError(null)
+  const handleQueueProcessing = async () => {
+    if (!matchId || !selectedPipeline) return
     try {
-      await api.processMatch(activeMatchId, {
-        pipeline_id: selectedPipelineId,
-        parameters: pipelineParams,
+      setSubmittingJob(true)
+      setError(null)
+      setNotice(null)
+      const res = await startPipelineProcessing(matchId, {
+        pipeline_id: selectedPipeline.id,
+        parameters: paramsState,
+        acknowledge_warnings: acknowledgeWarnings,
       })
-      loadData()
+      setSelectedJobId(res.job_id)
+      setNotice(res.message || `Started CV pipeline job ${res.job_id}.`)
+      await loadAll()
     } catch (err: any) {
-      setJobError(err.message || 'Failed to start pipeline job')
+      setError(err?.message || 'Failed to start CV pipeline job.')
     } finally {
-      setTriggeringJob(false)
+      setSubmittingJob(false)
     }
   }
 
-  const selectedPipeline = pipelines.find((p) => p.id === selectedPipelineId) || pipelines[0]
-  const latestJob = jobs.length > 0 ? jobs[0] : null
+  const advancedGroups = useMemo(() => {
+    return PARAMETER_GROUPS.map((group) => ({
+      ...group,
+      items: PARAMETER_REGISTRY.filter((item) => item.group === group.id),
+    })).filter((g) => (advancedGroupFilter === 'all' ? true : g.id === advancedGroupFilter))
+  }, [advancedGroupFilter])
+
+  if (!matchId) {
+    return (
+      <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-10 text-center max-w-xl mx-auto mt-8">
+        <FileVideo className="w-10 h-10 text-slate-500 mx-auto mb-3" />
+        <h2 className="text-lg font-semibold text-white">No Match Selected</h2>
+        <p className="text-sm text-slate-400 mt-1 mb-5">
+          Select or create a match before uploading footage or configuring CV parameters.
+        </p>
+        <Link
+          to="/matches"
+          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-semibold text-sm"
+        >
+          Browse Matches
+        </Link>
+      </div>
+    )
+  }
+
+  if (loading) {
+    return (
+      <div className="flex items-center justify-center py-20 text-slate-400 gap-2 text-sm">
+        <Loader2 className="w-5 h-5 animate-spin text-emerald-400" />
+        Loading video processing configuration...
+      </div>
+    )
+  }
+
+  const hasVideo = Boolean(match?.video_uploaded && match?.video_filename)
+  const latestInput = inputOverview?.latest || null
+  const readinessState = latestInput?.readiness?.state || null
+  const inputIsStale = Boolean(latestInput?.is_stale)
+  const inputReadyForCv = Boolean(
+    latestInput &&
+      !inputIsStale &&
+      latestInput.readiness?.video_ready &&
+      readinessState !== 'BLOCKED' &&
+      (readinessState !== 'NEEDS_OPERATOR_REVIEW' || acknowledgeWarnings)
+  )
 
   return (
     <div className="space-y-6">
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-2 border-b border-slate-800">
+      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight text-white flex items-center gap-2.5">
-            <Video className="w-6 h-6 text-rose-500" />
-            <span>Video Processing & Pipeline Orchestration</span>
+          <div className="flex items-center gap-2 text-xs text-slate-400 mb-1">
+            <Link to={`/matches/${matchId}`} className="hover:text-slate-200">
+              {match?.name || 'Match'}
+            </Link>
+            <span>/</span>
+            <span className="text-emerald-400 font-medium">Video & Processing Configuration</span>
+          </div>
+          <h1 className="text-2xl font-bold text-white tracking-tight">
+            Processing & Parameter Configuration
           </h1>
-          <p className="text-xs text-slate-400 mt-1">
-            Dispatch match video into the SportsAlgo computer vision pipeline and monitor multi-stage execution.
+          <p className="text-sm text-slate-400 mt-1">
+            Three-layer CV configuration: match context, editable API job parameters, and verified advanced registry.
           </p>
         </div>
-        <div className="flex items-center gap-2">
-          <button
-            onClick={loadData}
-            className="p-2 rounded bg-slate-900 border border-slate-700 text-slate-300 hover:text-white"
-            title="Refresh job status"
+
+        <div className="flex flex-wrap items-center gap-3">
+          <Link
+            to={`/matches/${matchId}/input-analysis`}
+            className="px-3.5 py-2 rounded-lg border border-sky-700/60 hover:border-sky-500/70 bg-sky-950/30 text-sky-200 text-sm font-medium"
           >
-            <RefreshCw className="w-4 h-4" />
+            Input Intelligence
+          </Link>
+          <Link
+            to={`/matches/${matchId}/reference-library`}
+            className="px-3.5 py-2 rounded-lg border border-slate-700 hover:border-slate-600 bg-slate-900 text-slate-200 text-sm font-medium"
+          >
+            Reference Library ({match?.reference_images_count ?? 0})
+          </Link>
+          <button
+            type="button"
+            disabled={!hasVideo || !inputReadyForCv || Boolean(activeCvJob) || submittingJob || !selectedPipeline || !selectedPipeline.execution_connected}
+            onClick={handleQueueProcessing}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-semibold text-sm disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+          >
+            {submittingJob || activeCvJob ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />}
+            {activeCvJob ? 'CV Job In Progress' : 'Run CV Pipeline'}
           </button>
         </div>
       </div>
 
-      {/* Match Banner */}
-      {match && (
-        <div className="p-4 rounded-lg bg-[#0F1623] border border-slate-800 flex flex-wrap items-center justify-between gap-4 text-xs">
-          <div className="space-y-1">
-            <span className="text-[10px] font-semibold uppercase text-slate-400 tracking-wider">Target Match</span>
-            <div className="text-sm font-bold text-white flex items-center gap-2">
-              <span>{match.name}</span>
-              <span className="text-xs font-normal text-slate-400">({match.team_a} vs {match.team_b})</span>
-            </div>
+      {/* Live Single-GPU Runtime & Input Readiness Gate */}
+      <div
+        className={cn(
+          'border rounded-xl p-4 flex flex-col gap-3',
+          inputReadyForCv
+            ? 'bg-emerald-500/10 border-emerald-500/30'
+            : 'bg-amber-500/10 border-amber-500/30'
+        )}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-xs font-semibold">
+            <Info className={cn('w-4 h-4 shrink-0', inputReadyForCv ? 'text-emerald-400' : 'text-amber-400')} />
+            <span className="text-white">
+              Live Single-GPU Worker Ready • Input Readiness Gate:{' '}
+              {!latestInput
+                ? 'INPUT ANALYSIS NOT RUN'
+                : inputIsStale
+                ? `STALE (${readinessState})`
+                : readinessState}
+            </span>
           </div>
-          <div className="flex items-center gap-4 text-slate-300">
-            <div>
-              <span className="text-slate-400 block text-[10px] uppercase">Format</span>
-              <span className="font-semibold text-white">{match.competition_format}</span>
+          <Link
+            to={`/matches/${matchId}/input-analysis`}
+            className="text-xs font-semibold text-sky-300 hover:text-sky-200 underline"
+          >
+            Open Input Intelligence →
+          </Link>
+        </div>
+
+        <p className="text-xs text-slate-300 leading-relaxed">
+          {capabilities?.execution_status?.note}
+        </p>
+
+        {!latestInput && (
+          <p className="text-xs text-amber-200">
+            Run Input Analysis first to verify video decode integrity, reference assets, and match readiness before dispatching the GPU tracker.
+          </p>
+        )}
+
+        {inputIsStale && latestInput && (
+          <p className="text-xs text-amber-200">
+            Inputs changed after the last Input Analysis ({(latestInput.stale_reasons || []).join('; ')}). Re-run Input Analysis first.
+          </p>
+        )}
+
+        {readinessState === 'BLOCKED' && latestInput && (
+          <p className="text-xs text-rose-300">
+            Blocked:{' '}
+            {(latestInput.readiness?.blocking_issues || [])
+              .map((b: any) => (typeof b === 'string' ? b : b.message || b.code))
+              .join('; ')}
+          </p>
+        )}
+
+        {readinessState === 'NEEDS_OPERATOR_REVIEW' && !inputIsStale && (
+          <div className="space-y-2 pt-1 border-t border-amber-500/20">
+            <div className="text-xs text-amber-200">
+              Warnings:{' '}
+              {(latestInput?.readiness?.warnings || [])
+                .map((w: any) => (typeof w === 'string' ? w : w.message || w.code))
+                .join(' | ')}
             </div>
-            <div>
-              <span className="text-slate-400 block text-[10px] uppercase">Kit Condition</span>
-              <span className="font-semibold text-white">{match.identification_conditions}</span>
-            </div>
-            <div>
-              <span className="text-slate-400 block text-[10px] uppercase">Video State</span>
-              <span className={`font-semibold ${match.video_uploaded ? 'text-emerald-400' : 'text-amber-400'}`}>
-                {match.video_uploaded ? 'Uploaded' : 'No Video'}
-              </span>
-            </div>
+            <label className="inline-flex items-center gap-2 text-xs text-white font-medium cursor-pointer">
+              <input
+                type="checkbox"
+                checked={acknowledgeWarnings}
+                onChange={(e) => setAcknowledgeWarnings(e.target.checked)}
+                className="accent-emerald-500"
+              />
+              Acknowledge Input Warnings & Allow CV Execution
+            </label>
           </div>
+        )}
+      </div>
+
+      {error && (
+        <div className="bg-rose-500/10 border border-rose-500/30 text-rose-300 text-sm px-4 py-3 rounded-lg">
+          {error}
+        </div>
+      )}
+      {notice && (
+        <div className="bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-sm px-4 py-3 rounded-lg flex items-center gap-2">
+          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          <span>{notice}</span>
         </div>
       )}
 
-      {/* Main Grid: Upload & Pipeline Config on Left, Execution & Logs on Right */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* Left Column: Video Attachment and Pipeline Configuration */}
-        <div className="space-y-6">
-          {/* Step 1: Match Video Attachment */}
-          <div className="p-5 rounded-lg bg-[#0F1623] border border-slate-800 space-y-4">
-            <div className="flex items-center justify-between pb-2 border-b border-slate-800">
-              <h3 className="text-xs font-bold uppercase tracking-wider text-rose-400 flex items-center gap-2">
-                <span>1. Attach Match Video</span>
-              </h3>
-              {match?.video_uploaded ? (
-                <span className="text-[11px] text-emerald-400 font-medium flex items-center gap-1 font-mono">
-                  <CheckCircle2 className="w-3.5 h-3.5" /> Video Ready ({match.video_filename})
-                </span>
-              ) : (
-                <span className="text-[11px] text-amber-400 font-mono">Required for tracking</span>
-              )}
+      {/* LEVEL 1: Match Context, Video Ingestion & Hardware Verification */}
+      <section className="grid grid-cols-1 xl:grid-cols-3 gap-6">
+        {/* Video & Match Context */}
+        <div className="xl:col-span-2 bg-slate-900/60 border border-slate-800 rounded-xl p-5 space-y-5">
+          <div className="flex items-center justify-between">
+            <div>
+              <span className="text-[11px] uppercase tracking-wider font-semibold text-emerald-400">
+                Level 1 — Operator Context & Footage
+              </span>
+              <h2 className="text-base font-semibold text-white mt-0.5">
+                Group 1 & 2: Match Footage & Team Identification Conditions
+              </h2>
+            </div>
+            {match && <StatusBadge status={match.status} />}
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+            <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-3">
+              <span className="text-slate-500 block">Format</span>
+              <span className="text-slate-100 font-medium">{match?.competition_format}</span>
+            </div>
+            <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-3">
+              <span className="text-slate-500 block">Kit / ID Conditions</span>
+              <span className="text-slate-100 font-medium">{match?.identification_conditions}</span>
+            </div>
+            <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-3">
+              <span className="text-slate-500 block">Jersey Visibility</span>
+              <span className="text-slate-100 font-medium">{match?.jersey_number_visibility}</span>
+            </div>
+            <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-3">
+              <span className="text-slate-500 block">Roster / Refs</span>
+              <span className="text-slate-100 font-medium">
+                {match?.roster_available ? 'Roster Yes' : 'No Roster'} •{' '}
+                {match?.reference_images_count ?? 0} Ref(s)
+              </span>
+            </div>
+          </div>
+
+          {/* Match Video Upload / Current Metadata */}
+          <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-4 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800">
+                  <FileVideo className="w-5 h-5 text-emerald-400" />
+                </div>
+                <div>
+                  <div className="text-sm font-medium text-white">
+                    {hasVideo ? match?.video_filename : 'No Match Video Uploaded'}
+                  </div>
+                  <div className="text-xs text-slate-400 tabular-nums mt-0.5">
+                    {hasVideo ? (
+                      <>
+                        {match?.video_size_mb != null ? `${match.video_size_mb} MB` : 'Size unavailable'} •{' '}
+                        {formatDurationSeconds(match?.video_duration_s)} •{' '}
+                        {match?.video_fps ? `${match.video_fps.toFixed(2)} fps` : 'FPS n/a'} •{' '}
+                        {match?.video_frames ? `${match.video_frames.toLocaleString()} frames` : 'Frames n/a'}
+                      </>
+                    ) : (
+                      'Supported containers: MP4, MOV, AVI, MKV (up to 4 GB).'
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-slate-700 hover:border-slate-600 text-xs font-medium text-slate-200 cursor-pointer">
+                <Upload className="w-3.5 h-3.5" />
+                {hasVideo ? 'Replace Video' : 'Select Video File'}
+                <input
+                  type="file"
+                  accept=".mp4,.mov,.avi,.mkv,video/*"
+                  className="hidden"
+                  onChange={(e) => setVideoFile(e.target.files?.[0] || null)}
+                />
+              </label>
             </div>
 
-            {videoUploadSuccess && (
-              <div className="p-3 rounded bg-emerald-950/40 border border-emerald-800 text-emerald-300 text-xs flex items-center gap-2">
-                <Check className="w-4 h-4 text-emerald-400" />
-                <span>{videoUploadSuccess}</span>
-              </div>
-            )}
-
-            {videoUploadError && (
-              <div className="p-3 rounded bg-red-950/40 border border-red-800 text-red-300 text-xs flex items-center gap-2">
-                <AlertCircle className="w-4 h-4 text-red-400" />
-                <span>{videoUploadError}</span>
-              </div>
-            )}
-
-            {/* Video Dropzone */}
-            <div
-              onClick={() => videoInputRef.current?.click()}
-              className="border-2 border-dashed border-slate-700 hover:border-rose-500 rounded-lg p-5 text-center cursor-pointer bg-slate-900/40 transition-colors space-y-2"
-            >
-              <input
-                type="file"
-                ref={videoInputRef}
-                onChange={handleVideoSelect}
-                accept="video/mp4,video/quicktime,.mp4,.mov"
-                className="hidden"
-              />
-              <FileVideo className="w-7 h-7 text-slate-400 mx-auto" />
-              <div className="text-xs font-semibold text-slate-200">
-                {uploadFile ? uploadFile.name : 'Click to select or drop football match video (MP4/H.264)'}
-              </div>
-              <div className="text-[10px] text-slate-400 font-mono">
-                Supports up to 1080p broadcast resolution (Max 2GB)
-              </div>
-            </div>
-
-            {uploadFile && (
-              <div className="flex items-center justify-between pt-2">
-                <span className="text-xs text-slate-300 font-mono">
-                  Size: {(uploadFile.size / (1024 * 1024)).toFixed(1)} MB
+            {videoFile && (
+              <div className="flex items-center justify-between gap-3 bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 text-xs">
+                <span className="text-slate-200 truncate">
+                  Selected: <strong>{videoFile.name}</strong> ({(videoFile.size / (1024 * 1024)).toFixed(1)} MB)
                 </span>
                 <button
                   type="button"
-                  onClick={handleVideoUpload}
                   disabled={uploadingVideo}
-                  className="px-4 py-1.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-medium text-xs tracking-wide shadow-sm flex items-center gap-1.5"
+                  onClick={handleVideoUpload}
+                  className="px-3 py-1.5 rounded bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-semibold shrink-0 disabled:opacity-50"
                 >
-                  <Upload className="w-3.5 h-3.5" />
-                  <span>{uploadingVideo ? 'Uploading...' : 'Upload & Validate'}</span>
+                  {uploadingVideo ? 'Uploading...' : 'Upload Video'}
                 </button>
               </div>
             )}
           </div>
+        </div>
 
-          {/* Step 2: Pipeline Selection & Parameters */}
-          <div className="p-5 rounded-lg bg-[#0F1623] border border-slate-800 space-y-4">
-            <div className="pb-2 border-b border-slate-800">
-              <h3 className="text-xs font-bold uppercase tracking-wider text-rose-400 flex items-center gap-2">
-                <span>2. Pipeline Architecture & Parameter Tuning</span>
-              </h3>
-              <p className="text-[11px] text-slate-400 mt-0.5">
-                Select from verified backend tracking and identity modules.
-              </p>
+        {/* Verified Local Hardware & Weights Readiness */}
+        <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-5 space-y-4">
+          <div className="flex items-center gap-2">
+            <Cpu className="w-4 h-4 text-sky-400" />
+            <h2 className="text-base font-semibold text-white">Local Hardware & Weights</h2>
+          </div>
+
+          {capabilities ? (
+            <div className="space-y-3 text-xs">
+              <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-3 space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-400">CUDA Accelerator</span>
+                  <span
+                    className={cn(
+                      'font-semibold',
+                      capabilities.hardware.cuda_available ? 'text-emerald-400' : 'text-amber-400'
+                    )}
+                  >
+                    {capabilities.hardware.cuda_available ? 'Available' : 'CPU Fallback'}
+                  </span>
+                </div>
+                <div className="text-slate-200 font-medium truncate">
+                  {capabilities.hardware.device_name}
+                </div>
+                <div className="text-slate-400 tabular-nums">
+                  VRAM: {capabilities.hardware.vram_total_gb} GB (config cap{' '}
+                  {capabilities.hardware.configured_vram_cap_gb} GB)
+                </div>
+              </div>
+
+              {capabilities.hardware.vram_warning && (
+                <div className="bg-amber-500/10 border border-amber-500/30 rounded-lg p-2.5 text-amber-200 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400 mt-0.5" />
+                  <span>
+                    Host GPU is ≤8.5 GB VRAM; `src/config.py` defaults target larger VRAM headroom.
+                  </span>
+                </div>
+              )}
+
+              <div className="space-y-1.5">
+                <div className="text-slate-400 font-medium">Configured `src/config.py` Defaults</div>
+                <div className="flex items-center justify-between bg-slate-950/60 px-2.5 py-1.5 rounded border border-slate-800">
+                  <span className="truncate text-slate-300">
+                    {capabilities.configured_defaults.player_model_path}
+                  </span>
+                  <span
+                    className={
+                      capabilities.configured_defaults.player_model_exists
+                        ? 'text-emerald-400 font-medium shrink-0'
+                        : 'text-rose-400 font-medium shrink-0'
+                    }
+                  >
+                    {capabilities.configured_defaults.player_model_exists ? 'Found' : 'Missing'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between bg-slate-950/60 px-2.5 py-1.5 rounded border border-slate-800">
+                  <span className="truncate text-slate-300">
+                    {capabilities.configured_defaults.reid_model_path}
+                  </span>
+                  <span
+                    className={
+                      capabilities.configured_defaults.reid_model_exists
+                        ? 'text-emerald-400 font-medium shrink-0'
+                        : 'text-rose-400 font-medium shrink-0'
+                    }
+                  >
+                    {capabilities.configured_defaults.reid_model_exists ? 'Found' : 'Missing'}
+                  </span>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="text-slate-400 font-medium flex items-center gap-1.5">
+                  <HardDrive className="w-3.5 h-3.5" />
+                  Confirmed Local Checkpoints ({capabilities.confirmed_local_weights.length})
+                </div>
+                <div className="max-h-28 overflow-y-auto space-y-1 pr-1">
+                  {capabilities.confirmed_local_weights.map((w) => (
+                    <div
+                      key={w.relative_path}
+                      className="flex items-center justify-between text-[11px] bg-slate-950/50 px-2 py-1 rounded border border-slate-800/80"
+                    >
+                      <span className="truncate text-slate-300" title={w.relative_path}>
+                        {w.relative_path}
+                      </span>
+                      <span className="text-slate-400 tabular-nums shrink-0 ml-2">
+                        {w.size_mb} MB
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
             </div>
+          ) : (
+            <p className="text-xs text-slate-400">System capability check unavailable.</p>
+          )}
+        </div>
+      </section>
 
-            {/* Pipeline Selector */}
-            <div className="space-y-1.5">
-              <label className="text-xs font-semibold text-slate-300">Registered Pipeline Engine</label>
-              <select
-                value={selectedPipelineId}
-                onChange={(e) => setSelectedPipelineId(e.target.value)}
-                className="w-full px-3 py-2 rounded bg-slate-900 border border-slate-700 text-xs text-slate-100 font-medium focus:outline-none focus:border-rose-500"
+      {/* LEVEL 2: Editable API Pipeline Selection & Parameters */}
+      <section className="bg-slate-900/60 border border-slate-800 rounded-xl p-5 space-y-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <span className="text-[11px] uppercase tracking-wider font-semibold text-emerald-400">
+              Level 2 — Editable Processing Parameters (API Payload)
+            </span>
+            <h2 className="text-base font-semibold text-white mt-0.5 flex items-center gap-2">
+              <Sliders className="w-4 h-4 text-emerald-400" />
+              Pipeline & Queued Job Parameters
+            </h2>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleResetDefaults}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-700 hover:border-slate-600 text-xs font-medium text-slate-300"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            Reset to Defaults
+          </button>
+        </div>
+
+        {/* Pipeline Selector Cards */}
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
+          {pipelines.map((pipe) => {
+            const selected = pipe.id === selectedPipeline?.id
+            return (
+              <button
+                key={pipe.id}
+                type="button"
+                onClick={() => handleSelectPipeline(pipe)}
+                className={cn(
+                  'text-left p-4 rounded-xl border transition-all space-y-2',
+                  selected
+                    ? 'bg-emerald-500/10 border-emerald-500/50 ring-1 ring-emerald-500/30'
+                    : 'bg-slate-950/60 border-slate-800 hover:border-slate-700'
+                )}
               >
-                {pipelines.map((pipe) => (
-                  <option key={pipe.id} value={pipe.id}>
-                    {pipe.name} ({pipe.version}) {pipe.is_default ? '★ Recommended' : ''}
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="text-sm font-semibold text-white">{pipe.name}</div>
+                    <div className="text-[11px] text-slate-400">v{pipe.version}</div>
+                  </div>
+                  <StatusBadge status={pipe.status} />
+                </div>
+                <p className="text-xs text-slate-400 line-clamp-2">{pipe.description}</p>
+                <div className="flex flex-wrap gap-1.5 pt-1 text-[10px]">
+                  <span
+                    className={cn(
+                      'px-1.5 py-0.5 rounded border',
+                      pipe.implemented_in_code
+                        ? 'border-emerald-500/30 text-emerald-300 bg-emerald-500/10'
+                        : 'border-slate-700 text-slate-400 bg-slate-900'
+                    )}
+                  >
+                    Code: {pipe.implemented_in_code ? 'Yes' : 'No'}
+                  </span>
+                  <span
+                    className={cn(
+                      'px-1.5 py-0.5 rounded border',
+                      pipe.execution_connected
+                        ? 'border-emerald-500/30 text-emerald-300 bg-emerald-500/10'
+                        : 'border-amber-500/30 text-amber-300 bg-amber-500/10'
+                    )}
+                  >
+                    API Exec: {pipe.execution_connected ? 'Live' : 'No'}
+                  </span>
+                  <span
+                    className={cn(
+                      'px-1.5 py-0.5 rounded border',
+                      pipe.runtime_ready
+                        ? 'border-emerald-500/30 text-emerald-300 bg-emerald-500/10'
+                        : 'border-rose-500/30 text-rose-300 bg-rose-500/10'
+                    )}
+                  >
+                    Weights: {pipe.runtime_ready ? 'Found' : 'Missing'}
+                  </span>
+                </div>
+              </button>
+            )
+          })}
+        </div>
+
+        {/* Editable Parameters mapped strictly to PIPELINE_REGISTRY.parameters */}
+        {selectedPipeline && (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 pt-2 border-t border-slate-800">
+            {selectedPipeline.parameters.map((param) => {
+              const val = paramsState[param.key] ?? param.default
+              const registryMatch = PARAMETER_REGISTRY.find((r) => r.apiKey === param.key)
+
+              return (
+                <div
+                  key={param.key}
+                  className="bg-slate-950/60 border border-slate-800 rounded-lg p-3.5 space-y-2"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-xs font-semibold text-white">{param.name}</label>
+                    <code className="text-[11px] text-emerald-400 bg-emerald-500/10 px-1.5 py-0.5 rounded">
+                      {param.key}
+                    </code>
+                  </div>
+
+                  {param.type === 'number' && (
+                    <div className="flex items-center gap-3">
+                      <input
+                        type="range"
+                        min={param.min ?? 0}
+                        max={param.max ?? 100}
+                        step={param.step ?? 0.05}
+                        value={Number(val)}
+                        onChange={(e) =>
+                          setParamsState((prev) => ({
+                            ...prev,
+                            [param.key]: Number(e.target.value),
+                          }))
+                        }
+                        className="flex-1 accent-emerald-500"
+                      />
+                      <input
+                        type="number"
+                        min={param.min}
+                        max={param.max}
+                        step={param.step ?? 0.05}
+                        value={Number(val)}
+                        onChange={(e) => {
+                          const parsed = Number(e.target.value)
+                          if (!Number.isNaN(parsed)) {
+                            const clamped = Math.min(
+                              param.max ?? Infinity,
+                              Math.max(param.min ?? -Infinity, parsed)
+                            )
+                            setParamsState((prev) => ({ ...prev, [param.key]: clamped }))
+                          }
+                        }}
+                        className="w-20 px-2 py-1 bg-slate-900 border border-slate-700 rounded text-xs text-white text-right tabular-nums"
+                      />
+                    </div>
+                  )}
+
+                  {param.type === 'select' && (
+                    <select
+                      value={String(val)}
+                      onChange={(e) =>
+                        setParamsState((prev) => ({ ...prev, [param.key]: e.target.value }))
+                      }
+                      className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded text-xs text-white"
+                    >
+                      {(param.options || []).map((opt) => (
+                        <option key={opt} value={opt}>
+                          {opt}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+
+                  {param.type === 'boolean' && (
+                    <label className="flex items-center gap-2 text-xs text-slate-300">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(val)}
+                        onChange={(e) =>
+                          setParamsState((prev) => ({ ...prev, [param.key]: e.target.checked }))
+                        }
+                        className="accent-emerald-500"
+                      />
+                      Enabled
+                    </label>
+                  )}
+
+                  <div className="flex items-center justify-between text-[11px] text-slate-500 tabular-nums">
+                    <span>
+                      Range: {param.min ?? '—'} to {param.max ?? '—'}
+                    </span>
+                    <span>Default: {String(param.default)}</span>
+                  </div>
+                  {registryMatch && (
+                    <p className="text-[11px] text-slate-400 leading-snug">
+                      {registryMatch.description}
+                    </p>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* LEVEL 3: Collapsible Advanced & Expert Parameter Registry */}
+      <section className="bg-slate-900/60 border border-slate-800 rounded-xl overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setAdvancedOpen((prev) => !prev)}
+          className="w-full px-5 py-4 flex items-center justify-between text-left hover:bg-slate-900/80 transition-colors"
+        >
+          <div>
+            <span className="text-[11px] uppercase tracking-wider font-semibold text-sky-400">
+              Level 3 — Advanced & Expert CV Parameter Registry (Groups 3–9)
+            </span>
+            <h2 className="text-base font-semibold text-white mt-0.5 flex items-center gap-2">
+              <Settings2 className="w-4 h-4 text-sky-400" />
+              Verified `src/config.py`, Stage Modules & Hardcoded Parameters ({PARAMETER_REGISTRY.length})
+            </h2>
+          </div>
+          {advancedOpen ? (
+            <ChevronDown className="w-5 h-5 text-slate-400" />
+          ) : (
+            <ChevronRight className="w-5 h-5 text-slate-400" />
+          )}
+        </button>
+
+        {advancedOpen && (
+          <div className="p-5 pt-2 border-t border-slate-800 space-y-5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-950/70 border border-slate-800 rounded-lg p-3 text-xs text-slate-300">
+              <span>
+                Only <strong>API Payload</strong> keys are transmitted by the queue endpoint right
+                now. <strong>Env / CLI Only</strong> and <strong>Hardcoded</strong> entries are
+                shown read-only with their exact Python module provenance.
+              </span>
+              <select
+                value={advancedGroupFilter}
+                onChange={(e) => setAdvancedGroupFilter(e.target.value)}
+                className="px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded text-xs text-white shrink-0"
+              >
+                <option value="all">All CV Groups (3–9)</option>
+                {PARAMETER_GROUPS.map((g) => (
+                  <option key={g.id} value={g.id}>
+                    {g.title}
                   </option>
                 ))}
               </select>
             </div>
 
-            {/* Pipeline Capability Description */}
-            {selectedPipeline && (
-              <div className="p-3 rounded bg-slate-900/70 border border-slate-800 space-y-2 text-xs">
-                <p className="text-slate-300 leading-relaxed text-[11px]">{selectedPipeline.description}</p>
-                <div className="flex flex-wrap gap-1.5 pt-1">
-                  <span className="text-[10px] text-slate-400">Supported:</span>
-                  {selectedPipeline.supported_conditions.map((sc, i) => (
-                    <span key={i} className="text-[9px] px-1.5 py-0.2 rounded bg-slate-800 text-slate-300 font-mono">
-                      {sc}
+            {advancedGroups.map((group) => (
+              <div key={group.id} className="space-y-2.5">
+                <div>
+                  <h3 className="text-sm font-semibold text-white">{group.title}</h3>
+                  <p className="text-xs text-slate-400">{group.description}</p>
+                </div>
+                <div className="overflow-x-auto border border-slate-800 rounded-lg">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-slate-950/90 text-slate-400 border-b border-slate-800">
+                      <tr>
+                        <th className="py-2.5 px-3 font-medium">Parameter</th>
+                        <th className="py-2.5 px-3 font-medium">Default</th>
+                        <th className="py-2.5 px-3 font-medium">Tier</th>
+                        <th className="py-2.5 px-3 font-medium">Source & Consumer</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/70">
+                      {group.items.map((item) => {
+                        const badge = CONFIGURABILITY_LABELS[item.configurability]
+                        return (
+                          <tr key={item.key} className="hover:bg-slate-950/40">
+                            <td className="py-2.5 px-3 align-top">
+                              <div className="font-semibold text-slate-100">{item.label}</div>
+                              <code className="text-[11px] text-slate-400">{item.key}</code>
+                              <p className="text-[11px] text-slate-500 mt-0.5">{item.description}</p>
+                            </td>
+                            <td className="py-2.5 px-3 align-top tabular-nums text-slate-200 whitespace-nowrap">
+                              {String(item.defaultValue)}
+                              {item.validRange && (
+                                <div className="text-[10px] text-slate-500">{item.validRange}</div>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-3 align-top whitespace-nowrap">
+                              <span
+                                className={cn(
+                                  'inline-block px-2 py-0.5 rounded border text-[10px] font-medium',
+                                  badge.cls
+                                )}
+                              >
+                                {badge.label}
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-3 align-top text-[11px] text-slate-400">
+                              <div className="text-slate-300">{item.sourceFile}</div>
+                              <div>{item.consumer}</div>
+                            </td>
+                          </tr>
+                        )
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* Live CV Pipeline Execution Monitor & Job History */}
+      <section className="bg-slate-900/60 border border-slate-800 rounded-xl p-5 space-y-4">
+        <div className="flex items-center justify-between">
+          <div>
+            <h2 className="text-base font-semibold text-white">CV Processing Jobs & Live Execution</h2>
+            <p className="text-xs text-slate-400">
+              Bounded single-GPU subprocess execution under `outputs/&lt;job_id&gt;/` — live stage events and logs (no fabricated progress percentages).
+            </p>
+          </div>
+          <span className="text-xs text-slate-400 tabular-nums">{cvJobs.length} CV job(s)</span>
+        </div>
+
+        {cvJobs.length === 0 ? (
+          <div className="bg-slate-950/50 border border-slate-800 rounded-lg p-6 text-center text-sm text-slate-400">
+            No CV processing jobs recorded for this match yet. Complete Input Analysis above, verify parameters, and click{' '}
+            <strong className="text-slate-200">Run CV Pipeline</strong>.
+          </div>
+        ) : (
+          <div className="space-y-4">
+            {cvJobs.map((job) => {
+              const isSelected = inspectedJob?.job_id === job.job_id
+              const showLogs = showLogsJobId === job.job_id
+              const metricsSummary = isSelected ? jobManifestData?.tracking_metrics?.summary : null
+              const reidStats = isSelected ? jobManifestData?.tracking_metrics?.reid_swin6 : null
+              const execStats = isSelected ? jobManifestData?.tracking_metrics?.execution : null
+              const artifacts = isSelected ? jobManifestData?.manifest?.artifacts || [] : []
+
+              return (
+                <div
+                  key={job.job_id}
+                  className={cn(
+                    'bg-slate-950/70 border rounded-xl p-4 space-y-3 transition-colors',
+                    isSelected ? 'border-emerald-500/40' : 'border-slate-800'
+                  )}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2.5">
+                      <StatusBadge status={job.status} />
+                      <span className="text-sm font-semibold text-white">{job.pipeline_name}</span>
+                      <code className="text-xs text-slate-500">{job.job_id}</code>
+                    </div>
+                    <div className="flex items-center gap-3 text-xs text-slate-400 tabular-nums">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          setSelectedJobId(job.job_id)
+                          if (matchId) await loadJobTelemetry(matchId, job.job_id)
+                        }}
+                        className="px-2 py-1 rounded border border-slate-700 hover:border-slate-600 text-slate-200"
+                      >
+                        {isSelected ? 'Inspecting' : 'Inspect Telemetry'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowLogsJobId(showLogs ? null : job.job_id)}
+                        className="px-2 py-1 rounded border border-slate-700 hover:border-slate-600 text-slate-300"
+                      >
+                        {showLogs ? 'Hide Logs' : 'View Logs'}
+                      </button>
+                      <span className="flex items-center gap-1">
+                        <Clock className="w-3.5 h-3.5" />
+                        {formatIsoTimestamp(job.started_at)}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-3 text-xs text-slate-300">
+                    <span>
+                      Current Stage: <strong className="text-white">{job.current_stage || job.status}</strong>
                     </span>
-                  ))}
-                </div>
-              </div>
-            )}
+                    {job.status === 'running' && (
+                      <span className="inline-flex items-center gap-1 text-emerald-300">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        Executing on isolated GPU worker
+                      </span>
+                    )}
+                    {job.status === 'completed' && job.completed_at && (
+                      <span className="text-slate-400">
+                        Finished: {formatIsoTimestamp(job.completed_at)}
+                      </span>
+                    )}
+                  </div>
 
-            {/* Dynamic Pipeline Parameters */}
-            <div className="space-y-3 pt-2">
-              <div className="text-[11px] font-semibold uppercase text-slate-400 tracking-wider">
-                Pipeline Execution Parameters
-              </div>
+                  {job.error_message && (
+                    <div className="text-xs text-rose-300 bg-rose-500/10 border border-rose-500/20 rounded p-2.5">
+                      {job.error_message}
+                    </div>
+                  )}
 
-              <div className="grid grid-cols-2 gap-3 text-xs">
-                <div className="space-y-1">
-                  <label className="text-slate-300 text-[11px]">Detector Candidate</label>
-                  <select
-                    value={pipelineParams.detector_backend}
-                    onChange={(e) => setPipelineParams({ ...pipelineParams, detector_backend: e.target.value })}
-                    className="w-full px-2.5 py-1.5 rounded bg-slate-900 border border-slate-700 text-xs text-slate-200"
-                  >
-                    <option value="YOLO11m">YOLO11m (Optimal)</option>
-                    <option value="YOLO26m">YOLO26m (No-DFL)</option>
-                    <option value="YOLOv8m">YOLOv8m (Baseline)</option>
-                  </select>
-                </div>
+                  {isSelected && metricsSummary && (
+                    <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2.5 pt-2 border-t border-slate-800/80 text-xs">
+                      <div className="bg-slate-900/70 border border-slate-800 rounded p-2">
+                        <span className="text-slate-500 block">Final Tracks</span>
+                        <span className="text-white font-semibold tabular-nums">
+                          {metricsSummary.final_track_count ?? '—'}
+                        </span>
+                      </div>
+                      <div className="bg-slate-900/70 border border-slate-800 rounded p-2">
+                        <span className="text-slate-500 block">Fwd → Bwd → Merge</span>
+                        <span className="text-white font-semibold tabular-nums">
+                          {metricsSummary.forward_track_count ?? '—'} → {metricsSummary.backward_track_count ?? '—'} → {metricsSummary.merged_track_count ?? '—'}
+                        </span>
+                      </div>
+                      <div className="bg-slate-900/70 border border-slate-800 rounded p-2">
+                        <span className="text-slate-500 block">Mean / Med Len</span>
+                        <span className="text-white font-semibold tabular-nums">
+                          {metricsSummary.final_mean_track_length_frames ?? '—'} / {metricsSummary.final_median_track_length_frames ?? '—'} fr
+                        </span>
+                      </div>
+                      <div className="bg-slate-900/70 border border-slate-800 rounded p-2">
+                        <span className="text-slate-500 block">Swin6 Valid</span>
+                        <span className="text-white font-semibold tabular-nums">
+                          {reidStats?.present ? `${reidStats.valid_embeddings} (${reidStats.coverage_pct}%)` : 'Disabled'}
+                        </span>
+                      </div>
+                      <div className="bg-slate-900/70 border border-slate-800 rounded p-2">
+                        <span className="text-slate-500 block">Duration / VRAM</span>
+                        <span className="text-white font-semibold tabular-nums">
+                          {execStats?.total_duration_sec ?? '—'}s / {execStats?.peak_vram_mb ? `${execStats.peak_vram_mb} MB` : 'n/a'}
+                        </span>
+                      </div>
+                      <div className="bg-slate-900/70 border border-slate-800 rounded p-2">
+                        <span className="text-slate-500 block">Parquet Artifacts</span>
+                        <span className="text-white font-semibold tabular-nums">
+                          {artifacts.length} file(s)
+                        </span>
+                      </div>
+                    </div>
+                  )}
 
-                <div className="space-y-1">
-                  <label className="text-slate-300 text-[11px]">Swin6 Crop Gate</label>
-                  <select
-                    value={pipelineParams.swin6_crop_gate}
-                    onChange={(e) => setPipelineParams({ ...pipelineParams, swin6_crop_gate: Number(e.target.value) })}
-                    className="w-full px-2.5 py-1.5 rounded bg-slate-900 border border-slate-700 text-xs text-slate-200"
-                  >
-                    <option value={96}>&ge; 96px (Standard)</option>
-                    <option value={64}>&ge; 64px (Lenient)</option>
-                    <option value={128}>&ge; 128px (Strict)</option>
-                  </select>
-                </div>
+                  {isSelected && jobEvents.length > 0 && (
+                    <div className="pt-2 border-t border-slate-800/80 space-y-1.5">
+                      <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                        Stage Execution Timeline ({jobEvents.length} events)
+                      </div>
+                      <div className="max-h-44 overflow-y-auto space-y-1 pr-1 text-xs">
+                        {jobEvents.map((ev, idx) => (
+                          <div key={idx} className="flex items-start justify-between gap-3 bg-slate-900/50 px-2.5 py-1.5 rounded border border-slate-800/70">
+                            <span className="text-slate-200">{ev.message}</span>
+                            <span className="text-[11px] text-slate-500 shrink-0 tabular-nums">
+                              {formatIsoTimestamp(ev.timestamp)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
 
-                <div className="space-y-1">
-                  <label className="text-slate-300 text-[11px]">Tracking IoU Thresh</label>
-                  <input
-                    type="number"
-                    step="0.05"
-                    min="0.1"
-                    max="0.8"
-                    value={pipelineParams.iou_thresh}
-                    onChange={(e) => setPipelineParams({ ...pipelineParams, iou_thresh: parseFloat(e.target.value) })}
-                    className="w-full px-2.5 py-1.5 rounded bg-slate-900 border border-slate-700 text-xs text-slate-200 font-mono"
-                  />
+                  {showLogs && (
+                    <pre className="mt-2 p-3 rounded-lg bg-slate-900 border border-slate-800 text-[11px] text-slate-300 max-h-64 overflow-auto whitespace-pre-wrap font-mono">
+                      {job.logs_text || job.logs || 'No log lines recorded yet.'}
+                    </pre>
+                  )}
                 </div>
-
-                <div className="space-y-1">
-                  <label className="text-slate-300 text-[11px]">AFLink Gap (Frames)</label>
-                  <input
-                    type="number"
-                    step="5"
-                    min="10"
-                    max="120"
-                    value={pipelineParams.aflink_gap}
-                    onChange={(e) => setPipelineParams({ ...pipelineParams, aflink_gap: parseInt(e.target.value) })}
-                    className="w-full px-2.5 py-1.5 rounded bg-slate-900 border border-slate-700 text-xs text-slate-200 font-mono"
-                  />
-                </div>
-              </div>
-            </div>
-
-            {/* Start Pipeline Action */}
-            <div className="pt-3 border-t border-slate-800">
-              {jobError && (
-                <div className="p-3 mb-3 rounded bg-red-950/40 border border-red-800 text-red-300 text-xs">
-                  {jobError}
-                </div>
-              )}
-              <button
-                type="button"
-                onClick={handleStartProcessing}
-                disabled={triggeringJob || !match?.video_uploaded}
-                className="w-full py-2.5 rounded bg-rose-600 hover:bg-rose-500 disabled:opacity-40 text-white font-semibold text-xs tracking-wider uppercase flex items-center justify-center gap-2 shadow-sm transition-all"
-              >
-                {triggeringJob ? (
-                  <>
-                    <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
-                    <span>Enqueuing Pipeline Job...</span>
-                  </>
-                ) : (
-                  <>
-                    <Play className="w-4 h-4 fill-current" />
-                    <span>Start Video Processing Pipeline</span>
-                  </>
-                )}
-              </button>
-              {!match?.video_uploaded && (
-                <p className="text-[10px] text-amber-400 mt-1.5 text-center">
-                  * Match video must be uploaded before triggering pipeline execution.
-                </p>
-              )}
-            </div>
+              )
+            })}
           </div>
-        </div>
-
-        {/* Right Column: Active Job Status & Live Execution Logs */}
-        <div className="space-y-6">
-          <div className="p-5 rounded-lg bg-[#0F1623] border border-slate-800 space-y-4">
-            <div className="flex items-center justify-between pb-2 border-b border-slate-800">
-              <h3 className="text-xs font-bold uppercase tracking-wider text-white flex items-center gap-2">
-                <Cpu className="w-4 h-4 text-rose-500" />
-                <span>Pipeline Execution Progress</span>
-              </h3>
-              {latestJob && (
-                <span className={`text-[10px] px-2 py-0.5 rounded font-mono font-medium ${
-                  latestJob.status === 'completed'
-                    ? 'bg-emerald-950 text-emerald-300 border border-emerald-800/60'
-                    : latestJob.status === 'running'
-                    ? 'bg-amber-950 text-amber-300 border border-amber-800/60 animate-pulse'
-                    : 'bg-slate-800 text-slate-300'
-                }`}>
-                  {latestJob.status.toUpperCase()}
-                </span>
-              )}
-            </div>
-
-            {latestJob ? (
-              <div className="space-y-4">
-                {/* Progress bar */}
-                <div className="space-y-1.5">
-                  <div className="flex justify-between text-xs text-slate-300">
-                    <span className="font-semibold">{latestJob.current_stage || 'Executing Stages'}</span>
-                    <span className="font-mono text-rose-400">{latestJob.progress_pct}%</span>
-                  </div>
-                  <div className="w-full bg-slate-900 rounded-full h-2 overflow-hidden border border-slate-800">
-                    <div
-                      className={`h-full transition-all duration-300 ${
-                        latestJob.status === 'completed' ? 'bg-emerald-500' : 'bg-rose-600'
-                      }`}
-                      style={{ width: `${latestJob.progress_pct}%` }}
-                    />
-                  </div>
-                </div>
-
-                {/* Stages Checklist */}
-                <div className="grid grid-cols-2 gap-2 text-[11px] text-slate-400 pt-1">
-                  <div className="flex items-center gap-1.5">
-                    <CheckCircle2 className={`w-3.5 h-3.5 ${latestJob.progress_pct >= 25 ? 'text-emerald-400' : 'text-slate-600'}`} />
-                    <span>Stage 1: YOLO Detection</span>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <CheckCircle2 className={`w-3.5 h-3.5 ${latestJob.progress_pct >= 45 ? 'text-emerald-400' : 'text-slate-600'}`} />
-                    <span>Stage 2b: Swin6 ReID</span>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <CheckCircle2 className={`w-3.5 h-3.5 ${latestJob.progress_pct >= 75 ? 'text-emerald-400' : 'text-slate-600'}`} />
-                    <span>Stage 3–5: Deep-EIoU</span>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <CheckCircle2 className={`w-3.5 h-3.5 ${latestJob.progress_pct >= 100 ? 'text-emerald-400' : 'text-slate-600'}`} />
-                    <span>Stage 6–9: AFLink & Emit</span>
-                  </div>
-                </div>
-
-                {/* Job metadata */}
-                <div className="p-3 rounded bg-slate-900/60 border border-slate-800/80 text-[11px] space-y-1 text-slate-300 font-mono">
-                  <div className="flex justify-between">
-                    <span className="text-slate-400">Job ID:</span>
-                    <span>{latestJob.job_id}</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-slate-400">Pipeline:</span>
-                    <span>{latestJob.pipeline_name}</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-slate-400">Started:</span>
-                    <span>{latestJob.started_at ? new Date(latestJob.started_at).toLocaleTimeString() : 'Pending'}</span>
-                  </div>
-                </div>
-
-                {/* Next Step Shortcut */}
-                {latestJob.status === 'completed' && (
-                  <div className="pt-2">
-                    <Link
-                      to="/analysis"
-                      className="w-full flex items-center justify-center gap-2 py-2 rounded bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-700/60 text-emerald-300 font-semibold text-xs transition-colors"
-                    >
-                      <Eye className="w-4 h-4" />
-                      <span>Open Analysis Workspace & Inspect Tracklets &rarr;</span>
-                    </Link>
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div className="py-8 text-center text-slate-400 text-xs">
-                No active or previous processing jobs for this match.
-              </div>
-            )}
-          </div>
-
-          {/* Execution Terminal / Logs View */}
-          <div className="p-5 rounded-lg bg-[#0F1623] border border-slate-800 space-y-3">
-            <div className="flex items-center justify-between pb-2 border-b border-slate-800">
-              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300 flex items-center gap-2">
-                <Terminal className="w-4 h-4 text-slate-400" />
-                <span>Backend Execution Terminal Output</span>
-              </h3>
-              <span className="text-[10px] text-slate-400 font-mono">stdout / stderr</span>
-            </div>
-
-            <div className="bg-black/80 rounded p-3 font-mono text-[11px] text-emerald-400/90 h-56 overflow-y-auto space-y-1 border border-slate-900">
-              {latestJob && latestJob.logs_text ? (
-                latestJob.logs_text.split('\n').map((line, idx) => (
-                  <div key={idx} className="leading-snug">
-                    {line}
-                  </div>
-                ))
-              ) : (
-                <div className="text-slate-600 italic">Waiting for pipeline execution trigger...</div>
-              )}
-            </div>
-          </div>
-        </div>
-      </div>
+        )}
+      </section>
     </div>
   )
 }

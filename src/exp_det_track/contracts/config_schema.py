@@ -39,6 +39,7 @@ class DeepEIoUTrackerConfig:
     # Tracklet lifecycle
     max_age: int = 20                       # maximum coast frames before killing lost track
     min_hits: int = 3                       # hits required to promote tentative to confirmed
+    tentative_max_misses: int = 0           # consecutive missed frames tolerated while Tentative (0=original strict drop)
     
     # Tracker-INTERNAL Appearance Model (Strictly separated from external Re-ID)
     internal_app_enabled: bool = False      # default-off; sports tracking can run purely on EIoU
