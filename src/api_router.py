@@ -1,428 +1,568 @@
 # src/api_router.py
 """
 SportsAlgo Modern Match Analysis API Router.
-Bridges frontend requests for matches, reference images, pipeline execution,
-tracklets analysis, and human identity review to the backend.
+Bridges frontend requests for matches, reference images, operator knowledge,
+processing job queues, tracklets analysis, and human identity review to the
+centralized local-first filesystem storage service (LocalStorageService).
 
+No SQLite or external database server is required for the local workflow.
 Core product principle:
-AI proposes. Evidence supports. Humans verify. The system records.
+  AI proposes. Evidence supports. Humans verify. The system records.
 """
 from __future__ import annotations
 
 import datetime
-from contextlib import contextmanager
 import json
 import logging
-import os
-import re
-import shutil
-import sqlite3
-import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-import numpy as np
 import pandas as pd
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel, Field
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field, ValidationError
+
+from src.pipeline import (
+    PipelineBusyError,
+    build_effective_job_config,
+    detect_hardware_profile,
+    enumerate_detector_checkpoints,
+    enumerate_reid_checkpoints,
+    get_pipeline_runner,
+)
+
+from src.storage import (
+    StorageConflictError,
+    StorageError,
+    StorageNotFoundError,
+    StorageSecurityError,
+    StorageValidationError,
+    get_local_store,
+)
+from src.storage.schemas import JobStatus
 
 logger = logging.getLogger("sportsalgo.api")
 
 router = APIRouter(prefix="/api", tags=["SportsAlgo Match Analysis"])
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-WORK_ROOT = Path(os.getenv("WORK_ROOT", str(REPO_ROOT / "data" / "work")))
-WORK_ROOT.mkdir(parents=True, exist_ok=True)
 
-UPLOADS_DIR = WORK_ROOT / "reference_images"
-UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
-
-MATCH_VIDEOS_DIR = WORK_ROOT / "matches"
-MATCH_VIDEOS_DIR.mkdir(parents=True, exist_ok=True)
-
-DB_PATH = WORK_ROOT / "sportsalgo_app.db"
-
-ALLOWED_IMAGE_MIMES = {"image/jpeg", "image/png", "image/webp"}
-ALLOWED_VIDEO_MIMES = {"video/mp4", "video/quicktime", "video/x-matroska", "video/webm"}
-MAX_IMAGE_SIZE_BYTES = 20 * 1024 * 1024  # 20 MB
-
-
-@contextmanager
-def get_db():
-    """
-    Context manager providing a SQLite connection with WAL journal mode,
-    foreign key enforcement, Row factory, and guaranteed connection closure.
-    """
-    conn = sqlite3.connect(str(DB_PATH), timeout=20.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA foreign_keys=ON;")
-    try:
-        yield conn
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-
-
-def init_db():
-    with get_db() as conn:
-        conn.executescript("""
-        CREATE TABLE IF NOT EXISTS matches (
-            match_id TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            match_date TEXT NOT NULL,
-            venue TEXT,
-            team_a TEXT NOT NULL,
-            team_b TEXT NOT NULL,
-            competition_format TEXT NOT NULL,
-            player_identification_conditions TEXT NOT NULL,
-            jersey_number_visibility TEXT NOT NULL,
-            roster_available INTEGER DEFAULT 0,
-            has_reference_images INTEGER DEFAULT 0,
-            video_uploaded INTEGER DEFAULT 0,
-            video_path TEXT,
-            video_filename TEXT,
-            video_duration_s REAL DEFAULT 0,
-            video_fps REAL DEFAULT 30.0,
-            video_frames INTEGER DEFAULT 0,
-            status TEXT DEFAULT 'created',
-            created_at TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS reference_images (
-            image_id TEXT PRIMARY KEY,
-            match_id TEXT NOT NULL,
-            team TEXT NOT NULL,
-            category TEXT NOT NULL,
-            player_name TEXT,
-            jersey_number TEXT,
-            description TEXT,
-            tags TEXT,
-            file_path TEXT NOT NULL,
-            file_name TEXT NOT NULL,
-            file_size_bytes INTEGER DEFAULT 0,
-            mime_type TEXT,
-            created_at TEXT NOT NULL,
-            FOREIGN KEY (match_id) REFERENCES matches (match_id) ON DELETE CASCADE
-        );
-
-        CREATE TABLE IF NOT EXISTS pipeline_jobs (
-            job_id TEXT PRIMARY KEY,
-            match_id TEXT NOT NULL,
-            pipeline_id TEXT NOT NULL,
-            pipeline_name TEXT NOT NULL,
-            status TEXT NOT NULL,
-            progress_pct INTEGER DEFAULT 0,
-            current_stage TEXT,
-            started_at TEXT,
-            completed_at TEXT,
-            logs TEXT,
-            error_message TEXT,
-            configuration TEXT,
-            FOREIGN KEY (match_id) REFERENCES matches (match_id) ON DELETE CASCADE
-        );
-
-        CREATE TABLE IF NOT EXISTS human_reviews (
-            review_id TEXT PRIMARY KEY,
-            match_id TEXT NOT NULL,
-            track_id INTEGER NOT NULL,
-            action TEXT NOT NULL,
-            assigned_player_id TEXT,
-            assigned_player_name TEXT,
-            confidence REAL DEFAULT 1.0,
-            reviewer TEXT DEFAULT 'Analyst',
-            notes TEXT,
-            created_at TEXT NOT NULL,
-            FOREIGN KEY (match_id) REFERENCES matches (match_id) ON DELETE CASCADE
-        );
-        """)
-
-
-init_db()
+# Initialize local storage root at module import
+try:
+    get_local_store()
+except Exception as exc:
+    logger.error(f"Local storage initialization failed: {exc}")
 
 
 # ---------------------------------------------------------------------------
-# Pydantic Schemas
+# Pydantic Request Schemas
 # ---------------------------------------------------------------------------
 class MatchCreateRequest(BaseModel):
     name: str = Field(..., min_length=2)
-    match_date: str
+    match_date: Optional[str] = None
     venue: Optional[str] = None
     team_a: str = Field(..., min_length=1)
     team_b: str = Field(..., min_length=1)
     competition_format: str = Field(
         ...,
-        description="Casual, Friendly, Training, League, or Tournament"
+        description="Casual, Friendly, Training, League, or Tournament",
     )
     player_identification_conditions: str = Field(
         ...,
-        description="Standard Jerseys, Training Bibs, Mixed Equipment, No Standard Kit, or Unknown"
+        description="Standard Jerseys, Training Bibs, Mixed Equipment, No Standard Kit, or Unknown",
     )
-    jersey_number_visibility: str = Field(
-        ...,
-        description="Visible, Partially Visible, or Not Visible"
+    jersey_number_visibility: Optional[str] = Field(
+        None,
+        description="Visible, Partially Visible, or Not Visible",
     )
     roster_available: bool = False
     has_reference_images: bool = False
 
 
+class OperatorKnowledgeUpdateRequest(BaseModel):
+    operator_notes: Optional[str] = None
+    roster: Optional[List[Dict[str, Any]]] = None
+
+
+class ProcessMatchRequest(BaseModel):
+    pipeline_id: str = "deep_eiou_swin6"
+    parameters: Optional[Dict[str, Any]] = None
+    acknowledge_warnings: bool = False
+
+
+class InputAnalysisRequest(BaseModel):
+    max_sampled_frames: int = Field(8, ge=1, le=24)
+    max_preview_width: int = Field(480, ge=160, le=1280)
+    sync: bool = False
+
+
+class TeamCreateRequest(BaseModel):
+    team_name: str = Field(..., min_length=1)
+    side: Optional[str] = None
+    kit_info: Optional[str] = None
+    reference_asset_ids: List[str] = Field(default_factory=list)
+
+
+class TeamUpdateRequest(BaseModel):
+    team_name: Optional[str] = None
+    side: Optional[str] = None
+    kit_info: Optional[str] = None
+    reference_asset_ids: Optional[List[str]] = None
+
+
+class PlayerCreateRequest(BaseModel):
+    team_id: str
+    player_name: str = Field(..., min_length=1)
+    jersey_number: Optional[str] = None
+    position: Optional[str] = None
+    reference_asset_ids: List[str] = Field(default_factory=list)
+    notes: Optional[str] = None
+
+
+class PlayerUpdateRequest(BaseModel):
+    team_id: Optional[str] = None
+    player_name: Optional[str] = None
+    jersey_number: Optional[str] = None
+    position: Optional[str] = None
+    reference_asset_ids: Optional[List[str]] = None
+    notes: Optional[str] = None
+    status: Optional[str] = None
+
+
+class PlayerReferenceAssocRequest(BaseModel):
+    asset_id: str
+
+
+class IdentityGenerateRequest(BaseModel):
+    job_id: Optional[str] = None
+    extract_crops: bool = True
+    max_crops_per_track: int = Field(3, ge=1, le=5)
+    min_appearance_similarity: float = Field(-1.0, ge=-1.0, le=1.0)
+
+
 class HumanReviewRequest(BaseModel):
     track_id: int
-    action: str = Field(..., description="confirm, reject, manual_assign, unresolved")
+    action: str = Field(..., description="confirm, reject, manual_assign, mark_unknown, unresolved, defer, reassign")
+    job_id: Optional[str] = None
     candidate_id: Optional[str] = None
+    assigned_player_id: Optional[str] = None
     assigned_player_name: Optional[str] = None
     confidence: float = 1.0
     notes: Optional[str] = None
     reviewer: str = "Analyst"
+    acknowledge_overlap: bool = False
+
+
+def _handle_storage_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, StorageNotFoundError):
+        return HTTPException(status_code=404, detail=str(exc))
+    if isinstance(exc, StorageSecurityError):
+        return HTTPException(status_code=403, detail=str(exc))
+    if isinstance(exc, StorageConflictError):
+        return HTTPException(status_code=409, detail=str(exc))
+    if isinstance(exc, StorageValidationError):
+        return HTTPException(status_code=400, detail=str(exc))
+    return HTTPException(status_code=500, detail=str(exc))
 
 
 # ---------------------------------------------------------------------------
-# Pipeline Registry
-# Truthful capability records reflecting real backend engines and verification state
+# Pipeline & Runtime Capability Inspection (Read-Only)
 # ---------------------------------------------------------------------------
-PIPELINE_REGISTRY = [
-    {
-        "pipeline_id": "deep_eiou_swin6",
-        "name": "SportsAlgo Deep-EIoU + Swin6 BPBReID",
-        "version": "2.4.0",
-        "status": "Available",
-        "verified": True,
-        "description": "State-of-the-art 9-stage bi-directional tracking pipeline with Swin6 appearance embeddings (3072-dim), quality gating (>=96px height), AFLink temporal stitching, and GSI trajectory smoothing.",
-        "supported_conditions": ["Standard Jerseys", "Training Bibs", "Mixed Equipment"],
-        "competition_formats": ["Casual", "Friendly", "Training", "League", "Tournament"],
-        "recommended_for": "Official matches and training scrimmages with standard 720p/1080p broadcast or tactical high-angle footage.",
-        "input_requirements": ["H.264/MP4 Video", "Resolution >= 720p", "Native 25-60 FPS"],
-        "output_capabilities": [
-            "Dense persistent player tracklets",
-            "Swin6 3072-dim appearance feature vectors",
-            "Quality-gated feature filtering (>=96px)",
-            "AFLink global temporal link graph",
-            "Trajectory smoothing via GSI"
-        ],
-        "default_parameters": {
-            "conf_threshold": 0.35,
-            "nms_iou": 0.50,
-            "min_crop_height": 96,
-            "tracker_iou": 0.30,
-            "aflink_gap": 30,
-            "gsi_tau": 10
+def _check_pkg(mod_name: str) -> bool:
+    import importlib.util
+
+    return importlib.util.find_spec(mod_name) is not None
+
+
+def _inspect_system_capabilities() -> Dict[str, Any]:
+    """
+    Read-only inspection of local GPU/CPU hardware, Python CV packages,
+    configured default checkpoints (without substituting them), confirmed local
+    weights, and local filesystem storage readiness.
+    """
+    cuda_available = False
+    device_name = "CPU Only"
+    vram_total_gb = 0.0
+    try:
+        import torch
+
+        cuda_available = bool(torch.cuda.is_available())
+        if cuda_available:
+            device_name = torch.cuda.get_device_name(0)
+            vram_total_gb = round(
+                torch.cuda.get_device_properties(0).total_memory / (1024**3), 2
+            )
+    except Exception:
+        pass
+
+    from src import config as cv_cfg
+
+    configured_detector_path = Path(cv_cfg.PLAYER_MODEL_PATH)
+    detector_resolved = (
+        configured_detector_path
+        if configured_detector_path.is_absolute()
+        else (REPO_ROOT / configured_detector_path)
+    )
+
+    reid_reg = cv_cfg.REID_WEIGHT_REGISTRY.get(
+        cv_cfg.REID_BACKEND_WEIGHT.get(cv_cfg.REID_BACKEND, ""), {}
+    )
+    configured_reid_rel = reid_reg.get("path", cv_cfg.REID_MODEL_PATH)
+    configured_reid_path = Path(configured_reid_rel)
+    reid_resolved = (
+        configured_reid_path
+        if configured_reid_path.is_absolute()
+        else (REPO_ROOT / configured_reid_path)
+    )
+
+    candidate_weight_globs = [
+        ("detector", REPO_ROOT / "models"),
+        ("detector", REPO_ROOT),
+        ("detector", REPO_ROOT / "Video Testing (Yolo Versions)" / "Models"),
+        ("reid", REPO_ROOT / "models" / "reid"),
+    ]
+    seen_paths = set()
+    confirmed_weights: List[Dict[str, Any]] = []
+    for kind, base in candidate_weight_globs:
+        if not base.exists():
+            continue
+        patterns = ("*.pt",) if kind == "detector" else ("*.pth.tar", "*.pth")
+        for pat in patterns:
+            files = base.glob(pat) if base == REPO_ROOT else base.rglob(pat)
+            for p in files:
+                if not p.is_file():
+                    continue
+                rel = str(p.relative_to(REPO_ROOT)).replace("\\", "/")
+                if rel in seen_paths:
+                    continue
+                seen_paths.add(rel)
+                confirmed_weights.append(
+                    {
+                        "kind": kind,
+                        "filename": p.name,
+                        "relative_path": rel,
+                        "size_mb": round(p.stat().st_size / (1024 * 1024), 2),
+                        "exists": True,
+                    }
+                )
+
+    confirmed_weights.sort(key=lambda x: (x["kind"], x["relative_path"]))
+    verified_detectors = enumerate_detector_checkpoints()
+    verified_reid = enumerate_reid_checkpoints()
+    hw_profile = detect_hardware_profile().model_dump(mode="json")
+    storage_health = get_local_store().get_health_info()
+
+    return {
+        "hardware": {
+            "cuda_available": cuda_available,
+            "device_name": device_name,
+            "vram_total_gb": vram_total_gb,
+            "configured_vram_cap_gb": cv_cfg.VRAM_CAP_GB,
+            "configured_vram_safety_margin_gb": cv_cfg.VRAM_SAFETY_MARGIN_GB,
+            "vram_warning": bool(
+                cuda_available and vram_total_gb > 0 and cv_cfg.VRAM_CAP_GB > vram_total_gb
+            ),
         },
-        "is_default": True
-    },
-    {
-        "pipeline_id": "yolo_boosttrack",
-        "name": "BoostTrack++ Motion Baseline",
-        "version": "1.8.0",
-        "status": "Experimental",
-        "verified": False,
-        "description": "High-speed kinematic-dominant tracker with bidirectional matching and second-pass NMS. Optimized for fast turnaround when appearance features are degraded.",
-        "supported_conditions": ["Standard Jerseys", "No Standard Kit", "Unknown"],
-        "competition_formats": ["Casual", "Friendly", "Training", "League", "Tournament"],
-        "recommended_for": "Low-light or distant amateur footage where appearance embeddings fail quality gating.",
-        "input_requirements": ["H.264/MP4 Video"],
-        "output_capabilities": [
-            "Player tracklets",
-            "Kinematic speed & direction trajectories",
-            "Fast turnaround tracking"
-        ],
-        "default_parameters": {
-            "conf_threshold": 0.30,
-            "tracker_iou": 0.30,
-            "max_age": 20
+        "hardware_profile": hw_profile,
+        "configured_defaults": {
+            "detector_backend": cv_cfg.DETECTOR_BACKEND,
+            "player_model_path": cv_cfg.PLAYER_MODEL_PATH,
+            "player_model_exists": detector_resolved.is_file(),
+            "tracker_backend": cv_cfg.TRACKER_BACKEND,
+            "reid_backend": cv_cfg.REID_BACKEND,
+            "reid_model_path": str(configured_reid_rel),
+            "reid_model_exists": reid_resolved.is_file(),
+            "img_size": cv_cfg.IMG_SIZE,
+            "player_conf": cv_cfg.PLAYER_CONF,
+            "nms_iou_thresh": cv_cfg.NMS_IOU_THRESH,
+            "nms_conf_thresh": cv_cfg.NMS_CONF_THRESH,
         },
-        "is_default": False
-    },
-    {
-        "pipeline_id": "face_arcface_pipeline",
-        "name": "InsightFace ArcFace Biometric Pipeline",
-        "version": "1.2.0",
-        "status": "Planned",
-        "verified": False,
-        "description": "Close-range facial recognition pipeline extracting 512-dim ArcFace embeddings for broadcast footage with player close-ups and celebration cutaways.",
-        "supported_conditions": ["Standard Jerseys", "Training Bibs", "Mixed Equipment"],
-        "competition_formats": ["League", "Tournament"],
-        "recommended_for": "Broadcast footage with broadcast close-ups and player celebration cutaways.",
-        "input_requirements": ["H.264/MP4 Video with broadcast close-ups", "Face size >= 60px"],
-        "output_capabilities": [
-            "512-d ArcFace facial embeddings",
-            "Player roster database match",
-            "Confidence scoring against enrolled face database"
-        ],
-        "default_parameters": {
-            "min_det_score": 0.55,
-            "min_face_size": 60,
-            "sim_threshold": 0.65
+        "verified_detectors": verified_detectors,
+        "verified_reid": verified_reid,
+        "confirmed_local_weights": confirmed_weights,
+        "dependencies": {
+            "torch": _check_pkg("torch"),
+            "ultralytics": _check_pkg("ultralytics"),
+            "timm": _check_pkg("timm"),
+            "prtreid": _check_pkg("prtreid"),
+            "cv2": _check_pkg("cv2"),
+            "pandas": _check_pkg("pandas"),
+            "scipy": _check_pkg("scipy"),
+            "boto3": _check_pkg("boto3"),
+            "redis": _check_pkg("redis"),
         },
-        "is_default": False
+        "storage": storage_health,
+        "execution_status": {
+            "api_job_execution_connected": True,
+            "cli_pipeline_implemented": (REPO_ROOT / "src" / "exp_det_track" / "run.py").is_file(),
+            "worker_queue_mode": "single_gpu_bounded_subprocess",
+            "note": (
+                "POST /api/matches/{id}/process validates Input Analysis readiness, builds a strict "
+                "per-job configuration snapshot, and executes the 9-stage CV pipeline on a bounded single-GPU subprocess."
+            ),
+        },
     }
-]
+
+
+def _build_dynamic_pipelines() -> List[Dict[str, Any]]:
+    caps = _inspect_system_capabilities()
+    defs = caps["configured_defaults"]
+    deps = caps["dependencies"]
+    verified_detectors = [d for d in caps.get("verified_detectors", []) if d.get("valid_nonzero")]
+    verified_reid = [r for r in caps.get("verified_reid", []) if r.get("integrity_match")]
+    default_det = next((d for d in verified_detectors if d.get("recommended")), verified_detectors[0] if verified_detectors else None)
+    default_reid = next((r for r in verified_reid if r.get("backend") == defs["reid_backend"]), verified_reid[0] if verified_reid else None)
+
+    deep_eiou_missing: List[str] = []
+    deep_eiou_notes: List[str] = []
+    if not verified_detectors:
+        deep_eiou_missing.append("No verified YOLO .pt detector checkpoint found locally.")
+    elif not defs["player_model_exists"] and default_det:
+        deep_eiou_notes.append(
+            f"Configured default {defs['player_model_path']} absent; using verified checkpoint {default_det['relative_path']}."
+        )
+    if not verified_reid:
+        deep_eiou_missing.append("No verified Swin6/BPBReID checkpoint found locally (Stage 2b disabled).")
+    elif not defs["reid_model_exists"] and default_reid:
+        deep_eiou_notes.append(
+            f"Configured default {defs['reid_backend']} absent; using verified checkpoint {default_reid['backend']}."
+        )
+    if not deps["ultralytics"]:
+        deep_eiou_missing.append("Missing Python package: ultralytics")
+    if not (deps["timm"] and deps["prtreid"]):
+        deep_eiou_missing.append("Missing ReID dependencies: timm / prtreid")
+
+    boosttrack_missing: List[str] = []
+    if not verified_detectors:
+        boosttrack_missing.append("No verified YOLO .pt detector checkpoint found locally.")
+    if not deps["ultralytics"]:
+        boosttrack_missing.append("Missing Python package: ultralytics")
+
+    arcface_missing = [
+        "Not integrated with /api local pipeline",
+        "Missing insightface / enrolled face DB",
+    ]
+    if not _check_pkg("insightface"):
+        arcface_missing.append("Missing Python package: insightface")
+
+    return [
+        {
+            "pipeline_id": "deep_eiou_swin6",
+            "name": "SportsAlgo Deep-EIoU + Swin6 BPBReID",
+            "version": "2.4.0",
+            "status": "Verified Local Runtime" if len(deep_eiou_missing) == 0 else "Unavailable",
+            "verified": len(deep_eiou_missing) == 0,
+            "implemented_in_code": (REPO_ROOT / "src" / "exp_det_track" / "run.py").is_file(),
+            "execution_connected": True,
+            "runtime_ready": len(deep_eiou_missing) == 0,
+            "missing_requirements": deep_eiou_missing,
+            "runtime_notes": deep_eiou_notes,
+            "available_detectors": verified_detectors,
+            "available_reid_backends": verified_reid,
+            "description": (
+                "9-stage bi-directional Deep-EIoU tracking pipeline with Swin6 appearance "
+                "embeddings (3072-dim), crop height gate (>=96px), AFLink stitching, and GSI smoothing."
+            ),
+            "supported_conditions": ["Standard Jerseys", "Training Bibs", "Mixed Equipment", "No Standard Kit", "Unknown"],
+            "competition_formats": ["Casual", "Friendly", "Training", "League", "Tournament"],
+            "recommended_for": "Primary 9-stage tracker connected to live bounded single-GPU execution.",
+            "input_requirements": ["Validated Match Video", "Completed Input Analysis", "Verified YOLO Detector (.pt)", "Verified Swin6 Checkpoint (.pth.tar)"],
+            "output_capabilities": [
+                "Stage 1-9 Parquet checkpoints (stage_9_final.parquet)",
+                "Swin6 3072-dim appearance embeddings (stage_2b_embeddings.parquet)",
+                "AFLink global temporal stitching & profile-gated linking",
+                "GSI trajectory smoothing",
+                "Parquet diagnostics & SHA-256 pipeline_manifest.json",
+            ],
+            "default_parameters": {
+                "detector_model_path": default_det["relative_path"] if default_det else defs["player_model_path"],
+                "reid_backend": default_reid["backend"] if default_reid else defs["reid_backend"],
+                "conf_threshold": 0.35,
+                "player_conf": 0.35,
+                "nms_iou": 0.50,
+                "min_crop_height": 96,
+                "tracker_iou": 0.30,
+                "deep_eiou_track_thresh": 0.60,
+                "deep_eiou_tentative_max_misses": 0,
+                "aflink_gap": 60,
+                "gsi_tau": 10,
+                "smoothing_method": "gsi",
+            },
+            "is_default": True,
+        },
+        {
+            "pipeline_id": "yolo_boosttrack",
+            "name": "BoostTrack++ Motion Baseline",
+            "version": "1.8.0",
+            "status": "Verified Local Baseline" if len(boosttrack_missing) == 0 else "Unavailable",
+            "verified": len(boosttrack_missing) == 0,
+            "implemented_in_code": (
+                REPO_ROOT / "src" / "exp_det_track" / "tracker" / "boosttrack.py"
+            ).is_file(),
+            "execution_connected": True,
+            "runtime_ready": len(boosttrack_missing) == 0,
+            "missing_requirements": boosttrack_missing,
+            "runtime_notes": deep_eiou_notes[:1],
+            "available_detectors": verified_detectors,
+            "available_reid_backends": [],
+            "description": "Kalman-based kinematic tracker with ORB-GMC camera compensation and bidirectional matching baseline.",
+            "supported_conditions": ["Standard Jerseys", "Training Bibs", "Mixed Equipment", "No Standard Kit", "Unknown"],
+            "competition_formats": ["Casual", "Friendly", "Training", "League", "Tournament"],
+            "recommended_for": "Controlled motion-only comparison baseline connected to bounded GPU worker.",
+            "input_requirements": ["Validated Match Video", "Completed Input Analysis", "Verified YOLO Detector (.pt)"],
+            "output_capabilities": [
+                "Player tracklets (stage_3/4/5/9 Parquets)",
+                "ORB-GMC camera compensation (BoostTrack path only)",
+                "Parquet diagnostics & SHA-256 pipeline_manifest.json",
+            ],
+            "default_parameters": {
+                "detector_model_path": default_det["relative_path"] if default_det else defs["player_model_path"],
+                "conf_threshold": 0.35,
+                "player_conf": 0.35,
+                "nms_iou": 0.50,
+                "tracker_iou": 0.30,
+                "max_age": 20,
+                "aflink_gap": 60,
+                "gsi_tau": 10,
+                "smoothing_method": "gsi",
+            },
+            "is_default": False,
+        },
+        {
+            "pipeline_id": "face_arcface_pipeline",
+            "name": "InsightFace ArcFace Biometric Pipeline",
+            "version": "1.2.0",
+            "status": "Unavailable" if not _check_pkg("insightface") else "Planned",
+            "verified": False,
+            "implemented_in_code": (REPO_ROOT / "src" / "face_extraction" / "extract.py").is_file(),
+            "execution_connected": False,
+            "runtime_ready": False,
+            "missing_requirements": arcface_missing,
+            "description": "Legacy face extraction pipeline for close-range broadcast footage.",
+            "supported_conditions": ["Standard Jerseys", "Training Bibs", "Mixed Equipment"],
+            "competition_formats": ["League", "Tournament"],
+            "recommended_for": "Legacy isolated pipeline only; not connected to local /api workflow.",
+            "input_requirements": ["InsightFace runtime"],
+            "output_capabilities": [
+                "512-d ArcFace facial embeddings (track_face_embeddings_*.parquet)",
+                "Player enrollment table matching",
+            ],
+            "default_parameters": {
+                "min_det_score": 0.55,
+                "min_face_size": 60,
+                "sim_threshold": 0.65,
+            },
+            "is_default": False,
+        },
+    ]
+
+
+PIPELINE_REGISTRY = _build_dynamic_pipelines()
 
 
 # ---------------------------------------------------------------------------
-# API Endpoints
+# API Endpoints (Local Filesystem Storage Only)
 # ---------------------------------------------------------------------------
 
 @router.get("/health")
 def api_health():
+    store = get_local_store()
+    storage_info = store.get_health_info()
+    pipelines = _build_dynamic_pipelines()
     return {
-        "status": "healthy",
+        "status": "healthy" if storage_info.get("storage_ready") else "degraded",
         "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        "database": "sqlite_ready",
-        "registered_pipelines": len(PIPELINE_REGISTRY),
+        "storage_backend": "local_filesystem",
+        "database": "local_fs_ready" if storage_info.get("storage_ready") else "local_fs_error",
+        "storage": storage_info,
+        "registered_pipelines": len(pipelines),
     }
+
+
+@router.get("/system/capabilities")
+def get_system_capabilities():
+    return _inspect_system_capabilities()
 
 
 @router.get("/dashboard/stats")
 def get_dashboard_stats():
-    with get_db() as conn:
-        cur = conn.cursor()
-        cur.execute("SELECT COUNT(*) as total_matches FROM matches")
-        total_matches = cur.fetchone()["total_matches"]
-
-        cur.execute("SELECT COUNT(*) as active_jobs FROM pipeline_jobs WHERE status IN ('queued', 'running')")
-        processing_jobs = cur.fetchone()["active_jobs"]
-
-        cur.execute("SELECT COUNT(*) as completed_jobs FROM pipeline_jobs WHERE status = 'completed'")
-        completed_analyses = cur.fetchone()["completed_jobs"]
-
-        cur.execute("SELECT COUNT(*) as pending_reviews FROM human_reviews WHERE action = 'unresolved'")
-        pending_reviews = cur.fetchone()["pending_reviews"]
-
-        cur.execute("SELECT * FROM matches ORDER BY created_at DESC LIMIT 5")
-        recent_matches = [dict(row) for row in cur.fetchall()]
-
-        # Real activity feed from pipeline jobs and human reviews
-        cur.execute("""
-            SELECT job_id as id, 'pipeline_job' as type, pipeline_name as title,
-                   match_id, started_at as timestamp, status, current_stage, progress_pct,
-                   'Job ' || status || ' (' || progress_pct || '%)' as details
-            FROM pipeline_jobs
-            ORDER BY started_at DESC LIMIT 5
-        """)
-        job_activities = [dict(r) for r in cur.fetchall()]
-
-        cur.execute("""
-            SELECT review_id as id, 'review_action' as type,
-                   'Identity ' || action as title,
-                   match_id, created_at as timestamp, action as status,
-                   'Tracklet #' || track_id as current_stage, 100 as progress_pct,
-                   COALESCE(assigned_player_name, 'Unassigned') as details
-            FROM human_reviews
-            ORDER BY created_at DESC LIMIT 5
-        """)
-        review_activities = [dict(r) for r in cur.fetchall()]
-
-        combined_activities = sorted(
-            job_activities + review_activities,
-            key=lambda x: x.get("timestamp") or "",
-            reverse=True
-        )[:5]
-
-    return {
-        "total_matches": total_matches,
-        "processing_jobs": processing_jobs,
-        "completed_analyses": completed_analyses,
-        "pending_identity_reviews": pending_reviews,
-        "recent_matches": recent_matches,
-        "recent_activity": combined_activities
-    }
+    try:
+        return get_local_store().get_dashboard_stats()
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
 
 
 @router.get("/pipelines")
 def list_pipelines():
-    return PIPELINE_REGISTRY
+    return _build_dynamic_pipelines()
 
+
+# ---------------------------------------------------------------------------
+# Match Endpoints
+# ---------------------------------------------------------------------------
 
 @router.get("/matches")
 def list_matches(
     competition_format: Optional[str] = Query(None),
     identification_conditions: Optional[str] = Query(None),
     status: Optional[str] = Query(None),
-    search: Optional[str] = Query(None)
+    search: Optional[str] = Query(None),
 ):
-    with get_db() as conn:
-        cur = conn.cursor()
-        query = "SELECT * FROM matches WHERE 1=1"
-        params: List[Any] = []
-
-        if competition_format and competition_format != "All":
-            query += " AND competition_format = ?"
-            params.append(competition_format)
-        if identification_conditions and identification_conditions != "All":
-            query += " AND player_identification_conditions = ?"
-            params.append(identification_conditions)
-        if status and status != "All":
-            query += " AND status = ?"
-            params.append(status)
-        if search:
-            query += " AND (name LIKE ? OR team_a LIKE ? OR team_b LIKE ?)"
-            s_param = f"%{search}%"
-            params.extend([s_param, s_param, s_param])
-
-        query += " ORDER BY created_at DESC"
-        cur.execute(query, params)
-        rows = [dict(row) for row in cur.fetchall()]
-
-        for m in rows:
-            cur.execute("SELECT COUNT(*) as cnt FROM reference_images WHERE match_id = ?", (m["match_id"],))
-            m["reference_images_count"] = cur.fetchone()["cnt"]
-        return rows
+    try:
+        return get_local_store().list_matches(
+            competition_format=competition_format,
+            identification_conditions=identification_conditions,
+            status=status,
+            search=search,
+        )
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
 
 
 @router.post("/matches")
 def create_match(payload: MatchCreateRequest):
-    match_id = f"match_{uuid.uuid4().hex[:8]}"
-    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    with get_db() as conn:
-        cur = conn.cursor()
-        cur.execute("""
-        INSERT INTO matches (
-            match_id, name, match_date, venue, team_a, team_b,
-            competition_format, player_identification_conditions, jersey_number_visibility,
-            roster_available, has_reference_images, status, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'created', ?)
-        """, (
-            match_id,
-            payload.name,
-            payload.match_date,
-            payload.venue,
-            payload.team_a,
-            payload.team_b,
-            payload.competition_format,
-            payload.player_identification_conditions,
-            payload.jersey_number_visibility,
-            1 if payload.roster_available else 0,
-            1 if payload.has_reference_images else 0,
-            now
-        ))
-
-    return {"ok": True, "match_id": match_id, "message": "Match created successfully."}
+    try:
+        manifest = get_local_store().create_match(
+            name=payload.name,
+            match_date=payload.match_date,
+            venue=payload.venue,
+            team_a=payload.team_a,
+            team_b=payload.team_b,
+            competition_format=payload.competition_format,
+            player_identification_conditions=payload.player_identification_conditions,
+            jersey_number_visibility=payload.jersey_number_visibility,
+            roster_available=payload.roster_available,
+            has_reference_images=payload.has_reference_images,
+        )
+        return {
+            "ok": True,
+            "match_id": manifest.match_id,
+            "message": "Match workspace created successfully.",
+        }
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
 
 
 @router.get("/matches/{match_id}")
 def get_match(match_id: str):
-    with get_db() as conn:
-        cur = conn.cursor()
-        cur.execute("SELECT * FROM matches WHERE match_id = ?", (match_id,))
-        row = cur.fetchone()
-        if not row:
-            raise HTTPException(status_code=404, detail="Match not found")
-        data = dict(row)
-        cur.execute("SELECT COUNT(*) as cnt FROM reference_images WHERE match_id = ?", (match_id,))
-        data["reference_images_count"] = cur.fetchone()["cnt"]
-        return data
+    try:
+        return get_local_store().get_match_enriched(match_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
 
 
 @router.delete("/matches/{match_id}")
 def delete_match(match_id: str):
-    with get_db() as conn:
-        cur = conn.cursor()
-        cur.execute("DELETE FROM matches WHERE match_id = ?", (match_id,))
-    return {"ok": True, "message": f"Match {match_id} deleted."}
+    try:
+        archived_to = get_local_store().archive_match(match_id)
+        return {
+            "ok": True,
+            "match_id": match_id,
+            "archived_to": archived_to,
+            "message": f"Match {match_id} moved to recoverable .trash archive.",
+        }
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
 
 
 # ---------------------------------------------------------------------------
@@ -450,34 +590,20 @@ def list_reference_images(
     match_id: str,
     category: Optional[str] = Query(None),
     team: Optional[str] = Query(None),
-    search: Optional[str] = Query(None)
+    search: Optional[str] = Query(None),
 ):
-    with get_db() as conn:
-        cur = conn.cursor()
-        query = "SELECT * FROM reference_images WHERE match_id = ?"
-        params: List[Any] = [match_id]
-
-        if category and category != "All":
-            query += " AND category = ?"
-            params.append(category)
-        if team and team != "All":
-            query += " AND team = ?"
-            params.append(team)
-        if search:
-            query += " AND (player_name LIKE ? OR description LIKE ? OR tags LIKE ?)"
-            s_param = f"%{search}%"
-            params.extend([s_param, s_param, s_param])
-
-        query += " ORDER BY created_at DESC"
-        cur.execute(query, params)
-        rows = [dict(r) for r in cur.fetchall()]
-        return rows
+    try:
+        return get_local_store().list_reference_images(
+            match_id, category=category, team=team, search=search
+        )
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
 
 
 @router.post("/matches/{match_id}/reference-images")
 async def upload_reference_image(
     match_id: str,
-    team: str = Form(...),
+    team: Optional[str] = Form(None),
     category: str = Form(...),
     player_name: Optional[str] = Form(None),
     jersey_number: Optional[str] = Form(None),
@@ -485,305 +611,512 @@ async def upload_reference_image(
     tags: Optional[str] = Form(None),
     file: UploadFile = File(...),
 ):
-    # Verify match existence
-    with get_db() as conn:
-        cur = conn.cursor()
-        cur.execute("SELECT * FROM matches WHERE match_id = ?", (match_id,))
-        if not cur.fetchone():
-            raise HTTPException(status_code=404, detail="Match not found")
-
+    store = get_local_store()
     content = await file.read()
-    if len(content) > MAX_IMAGE_SIZE_BYTES:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Image exceeds maximum permitted size of {MAX_IMAGE_SIZE_BYTES // (1024*1024)} MB."
-        )
-
-    # Validate MIME
-    mime = file.content_type or ""
-    ext = Path(file.filename or "").suffix.lower()
-    if mime not in ALLOWED_IMAGE_MIMES and ext not in {".jpg", ".jpeg", ".png", ".webp"}:
-        raise HTTPException(status_code=400, detail="Invalid image format. Allowed: JPEG, PNG, WEBP.")
-
-    image_id = f"img_{uuid.uuid4().hex[:10]}"
-    safe_ext = ext if ext in {".jpg", ".jpeg", ".png", ".webp"} else ".jpg"
-    dest_filename = f"{image_id}{safe_ext}"
-    match_img_dir = UPLOADS_DIR / match_id
-    match_img_dir.mkdir(parents=True, exist_ok=True)
-    dest_path = match_img_dir / dest_filename
-    dest_path.write_bytes(content)
-
-    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
-
-    with get_db() as conn:
-        cur = conn.cursor()
-        cur.execute("""
-        INSERT INTO reference_images (
-            image_id, match_id, team, category, player_name,
-            jersey_number, description, tags, file_path, file_name,
-            file_size_bytes, mime_type, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            image_id,
+    try:
+        asset = store.save_reference_image(
             match_id,
-            team,
-            category,
-            player_name,
-            jersey_number,
-            description,
-            tags,
-            str(dest_path),
-            file.filename or dest_filename,
-            len(content),
-            file.content_type or "image/jpeg",
-            now
-        ))
-        cur.execute("UPDATE matches SET has_reference_images = 1 WHERE match_id = ?", (match_id,))
-
-    return {
-        "ok": True,
-        "image_id": image_id,
-        "file_name": file.filename,
-        "category": category,
-        "team": team,
-        "message": "Reference image uploaded and indexed."
-    }
+            content=content,
+            original_filename=file.filename or "reference.jpg",
+            category=category,
+            team=team,
+            player_name=player_name,
+            jersey_number=jersey_number,
+            description=description,
+            tags=tags,
+            mime_type=file.content_type,
+        )
+        return {
+            "ok": True,
+            "image_id": asset.asset_id,
+            "asset_id": asset.asset_id,
+            "file_name": asset.original_filename,
+            "category": asset.category,
+            "team": asset.team or "Unassigned",
+            "sha256": asset.sha256,
+            "message": "Reference image uploaded and indexed.",
+        }
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
 
 
 @router.delete("/reference-images/{image_id}")
 @router.delete("/matches/{match_id}/reference-images/{image_id}")
 def delete_reference_image(image_id: str, match_id: Optional[str] = None):
-    with get_db() as conn:
-        cur = conn.cursor()
-        if match_id:
-            cur.execute("SELECT file_path, match_id FROM reference_images WHERE image_id = ? AND match_id = ?", (image_id, match_id))
-        else:
-            cur.execute("SELECT file_path, match_id FROM reference_images WHERE image_id = ?", (image_id,))
-        row = cur.fetchone()
-        if not row:
-            raise HTTPException(status_code=404, detail="Reference image not found")
-
-        file_path = Path(row["file_path"])
-        m_id = row["match_id"]
-        if file_path.exists():
-            try:
-                file_path.unlink()
-            except Exception as e:
-                logger.warning(f"Failed to delete file {file_path}: {e}")
-
-        cur.execute("DELETE FROM reference_images WHERE image_id = ?", (image_id,))
-        cur.execute("SELECT COUNT(*) as cnt FROM reference_images WHERE match_id = ?", (m_id,))
-        cnt = cur.fetchone()["cnt"]
-        cur.execute("UPDATE matches SET has_reference_images = ? WHERE match_id = ?", (1 if cnt > 0 else 0, m_id))
-
-    return {"ok": True, "message": "Reference image deleted."}
+    try:
+        return get_local_store().delete_reference_image(image_id, match_id=match_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
 
 
 @router.get("/reference-images/{image_id}/file")
 def get_reference_image_file(image_id: str):
-    with get_db() as conn:
-        cur = conn.cursor()
-        cur.execute("SELECT file_path, mime_type FROM reference_images WHERE image_id = ?", (image_id,))
-        row = cur.fetchone()
-        if not row:
-            raise HTTPException(status_code=404, detail="Reference image not found")
-        path = Path(row["file_path"])
-        if not path.exists():
-            raise HTTPException(status_code=404, detail="Reference image file missing from storage")
-        return FileResponse(str(path), media_type=row["mime_type"] or "image/jpeg")
+    try:
+        asset, resolved_path = get_local_store().get_reference_image(image_id)
+        if not resolved_path.is_file():
+            raise HTTPException(
+                status_code=404, detail="Reference image file missing from storage"
+            )
+        return FileResponse(
+            str(resolved_path), media_type=asset.mime_type or "image/jpeg"
+        )
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
 
 
 @router.get("/teams/{team_name}/reference-images")
 def get_team_reference_images(team_name: str):
-    with get_db() as conn:
-        cur = conn.cursor()
-        cur.execute("SELECT * FROM reference_images WHERE team = ? ORDER BY created_at DESC", (team_name,))
-        rows = [dict(r) for r in cur.fetchall()]
-        return rows
+    try:
+        return get_local_store().list_team_reference_images(team_name)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
 
 
 # ---------------------------------------------------------------------------
-# Video Upload & Processing Endpoints
+# Operator Knowledge Endpoints
+# ---------------------------------------------------------------------------
+
+@router.get("/matches/{match_id}/knowledge")
+def get_match_knowledge(match_id: str):
+    try:
+        return get_local_store().get_operator_knowledge(match_id).model_dump(mode="json")
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.put("/matches/{match_id}/knowledge")
+def update_match_knowledge(match_id: str, payload: OperatorKnowledgeUpdateRequest):
+    try:
+        updated = get_local_store().save_operator_knowledge(
+            match_id,
+            operator_notes=payload.operator_notes,
+            roster=payload.roster,
+        )
+        return updated.model_dump(mode="json")
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+# ---------------------------------------------------------------------------
+# Video Upload & Job Recording Endpoints (No CV Execution in Prompt 03)
 # ---------------------------------------------------------------------------
 
 @router.post("/matches/{match_id}/video")
 @router.post("/matches/{match_id}/upload-video")
-async def upload_match_video(match_id: str, video: UploadFile = File(...)):
-    with get_db() as conn:
-        cur = conn.cursor()
-        cur.execute("SELECT * FROM matches WHERE match_id = ?", (match_id,))
-        m = cur.fetchone()
-        if not m:
-            raise HTTPException(status_code=404, detail="Match not found")
-
-    dest_dir = MATCH_VIDEOS_DIR / match_id
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    raw_filename = video.filename or "input.mp4"
-    safe_filename = re.sub(r"[^a-zA-Z0-9_.-]", "_", raw_filename)
-    dest_file = dest_dir / safe_filename
-
-    content = await video.read()
-    dest_file.write_bytes(content)
-
-    # Probe duration / frames via OpenCV if available
-    duration_s = 0.0
-    fps = 30.0
-    frames = 0
+def upload_match_video(match_id: str, video: UploadFile = File(...)):
+    store = get_local_store()
     try:
-        import cv2
-        cap = cv2.VideoCapture(str(dest_file))
-        if cap.isOpened():
-            frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-            fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
-            duration_s = round(frames / max(fps, 1.0), 2)
-            cap.release()
-    except Exception as e:
-        logger.warning(f"Could not probe video metadata: {e}")
-
-    with get_db() as conn:
-        cur = conn.cursor()
-        cur.execute("""
-        UPDATE matches
-        SET video_uploaded = 1,
-            video_path = ?,
-            video_filename = ?,
-            video_duration_s = ?,
-            video_fps = ?,
-            video_frames = ?,
-            status = 'ready'
-        WHERE match_id = ?
-        """, (str(dest_file), safe_filename, duration_s, fps, frames, match_id))
-
-    return {
-        "ok": True,
-        "match_id": match_id,
-        "video_path": str(dest_file),
-        "video_filename": safe_filename,
-        "file_size_mb": round(len(content) / (1024 * 1024), 2),
-        "duration_s": duration_s,
-        "fps": fps,
-        "frames": frames,
-        "message": "Match video uploaded and verified."
-    }
+        video.file.seek(0)
+        meta = store.save_uploaded_video_stream(
+            match_id,
+            stream=video.file,
+            original_filename=video.filename or "input.mp4",
+            mime_type=video.content_type,
+        )
+        return {
+            "ok": True,
+            "match_id": match_id,
+            "video_path": meta.relative_path,
+            "video_filename": meta.original_filename,
+            "stored_filename": meta.stored_filename,
+            "file_size_mb": round(meta.file_size_bytes / (1024 * 1024), 2),
+            "duration_s": meta.duration_s,
+            "fps": meta.fps,
+            "frames": meta.frame_count,
+            "width": meta.width,
+            "height": meta.height,
+            "sha256": meta.sha256,
+            "probing_status": meta.probing_status,
+            "message": "Match video uploaded and verified.",
+        }
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
 
 
-class ProcessMatchRequest(BaseModel):
-    pipeline_id: str = "deep_eiou_swin6"
-    parameters: Optional[Dict[str, Any]] = None
+@router.get("/matches/{match_id}/video-metadata")
+def get_match_video_metadata(match_id: str):
+    store = get_local_store()
+    try:
+        store.get_match(match_id)
+        meta = store.get_video_metadata(match_id)
+        if not meta:
+            raise HTTPException(
+                status_code=404, detail=f"No uploaded video recorded for match {match_id}"
+            )
+        return meta.model_dump(mode="json")
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
 
 
 @router.post("/matches/{match_id}/process")
 def process_match(match_id: str, payload: ProcessMatchRequest):
-    with get_db() as conn:
-        cur = conn.cursor()
-        cur.execute("SELECT * FROM matches WHERE match_id = ?", (match_id,))
-        m = cur.fetchone()
-        if not m:
-            raise HTTPException(status_code=404, detail="Match not found")
+    store = get_local_store()
+    try:
+        match = store.get_match(match_id)
+        video_abs = store.get_match_video_abs_path(match_id)
+        video_meta = store.get_video_metadata(match_id)
+        if not match.video_uploaded or video_abs is None or video_meta is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Match video must be uploaded and readable before CV pipeline execution.",
+            )
 
-        if not m["video_uploaded"] or not m["video_path"]:
-            raise HTTPException(status_code=400, detail="Match video must be uploaded before triggering pipeline execution.")
+        # Enforce Prompt 04 Input Intelligence Readiness Gate
+        latest_ptr = store.get_latest_preprocessing_summary(match_id)
+        if not latest_ptr or not latest_ptr.get("latest_analysis_id"):
+            raise HTTPException(
+                status_code=400,
+                detail="Input Analysis has not been run for this match yet. Run Input Analysis before starting CV processing.",
+            )
 
-    pipeline_info = next((p for p in PIPELINE_REGISTRY if p["pipeline_id"] == payload.pipeline_id), None)
-    if not pipeline_info:
-        raise HTTPException(status_code=400, detail=f"Unknown pipeline: {payload.pipeline_id}")
+        analysis_id = str(latest_ptr["latest_analysis_id"])
+        analysis = store.get_preprocessing_run(match_id, analysis_id)
+        if analysis.get("is_stale"):
+            reasons = "; ".join(analysis.get("stale_reasons") or ["Match inputs modified after last analysis."])
+            raise HTTPException(
+                status_code=409,
+                detail=f"Latest Input Analysis ({analysis_id}) is STALE: {reasons}. Re-run Input Analysis first.",
+            )
 
-    job_id = f"job_{uuid.uuid4().hex[:8]}"
-    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    config_json = json.dumps(payload.parameters or pipeline_info["default_parameters"])
+        readiness = analysis.get("readiness") or {}
+        readiness_state = str(readiness.get("state") or "BLOCKED")
 
-    initial_log = (
-        f"[{now}] Job {job_id} registered for match '{m['name']}' (ID: {match_id}).\n"
-        f"Pipeline: {pipeline_info['name']} (v{pipeline_info['version']})\n"
-        f"Status: {pipeline_info['status']}\n"
-        f"Video source: {m['video_filename']} ({m['video_frames']} frames, {m['video_duration_s']}s)\n"
-        f"Parameters: {config_json}\n"
-        f"Execution state: Queued for worker processing."
-    )
+        def _fmt_findings(items: Any, default_msg: str) -> str:
+            if not items:
+                return default_msg
+            parts = []
+            for it in items:
+                if isinstance(it, dict):
+                    parts.append(str(it.get("message") or it.get("code") or it))
+                else:
+                    parts.append(str(it))
+            return "; ".join(parts)
 
-    with get_db() as conn:
-        cur = conn.cursor()
-        cur.execute("""
-        INSERT INTO pipeline_jobs (
-            job_id, match_id, pipeline_id, pipeline_name, status,
-            progress_pct, current_stage, started_at, logs, configuration
-        ) VALUES (?, ?, ?, ?, 'queued', 0, 'Queued for Worker Execution', ?, ?, ?)
-        """, (
-            job_id,
-            match_id,
-            pipeline_info["pipeline_id"],
-            pipeline_info["name"],
-            now,
-            initial_log,
-            config_json
-        ))
-        cur.execute("UPDATE matches SET status = 'queued' WHERE match_id = ?", (match_id,))
+        if readiness_state == "BLOCKED" or not readiness.get("video_ready", False):
+            issues = _fmt_findings(readiness.get("blocking_issues"), "Video/input blocked for CV processing.")
+            raise HTTPException(
+                status_code=400,
+                detail=f"Match inputs are BLOCKED ({issues}). Resolve blocking issues and re-run Input Analysis.",
+            )
 
-    return {
-        "ok": True,
-        "job_id": job_id,
-        "match_id": match_id,
-        "pipeline": pipeline_info["name"],
-        "status": "queued",
-        "message": f"Processing job {job_id} registered and queued."
-    }
+        if readiness_state == "NEEDS_OPERATOR_REVIEW" and not payload.acknowledge_warnings:
+            warnings = _fmt_findings(readiness.get("warnings"), "Input warnings require operator confirmation.")
+            raise HTTPException(
+                status_code=400,
+                detail=f"Input Analysis status is NEEDS_OPERATOR_REVIEW ({warnings}). Acknowledge warnings to proceed.",
+            )
+
+        pipelines = _build_dynamic_pipelines()
+        pipeline_info = next(
+            (p for p in pipelines if p["pipeline_id"] == payload.pipeline_id), None
+        )
+        if not pipeline_info:
+            raise HTTPException(
+                status_code=400, detail=f"Unknown pipeline: {payload.pipeline_id}"
+            )
+        if not pipeline_info.get("execution_connected"):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Pipeline '{payload.pipeline_id}' is not connected to local execution.",
+            )
+
+        try:
+            effective_cfg = build_effective_job_config(
+                pipeline_id=payload.pipeline_id,
+                match_id=match_id,
+                identification_condition=match.player_identification_conditions,
+                input_analysis_id=analysis_id,
+                active_video_relative_path=video_meta.relative_path,
+                source_video_sha256=video_meta.sha256,
+                output_dir_abs="",
+                raw_parameters=payload.parameters,
+            )
+        except ValidationError as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid pipeline parameters: {exc.errors()}") from exc
+        except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        runner = get_pipeline_runner()
+        try:
+            job_dict = runner.submit_cv_job(
+                store=store,
+                match_id=match_id,
+                pipeline_id=pipeline_info["pipeline_id"],
+                pipeline_name=pipeline_info["name"],
+                effective_config=effective_cfg,
+                video_abs_path=video_abs,
+                acknowledge_warnings=payload.acknowledge_warnings,
+                input_analysis_status=readiness_state,
+            )
+        except PipelineBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        return {
+            "ok": True,
+            "job_id": job_dict["job_id"],
+            "match_id": match_id,
+            "pipeline": pipeline_info["name"],
+            "pipeline_id": pipeline_info["pipeline_id"],
+            "status": job_dict["status"],
+            "current_stage": job_dict["current_stage"],
+            "input_analysis_id": analysis_id,
+            "readiness_state": readiness_state,
+            "effective_configuration": effective_cfg.parameters_snapshot,
+            "identification_profile": effective_cfg.identification_profile.model_dump(mode="json"),
+            "hardware_profile": effective_cfg.hardware_profile.model_dump(mode="json"),
+            "message": f"Processing job {job_dict['job_id']} queued on bounded single-GPU worker.",
+        }
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/manifest")
+def get_job_manifest_and_metrics(match_id: str, job_id: str):
+    store = get_local_store()
+    try:
+        job = store.get_job(job_id, match_id=match_id)
+        manifest = store.get_job_output_manifest(match_id, job_id)
+        metrics = store.get_job_tracking_metrics(match_id, job_id)
+        return {
+            "match_id": match_id,
+            "job_id": job_id,
+            "job": job,
+            "manifest": manifest,
+            "tracking_metrics": metrics,
+        }
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/outputs")
+def list_match_outputs(match_id: str):
+    store = get_local_store()
+    try:
+        store.get_match(match_id)
+        jobs = [j for j in store.list_match_jobs(match_id) if j.get("pipeline_id") != "input_analysis"]
+        items: List[Dict[str, Any]] = []
+        for j in jobs:
+            j_id = j["job_id"]
+            manifest = store.get_job_output_manifest(match_id, j_id)
+            metrics = store.get_job_tracking_metrics(match_id, j_id)
+            items.append(
+                {
+                    "job_id": j_id,
+                    "pipeline_id": j.get("pipeline_id"),
+                    "pipeline_name": j.get("pipeline_name"),
+                    "status": j.get("status"),
+                    "created_at": j.get("created_at"),
+                    "completed_at": j.get("completed_at"),
+                    "has_manifest": manifest is not None,
+                    "has_tracking_metrics": metrics is not None,
+                    "artifact_count": len((manifest or {}).get("artifacts", [])),
+                    "summary": (metrics or {}).get("summary"),
+                    "execution": (metrics or {}).get("execution"),
+                }
+            )
+        return {"match_id": match_id, "outputs": items}
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
 
 
 @router.get("/matches/{match_id}/jobs")
 def get_match_jobs(match_id: str):
-    with get_db() as conn:
-        cur = conn.cursor()
-        cur.execute("SELECT * FROM pipeline_jobs WHERE match_id = ? ORDER BY started_at DESC", (match_id,))
-        rows = [dict(r) for r in cur.fetchall()]
-        return rows
+    try:
+        return get_local_store().list_match_jobs(match_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
 
 
 @router.get("/jobs/{job_id}")
 def get_job_detail(job_id: str):
-    with get_db() as conn:
-        cur = conn.cursor()
-        cur.execute("SELECT * FROM pipeline_jobs WHERE job_id = ?", (job_id,))
-        row = cur.fetchone()
-        if not row:
-            raise HTTPException(status_code=404, detail="Job not found")
-        return dict(row)
+    try:
+        return get_local_store().get_job(job_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/events")
+def get_job_events(match_id: str, job_id: str):
+    try:
+        return get_local_store().get_job_events(match_id, job_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
 
 
 # ---------------------------------------------------------------------------
-# Analysis Workspace & Tracklets Endpoints
+# Match Input Intelligence & Pre-Processing Endpoints (Prompt 04)
 # ---------------------------------------------------------------------------
+
+@router.post("/matches/{match_id}/input-analysis")
+def trigger_match_input_analysis(
+    match_id: str, payload: Optional[InputAnalysisRequest] = None
+):
+    from src.preprocessing import SamplingConfig, get_input_runner
+
+    req = payload or InputAnalysisRequest()
+    cfg = SamplingConfig(
+        max_sampled_frames=req.max_sampled_frames,
+        max_preview_width=req.max_preview_width,
+    )
+    runner = get_input_runner()
+    try:
+        if req.sync:
+            res = runner.submit_and_wait(match_id, sampling_config=cfg)
+            return {
+                **res["submission"],
+                "analysis": res["analysis"],
+            }
+        submission, _fut = runner.submit_analysis(match_id, sampling_config=cfg)
+        return submission
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/input-analysis")
+def get_match_input_analysis_overview(match_id: str):
+    store = get_local_store()
+    try:
+        store.get_match(match_id)
+        latest_ptr = store.get_latest_preprocessing_summary(match_id)
+        latest_bundle = None
+        if latest_ptr and latest_ptr.get("latest_analysis_id"):
+            latest_bundle = store.get_preprocessing_run(
+                match_id, latest_ptr["latest_analysis_id"]
+            )
+        runs = store.list_preprocessing_runs(match_id)
+        all_jobs = store.list_match_jobs(match_id)
+        input_jobs = [
+            j
+            for j in all_jobs
+            if j.get("pipeline_id") == "input_analysis"
+        ]
+        for j in input_jobs:
+            try:
+                j["events"] = store.get_job_events(match_id, j["job_id"])
+            except Exception:
+                j["events"] = []
+        return {
+            "match_id": match_id,
+            "latest": latest_bundle,
+            "runs": runs,
+            "jobs": input_jobs,
+        }
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/input-analysis/{analysis_id}")
+def get_match_input_analysis_run(match_id: str, analysis_id: str):
+    try:
+        return get_local_store().get_preprocessing_run(match_id, analysis_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/input-analysis/{analysis_id}/asset/{asset_path:path}")
+def get_match_input_analysis_asset(match_id: str, analysis_id: str, asset_path: str):
+    try:
+        resolved = get_local_store().get_preprocessing_asset_path(
+            match_id, analysis_id, asset_path
+        )
+        if resolved.suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp"}:
+            raise HTTPException(
+                status_code=403,
+                detail="Only preview image artifacts can be streamed here.",
+            )
+        return FileResponse(str(resolved), media_type="image/jpeg")
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+# ---------------------------------------------------------------------------
+# Analysis Workspace & Tracklets Endpoints (Honest Empty / Unavailable State)
+# ---------------------------------------------------------------------------
+
+def _locate_match_outputs(match_id: str) -> tuple[Optional[Path], Optional[Path]]:
+    store = get_local_store()
+    outputs_root = store.safe_resolve(Path("matches") / match_id / "outputs")
+    if not outputs_root.is_dir():
+        return None, None
+    # Check flat outputs root or job subdirectories
+    candidates = [outputs_root] + sorted(
+        [d for d in outputs_root.iterdir() if d.is_dir()],
+        key=lambda d: d.stat().st_mtime,
+        reverse=True,
+    )
+    tracks_jsonl = None
+    players_parquet = None
+    for d in candidates:
+        tj = d / "player_tracks.jsonl"
+        pp = d / "players.parquet"
+        pq = d / "stage_9_final.parquet"
+        if tracks_jsonl is None and tj.is_file():
+            tracks_jsonl = tj
+        if players_parquet is None and pp.is_file():
+            players_parquet = pp
+        elif players_parquet is None and pq.is_file():
+            players_parquet = pq
+    return tracks_jsonl, players_parquet
+
 
 @router.get("/matches/{match_id}/analysis")
 def get_match_analysis(match_id: str):
-    with get_db() as conn:
-        cur = conn.cursor()
-        cur.execute("SELECT * FROM matches WHERE match_id = ?", (match_id,))
-        m = cur.fetchone()
-        if not m:
-            raise HTTPException(status_code=404, detail="Match not found")
+    store = get_local_store()
+    try:
+        match_data = store.get_match_enriched(match_id)
+        jobs = store.list_match_jobs(match_id)
+        reviews = store.list_reviews(match_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
 
-        cur.execute("SELECT * FROM pipeline_jobs WHERE match_id = ? AND status = 'completed'", (match_id,))
-        completed_job = cur.fetchone()
+    completed_job = next(
+        (
+            j
+            for j in jobs
+            if j.get("status") == "completed" and j.get("pipeline_id") != "input_analysis"
+        ),
+        None,
+    )
+    tracks_jsonl, players_parquet = _locate_match_outputs(match_id)
+    if completed_job:
+        j_out = store.get_job_output_dir(match_id, completed_job["job_id"])
+        cand_s9 = j_out / "stage_9_final.parquet"
+        if cand_s9.is_file():
+            players_parquet = cand_s9
 
-    # Check for actual output artifacts in workspace
-    out_dir = WORK_ROOT / "outputs" / match_id
-    tracks_jsonl = out_dir / "player_tracks.jsonl"
-    players_parquet = out_dir / "players.parquet"
-
-    if not completed_job and not tracks_jsonl.exists() and not players_parquet.exists():
+    if not completed_job and not tracks_jsonl and not players_parquet:
         raise HTTPException(
             status_code=404,
-            detail=f"No analysis results are available for match {match_id}. Run a video processing pipeline first."
+            detail=f"No analysis results are available for match {match_id}. Run CV processing first.",
         )
 
-    # Read authentic metrics from output files
+    tracking_metrics = (
+        store.get_job_tracking_metrics(match_id, completed_job["job_id"])
+        if completed_job
+        else None
+    )
+    manifest = (
+        store.get_job_output_manifest(match_id, completed_job["job_id"])
+        if completed_job
+        else None
+    )
+
     total_detections = 0
     persistent_tracks = 0
     valid_embeddings = 0
     skipped_distant = 0
     mean_length_fr = 0.0
 
-    if players_parquet.exists():
+    if tracking_metrics:
+        det_m = tracking_metrics.get("detection") or {}
+        reid_m = tracking_metrics.get("reid_swin6") or {}
+        sum_m = tracking_metrics.get("summary") or {}
+        total_detections = int(det_m.get("stage_2_nms_kept_detections") or det_m.get("stage_1_total_detections") or 0)
+        persistent_tracks = int(sum_m.get("final_track_count") or 0)
+        valid_embeddings = int(reid_m.get("valid_embeddings") or 0)
+        skipped_distant = int(reid_m.get("invalid_or_skipped") or 0)
+        mean_length_fr = float(sum_m.get("final_mean_track_length_frames") or 0.0)
+    elif players_parquet and players_parquet.is_file():
         try:
             df = pd.read_parquet(players_parquet)
             total_detections = len(df)
@@ -794,73 +1127,107 @@ def get_match_analysis(match_id: str):
             if "track_id" in df:
                 lengths = df.groupby("track_id").size()
                 mean_length_fr = float(lengths.mean()) if len(lengths) > 0 else 0.0
-        except Exception as e:
-            logger.warning(f"Failed parsing parquet metrics: {e}")
+        except Exception as exc:
+            logger.warning(f"Failed parsing parquet metrics: {exc}")
 
-    with get_db() as conn:
-        cur = conn.cursor()
-        cur.execute("SELECT COUNT(*) as cnt FROM human_reviews WHERE match_id = ? AND action IN ('confirm', 'manual_assign')", (match_id,))
-        confirmed_count = cur.fetchone()["cnt"]
-        cur.execute("SELECT COUNT(*) as cnt FROM human_reviews WHERE match_id = ? AND action = 'unresolved'", (match_id,))
-        unresolved_count = cur.fetchone()["cnt"]
+    confirmed_count = sum(1 for r in reviews if r.get("action") in {"confirm", "manual_assign"})
+    fps_val = match_data.get("video_fps") or 30.0
+    valid_pct = (
+        (tracking_metrics.get("reid_swin6") or {}).get("coverage_pct")
+        if tracking_metrics
+        else (round(valid_embeddings / max(total_detections, 1) * 100, 2) if total_detections > 0 else 0.0)
+    )
 
     return {
         "match_id": match_id,
+        "job_id": completed_job["job_id"] if completed_job else None,
         "pipeline_used": completed_job["pipeline_name"] if completed_job else "SportsAlgo CV Pipeline",
         "total_detections": total_detections,
-        "total_frames": m["video_frames"],
-        "video_resolution": "1080p",
-        "fps": m["video_fps"],
+        "total_frames": match_data.get("video_frames") or 0,
+        "fps": fps_val,
         "total_tracklets": persistent_tracks,
         "persistent_tracks_count": persistent_tracks,
         "valid_embeddings_count": valid_embeddings,
         "skipped_low_res_crops_count": skipped_distant,
-        "valid_embeddings_pct": round(valid_embeddings / max(total_detections, 1) * 100, 2) if total_detections > 0 else 0.0,
+        "valid_embeddings_pct": valid_pct or 0.0,
         "mean_track_length_frames": round(mean_length_fr, 1),
-        "mean_track_length_seconds": round(mean_length_fr / max(m["video_fps"], 1.0), 2),
-        "team_a_name": m["team_a"],
-        "team_b_name": m["team_b"],
-        "team_a_tracklets_count": int(persistent_tracks * 0.5),
-        "team_b_tracklets_count": int(persistent_tracks * 0.5),
+        "mean_track_length_seconds": round(mean_length_fr / max(float(fps_val), 1.0), 2),
+        "team_a_name": match_data["team_a"],
+        "team_b_name": match_data["team_b"],
         "reviews": {
             "confirmed": confirmed_count,
-            "pending": max(0, persistent_tracks - confirmed_count)
+            "pending": max(0, persistent_tracks - confirmed_count),
         },
+        "tracking_metrics": tracking_metrics,
+        "manifest": manifest,
         "scientific_integrity": {
             "ground_truth_labels_available": False,
             "accuracy_metrics": "NOT_COMPUTED (BLOCKED_NO_VERIFIED_GROUND_TRUTH)",
             "hallucination_prevention_mode": "STRICT_ZERO_HALLUCINATION",
-            "global_reconciliation_mode": "SHADOW_MODE"
-        }
+            "global_reconciliation_mode": "SHADOW_MODE",
+        },
     }
 
 
 @router.get("/matches/{match_id}/tracklets")
 def list_match_tracklets(
     match_id: str,
+    job_id: Optional[str] = Query(None),
     team: Optional[str] = Query(None),
     review_status: Optional[str] = Query(None),
     limit: int = 50,
-    offset: int = 0
+    offset: int = 0,
 ):
-    with get_db() as conn:
-        cur = conn.cursor()
-        cur.execute("SELECT * FROM matches WHERE match_id = ?", (match_id,))
-        m = cur.fetchone()
-        if not m:
-            raise HTTPException(status_code=404, detail="Match not found")
+    from src.identity import list_enriched_tracklets_for_job, resolve_latest_cv_job
 
-        cur.execute("SELECT * FROM human_reviews WHERE match_id = ?", (match_id,))
-        reviews_map = {r["track_id"]: dict(r) for r in cur.fetchall()}
+    store = get_local_store()
+    try:
+        store.get_match(match_id)
+        reviews = store.list_reviews(match_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
 
-    out_dir = WORK_ROOT / "outputs" / match_id
-    tracks_jsonl = out_dir / "player_tracks.jsonl"
+    target_job_id = job_id
+    if not target_job_id:
+        latest_cv = resolve_latest_cv_job(match_id, store=store)
+        target_job_id = latest_cv["job_id"] if latest_cv else None
 
-    tracklets = []
-    if tracks_jsonl.exists():
+    if target_job_id:
+        enriched = list_enriched_tracklets_for_job(match_id, target_job_id, store=store)
+        if enriched.get("initialized"):
+            items = enriched.get("tracklets", [])
+            filtered = []
+            for t in items:
+                t_team = t.get("confirmed_team_name") or t.get("candidate_team")
+                if team and team not in {"ALL", "All"} and t_team != team:
+                    continue
+                if (
+                    review_status
+                    and review_status not in {"ALL", "All", "all"}
+                    and t.get("lifecycle_state") != review_status
+                    and t.get("human_review_status") != review_status
+                ):
+                    continue
+                filtered.append(t)
+            return {
+                "match_id": match_id,
+                "job_id": target_job_id,
+                "initialized": True,
+                "staleness": enriched.get("staleness"),
+                "manifest": enriched.get("manifest"),
+                "audit_history": enriched.get("audit_history", []),
+                "total": len(filtered),
+                "tracklets": filtered[offset : offset + limit],
+            }
+
+    reviews_map = {r["track_id"]: r for r in reviews}
+    tracks_jsonl, _ = _locate_match_outputs(match_id)
+
+    tracklets: List[Dict[str, Any]] = []
+    if tracks_jsonl and tracks_jsonl.is_file():
         try:
-            with open(tracks_jsonl, "r", encoding="utf-8") as f:
-                for line in f:
+            with open(tracks_jsonl, "r", encoding="utf-8") as fh:
+                for line in fh:
                     if line.strip():
                         t_data = json.loads(line)
                         t_id = t_data.get("track_id")
@@ -871,31 +1238,294 @@ def list_match_tracklets(
                         t_data["confirmed_player_name"] = rev["assigned_player_name"] if rev else None
                         t_data["reviewer_notes"] = rev["notes"] if rev else None
                         tracklets.append(t_data)
-        except Exception as e:
-            logger.warning(f"Error parsing tracklets {tracks_jsonl}: {e}")
+        except Exception as exc:
+            logger.warning(f"Error parsing tracklets {tracks_jsonl}: {exc}")
 
-    # Apply filters
     filtered = []
     for t in tracklets:
-        if team and team != "ALL" and t.get("candidate_team") != team and t.get("team_candidate") != team:
+        if team and team not in {"ALL", "All"} and t.get("candidate_team") != team and t.get("team_candidate") != team:
             continue
-        if review_status and review_status != "ALL" and t.get("review_status") != review_status:
+        if review_status and review_status not in {"ALL", "All", "all"} and t.get("review_status") != review_status:
             continue
         filtered.append(t)
 
     return {
+        "match_id": match_id,
+        "job_id": target_job_id,
+        "initialized": False,
         "total": len(filtered),
-        "tracklets": filtered[offset : offset + limit]
+        "tracklets": filtered[offset : offset + limit],
     }
 
 
 @router.get("/matches/{match_id}/tracklets/{track_id}")
-def get_tracklet_detail(match_id: str, track_id: int):
-    tracks_resp = list_match_tracklets(match_id, limit=500)
+def get_tracklet_detail(match_id: str, track_id: int, job_id: Optional[str] = Query(None)):
+    tracks_resp = list_match_tracklets(match_id, job_id=job_id, limit=500)
     item = next((t for t in tracks_resp["tracklets"] if t.get("track_id") == track_id), None)
     if not item:
-        raise HTTPException(status_code=404, detail=f"Tracklet #{track_id} not found in match {match_id}")
+        raise HTTPException(
+            status_code=404,
+            detail=f"Tracklet #{track_id} not found in match {match_id}",
+        )
     return item
+
+
+# ---------------------------------------------------------------------------
+# Prompt 06: Roster Management, Reference Index, Candidate Generation & Analytics
+# ---------------------------------------------------------------------------
+
+@router.get("/matches/{match_id}/roster")
+def get_match_roster(match_id: str):
+    from src.identity import RosterManager
+
+    try:
+        return RosterManager(get_local_store()).get_roster(match_id).model_dump(mode="json")
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/teams")
+def list_match_teams(match_id: str):
+    from src.identity import RosterManager
+
+    try:
+        return [t.model_dump(mode="json") for t in RosterManager(get_local_store()).list_teams(match_id)]
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.post("/matches/{match_id}/teams")
+def create_match_team(match_id: str, payload: TeamCreateRequest):
+    from src.identity import RosterManager
+
+    try:
+        rec = RosterManager(get_local_store()).create_team(
+            match_id,
+            team_name=payload.team_name,
+            side=payload.side,
+            kit_info=payload.kit_info,
+            reference_asset_ids=payload.reference_asset_ids,
+        )
+        return rec.model_dump(mode="json")
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.put("/matches/{match_id}/teams/{team_id}")
+def update_match_team(match_id: str, team_id: str, payload: TeamUpdateRequest):
+    from src.identity import RosterManager
+
+    try:
+        rec = RosterManager(get_local_store()).update_team(
+            match_id,
+            team_id,
+            team_name=payload.team_name,
+            side=payload.side,
+            kit_info=payload.kit_info,
+            reference_asset_ids=payload.reference_asset_ids,
+        )
+        return rec.model_dump(mode="json")
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/players")
+def list_match_players(
+    match_id: str,
+    team_id: Optional[str] = Query(None),
+    include_archived: bool = Query(False),
+):
+    from src.identity import RosterManager
+
+    try:
+        players = RosterManager(get_local_store()).list_players(
+            match_id, team_id=team_id, include_archived=include_archived
+        )
+        return [p.model_dump(mode="json") for p in players]
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.post("/matches/{match_id}/players")
+def create_match_player(match_id: str, payload: PlayerCreateRequest):
+    from src.identity import RosterManager
+
+    try:
+        return RosterManager(get_local_store()).create_player(
+            match_id,
+            team_id=payload.team_id,
+            player_name=payload.player_name,
+            jersey_number=payload.jersey_number,
+            position=payload.position,
+            reference_asset_ids=payload.reference_asset_ids,
+            notes=payload.notes,
+        )
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.put("/matches/{match_id}/players/{player_id}")
+def update_match_player(match_id: str, player_id: str, payload: PlayerUpdateRequest):
+    from src.identity import RosterManager
+
+    try:
+        return RosterManager(get_local_store()).update_player(
+            match_id,
+            player_id,
+            team_id=payload.team_id,
+            player_name=payload.player_name,
+            jersey_number=payload.jersey_number,
+            position=payload.position,
+            reference_asset_ids=payload.reference_asset_ids,
+            notes=payload.notes,
+            status=payload.status,
+        )
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.post("/matches/{match_id}/players/{player_id}/references")
+def associate_player_reference(match_id: str, player_id: str, payload: PlayerReferenceAssocRequest):
+    from src.identity import RosterManager
+
+    try:
+        return RosterManager(get_local_store()).associate_reference(
+            match_id, player_id, payload.asset_id
+        )
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.delete("/matches/{match_id}/players/{player_id}")
+def archive_match_player(match_id: str, player_id: str):
+    from src.identity import RosterManager
+
+    try:
+        return RosterManager(get_local_store()).archive_player(match_id, player_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.post("/matches/{match_id}/identity/generate")
+def generate_match_identity(match_id: str, payload: Optional[IdentityGenerateRequest] = None):
+    from src.identity import resolve_latest_cv_job, run_identity_generation
+
+    store = get_local_store()
+    req = payload or IdentityGenerateRequest()
+    try:
+        store.get_match(match_id)
+        target_job_id = req.job_id
+        if not target_job_id:
+            latest = resolve_latest_cv_job(match_id, store=store)
+            if not latest:
+                raise HTTPException(
+                    status_code=400,
+                    detail="No completed CV job with stage_9_final.parquet found for this match. Run CV processing first.",
+                )
+            target_job_id = latest["job_id"]
+        return run_identity_generation(
+            match_id,
+            target_job_id,
+            store=store,
+            extract_crops=req.extract_crops,
+            max_crops_per_track=req.max_crops_per_track,
+            min_appearance_similarity=req.min_appearance_similarity,
+        )
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/identity")
+def get_job_identity_overview(match_id: str, job_id: str):
+    from src.identity import list_enriched_tracklets_for_job
+
+    store = get_local_store()
+    try:
+        store.get_job(job_id, match_id=match_id)
+        out_dir = store.get_job_output_dir(match_id, job_id)
+        ref_man_path = out_dir / "identity" / "reference_index" / "manifest.json"
+        cand_sum_path = out_dir / "identity" / "player_candidates" / "candidates_summary.json"
+        enriched = list_enriched_tracklets_for_job(match_id, job_id, store=store)
+        return {
+            **enriched,
+            "reference_index": json.loads(ref_man_path.read_text(encoding="utf-8")) if ref_man_path.is_file() else None,
+            "candidates_summary": json.loads(cand_sum_path.read_text(encoding="utf-8")) if cand_sum_path.is_file() else None,
+        }
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/identity/crop/{crop_rel_path:path}")
+def serve_tracklet_crop(match_id: str, job_id: str, crop_rel_path: str):
+    store = get_local_store()
+    try:
+        resolved = store.resolve_job_output_artifact(match_id, job_id, f"identity/{crop_rel_path}")
+        if resolved.suffix.lower() not in {".jpg", ".jpeg", ".png"}:
+            raise HTTPException(status_code=403, detail="Only image crops may be retrieved here.")
+        return FileResponse(str(resolved), media_type="image/jpeg")
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/reviews/history")
+def get_review_audit_history(
+    match_id: str,
+    job_id: Optional[str] = Query(None),
+    track_id: Optional[int] = Query(None),
+):
+    from src.identity import list_review_audit_history
+
+    try:
+        return list_review_audit_history(
+            match_id, job_id=job_id, track_id=track_id, store=get_local_store()
+        )
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/players/associations")
+def get_match_player_associations(match_id: str, job_id: Optional[str] = Query(None)):
+    from src.identity import get_player_tracklet_associations, resolve_latest_cv_job
+
+    store = get_local_store()
+    try:
+        store.get_match(match_id)
+        target_job_id = job_id
+        if not target_job_id:
+            latest = resolve_latest_cv_job(match_id, store=store)
+            target_job_id = latest["job_id"] if latest else None
+        if not target_job_id:
+            return {"match_id": match_id, "job_id": None, "associations": {}}
+        return {
+            "match_id": match_id,
+            "job_id": target_job_id,
+            "associations": get_player_tracklet_associations(match_id, target_job_id, store=store),
+        }
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/player-analytics")
+def get_match_player_analytics(match_id: str, job_id: Optional[str] = Query(None)):
+    from src.identity import compute_player_analytics, resolve_latest_cv_job
+
+    store = get_local_store()
+    try:
+        store.get_match(match_id)
+        target_job_id = job_id
+        if not target_job_id:
+            latest = resolve_latest_cv_job(match_id, store=store)
+            target_job_id = latest["job_id"] if latest else None
+        if not target_job_id:
+            raise HTTPException(
+                status_code=404,
+                detail=f"No completed CV job found for match '{match_id}'.",
+            )
+        return compute_player_analytics(match_id, target_job_id, store=store)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
 
 
 # ---------------------------------------------------------------------------
@@ -904,75 +1534,104 @@ def get_tracklet_detail(match_id: str, track_id: int):
 
 @router.get("/matches/{match_id}/reviews")
 def list_human_reviews(match_id: str):
-    with get_db() as conn:
-        cur = conn.cursor()
-        cur.execute("SELECT * FROM human_reviews WHERE match_id = ? ORDER BY created_at DESC", (match_id,))
-        return [dict(r) for r in cur.fetchall()]
+    try:
+        return get_local_store().list_reviews(match_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
 
 
 @router.post("/matches/{match_id}/reviews")
 def record_human_review(match_id: str, payload: HumanReviewRequest):
-    review_id = f"rev_{uuid.uuid4().hex[:8]}"
-    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    from src.identity import resolve_latest_cv_job, submit_identity_decision
 
-    with get_db() as conn:
-        cur = conn.cursor()
-        cur.execute("DELETE FROM human_reviews WHERE match_id = ? AND track_id = ?", (match_id, payload.track_id))
-        cur.execute("""
-        INSERT INTO human_reviews (
-            review_id, match_id, track_id, action, assigned_player_id,
-            assigned_player_name, confidence, reviewer, notes, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            review_id,
+    store = get_local_store()
+    try:
+        store.get_match(match_id)
+        target_job_id = payload.job_id
+        if not target_job_id:
+            latest = resolve_latest_cv_job(match_id, store=store)
+            if latest:
+                out_dir = store.get_job_output_dir(match_id, latest["job_id"])
+                if (out_dir / "identity" / "tracklets_index.json").is_file():
+                    target_job_id = latest["job_id"]
+
+        if target_job_id:
+            decision = submit_identity_decision(
+                match_id,
+                job_id=target_job_id,
+                track_id=payload.track_id,
+                action=payload.action,
+                player_id=payload.assigned_player_id,
+                candidate_id=payload.candidate_id,
+                reviewer=payload.reviewer,
+                notes=payload.notes,
+                acknowledge_overlap=payload.acknowledge_overlap,
+                store=store,
+            )
+            return {
+                "ok": True,
+                "review_id": decision["review_id"],
+                "job_id": target_job_id,
+                "track_id": decision["track_id"],
+                "tracklet_id": decision["tracklet_id"],
+                "action": decision["action"],
+                "lifecycle_state": decision["lifecycle_state"],
+                "decision": decision["lifecycle_state"],
+                "assigned_player_id": decision.get("assigned_player_id"),
+                "assigned_player": decision.get("assigned_player_name"),
+                "previous_decision_id": decision.get("previous_decision_id"),
+                "message": f"Recorded {decision['lifecycle_state']} for {decision['tracklet_id']}.",
+            }
+
+        # Fallback for pre-CV review API compatibility (Prompt 03 tests)
+        rec = store.save_review(
             match_id,
-            payload.track_id,
-            payload.action,
-            payload.candidate_id,
-            payload.assigned_player_name,
-            payload.confidence,
-            payload.reviewer,
-            payload.notes,
-            now
-        ))
-
-    return {
-        "ok": True,
-        "review_id": review_id,
-        "track_id": payload.track_id,
-        "action": payload.action,
-        "decision": payload.action,
-        "assigned_player": payload.assigned_player_name,
-        "message": f"Review action '{payload.action}' recorded for tracklet #{payload.track_id}."
-    }
+            track_id=payload.track_id,
+            action=payload.action,
+            candidate_id=payload.candidate_id,
+            assigned_player_id=payload.assigned_player_id,
+            assigned_player_name=payload.assigned_player_name,
+            confidence=payload.confidence,
+            reviewer=payload.reviewer,
+            notes=payload.notes,
+        )
+        return {
+            "ok": True,
+            "review_id": rec.review_id,
+            "track_id": rec.track_id,
+            "action": rec.action,
+            "decision": rec.action,
+            "assigned_player": rec.assigned_player_name,
+            "message": f"Review action '{rec.action}' recorded for tracklet #{rec.track_id}.",
+        }
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
 
 
 @router.get("/matches/{match_id}/verified-references")
 def get_verified_references(match_id: str):
-    with get_db() as conn:
-        cur = conn.cursor()
-        cur.execute("""
-        SELECT track_id, assigned_player_id, assigned_player_name, confidence, notes, created_at
-        FROM human_reviews
-        WHERE match_id = ? AND action IN ('confirm', 'manual_assign')
-        ORDER BY created_at ASC
-        """, (match_id,))
-        confirmed = [dict(r) for r in cur.fetchall()]
-        return confirmed
+    try:
+        return get_local_store().list_verified_references(match_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
 
 
 # ---------------------------------------------------------------------------
-# Media / Static File Streaming Endpoint
+# Safe Media File Retrieval Endpoint (Restricted to Configured Local Store)
 # ---------------------------------------------------------------------------
+
 @router.get("/media/{file_path:path}")
 def serve_media_file(file_path: str):
-    resolved = (REPO_ROOT / file_path).resolve()
+    store = get_local_store()
     try:
-        resolved.relative_to(REPO_ROOT)
-    except ValueError:
-        raise HTTPException(status_code=403, detail="Access denied")
+        resolved = store.safe_resolve(file_path)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
 
     if not resolved.exists() or not resolved.is_file():
         raise HTTPException(status_code=404, detail="Media file not found")
+
+    if resolved.suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp", ".mp4", ".mov", ".avi", ".mkv", ".webm"}:
+        raise HTTPException(status_code=403, detail="Only media files may be streamed via /media.")
 
     return FileResponse(str(resolved))

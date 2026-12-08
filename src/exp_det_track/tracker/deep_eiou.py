@@ -530,11 +530,13 @@ class DeepEIoUTracker:
                 track.mark_removed()
                 self.removed_stracks.append(track)
 
-        # Unmatched tentative tracks are discarded after 1 missed frame
+        # Unmatched tentative tracks: removed once consecutive misses exceed tentative_max_misses (default 0 => 1 miss discards)
+        tent_max_misses = int(getattr(self.config, "tentative_max_misses", 0))
         for track in unmatched_tentative:
             track.mark_missed()
-            track.mark_removed()
-            self.removed_stracks.append(track)
+            if track.time_since_update > tent_max_misses:
+                track.mark_removed()
+                self.removed_stracks.append(track)
 
         # Step 8: Rebuild active track pools
         # Active tracked pool: all currently confirmed tracks updated in this frame

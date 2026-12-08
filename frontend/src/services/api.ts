@@ -2,16 +2,40 @@
 import type {
   AnalysisSummary,
   DashboardStats,
+  HumanReviewSubmitPayload,
   IdentityReviewRecord,
   Match,
   PipelineDefinition,
   ProcessingJob,
+  JobEventRecord,
+  JobManifestResponse,
   ReferenceCategory,
   ReferenceImage,
+  SystemCapabilities,
   Tracklet,
+  InputAnalysisBundle,
+  InputAnalysisOverviewResponse,
+  OperatorKnowledge,
+  RosterManifest,
+  PlayerRecord,
+  TeamRecord,
+  ReviewAuditEvent,
+  MatchPlayerAnalytics,
 } from '@/types'
 
 const BASE_URL = import.meta.env.VITE_API_URL || '/api'
+
+export class ApiError extends Error {
+  status: number
+  detail: string
+
+  constructor(status: number, detail: string) {
+    super(detail)
+    this.name = 'ApiError'
+    this.status = status
+    this.detail = detail
+  }
+}
 
 async function request<T>(endpoint: string, options?: RequestInit): Promise<T> {
   const url = `${BASE_URL}${endpoint}`
@@ -26,49 +50,121 @@ async function request<T>(endpoint: string, options?: RequestInit): Promise<T> {
   })
 
   if (!response.ok) {
-    let errorDetail = response.statusText
+    let errorDetail = response.statusText || 'Request failed'
     try {
       const errJson = await response.json()
-      errorDetail = errJson.detail || errJson.message || errorDetail
+      errorDetail =
+        typeof errJson.detail === 'string'
+          ? errJson.detail
+          : Array.isArray(errJson.detail)
+          ? errJson.detail.map((e: any) => `${e.loc?.join('.')}: ${e.msg}`).join('; ')
+          : errJson.message || errorDetail
     } catch {
-      // ignore
+      // ignore non-json error bodies
     }
-    throw new Error(errorDetail || `Request failed with status ${response.status}`)
+    throw new ApiError(response.status, errorDetail || `Request failed with status ${response.status}`)
   }
 
   return response.json()
 }
 
 // ---------------------------------------------------------------------------
-// 1. System & Pipelines
+// 1. System, Health & Pipelines
 // ---------------------------------------------------------------------------
 
 export async function fetchHealth() {
-  return request<{ ok: boolean; service: string; version: string; pipelines_available: number }>('/health')
+  return request<{
+    status: string
+    timestamp: string
+    database: string
+    registered_pipelines: number
+  }>('/health')
+}
+
+export async function fetchSystemCapabilities(): Promise<SystemCapabilities> {
+  return request<SystemCapabilities>('/system/capabilities')
+}
+
+const PARAMETER_UI_META: Record<
+  string,
+  { name: string; min?: number; max?: number; step?: number; options?: string[] }
+> = {
+  detector_model_path: { name: 'Verified Detector Checkpoint' },
+  reid_backend: { name: 'Swin6 / Re-ID Checkpoint Arm' },
+  player_conf: { name: 'Stage 1 Player Confidence', min: 0.05, max: 0.95, step: 0.05 },
+  conf_threshold: { name: 'Stage 2 NMS Confidence Gate', min: 0.05, max: 0.95, step: 0.05 },
+  nms_iou: { name: 'NMS IoU Threshold', min: 0.1, max: 0.95, step: 0.05 },
+  min_crop_height: { name: 'Swin6 Min Crop Height (px)', min: 32, max: 256, step: 8 },
+  tracker_iou: { name: 'Tracker IoU Gate', min: 0.05, max: 0.9, step: 0.05 },
+  deep_eiou_track_thresh: { name: 'Deep-EIoU High Detection Gate', min: 0.1, max: 0.95, step: 0.05 },
+  deep_eiou_tentative_max_misses: { name: 'Tentative Tracklet Max Misses', min: 0, max: 5, step: 1 },
+  aflink_gap: { name: 'AFLink Max Frame Gap', min: 10, max: 120, step: 5 },
+  gsi_tau: { name: 'GSI Smoothing Tau (frames)', min: 2, max: 30, step: 1 },
+  smoothing_method: { name: 'Smoothing Method', options: ['gsi'] },
+  max_age: { name: 'Tracklet Max Age (frames)', min: 5, max: 120, step: 5 },
+  min_det_score: { name: 'Face Detection Threshold', min: 0.1, max: 0.95, step: 0.05 },
+  min_face_size: { name: 'Minimum Face Size (px)', min: 20, max: 200, step: 10 },
+  sim_threshold: { name: 'Cosine Similarity Threshold', min: 0.1, max: 0.95, step: 0.05 },
 }
 
 export async function fetchPipelines(): Promise<PipelineDefinition[]> {
   const data = await request<any>('/pipelines')
   const rawList = Array.isArray(data) ? data : data.pipelines || []
-  return rawList.map((p: any) => ({
-    id: p.pipeline_id || p.id,
-    name: p.name,
-    version: p.version,
-    status: p.status || 'Available',
-    verified: Boolean(p.verified),
-    description: p.description,
-    supported_conditions: p.supported_conditions || [],
-    recommended_for: p.recommended_for || '',
-    parameters: Object.entries(p.default_parameters || {}).map(([key, val]) => ({
-      key,
-      name: key.replace(/_/g, ' ').toUpperCase(),
-      type: typeof val === 'number' ? 'number' : 'text',
-      default: val,
-    })),
-    input_requirements: p.input_requirements || [],
-    output_capabilities: p.output_capabilities || [],
-    is_default: Boolean(p.is_default),
-  }))
+  return rawList.map((p: any) => {
+    const detOpts = Array.isArray(p.available_detectors)
+      ? p.available_detectors.map((d: any) => d.relative_path)
+      : []
+    const reidOpts = Array.isArray(p.available_reid_backends)
+      ? p.available_reid_backends.map((r: any) => r.backend)
+      : []
+    return {
+      id: p.pipeline_id || p.id,
+      name: p.name,
+      version: p.version,
+      status: p.status || 'Unavailable',
+      verified: Boolean(p.verified),
+      implemented_in_code: Boolean(p.implemented_in_code),
+      execution_connected: Boolean(p.execution_connected),
+      runtime_ready: Boolean(p.runtime_ready),
+      missing_requirements: Array.isArray(p.missing_requirements) ? p.missing_requirements : [],
+      runtime_notes: Array.isArray(p.runtime_notes) ? p.runtime_notes : [],
+      available_detectors: Array.isArray(p.available_detectors) ? p.available_detectors : [],
+      available_reid_backends: Array.isArray(p.available_reid_backends) ? p.available_reid_backends : [],
+      description: p.description || '',
+      supported_conditions: p.supported_conditions || [],
+      competition_formats: p.competition_formats || [],
+      recommended_for: p.recommended_for || '',
+      default_parameters: p.default_parameters || {},
+      parameters: Object.entries(p.default_parameters || {}).map(([key, val]) => {
+        const meta = PARAMETER_UI_META[key]
+        const dynamicOptions =
+          key === 'detector_model_path' && detOpts.length > 0
+            ? detOpts
+            : key === 'reid_backend' && reidOpts.length > 0
+            ? reidOpts
+            : meta?.options
+        return {
+          key,
+          name: meta?.name || key.replace(/_/g, ' ').toUpperCase(),
+          type: dynamicOptions
+            ? 'select'
+            : typeof val === 'number'
+            ? 'number'
+            : typeof val === 'boolean'
+            ? 'boolean'
+            : 'text',
+          default: val as string | number | boolean,
+          options: dynamicOptions,
+          min: meta?.min,
+          max: meta?.max,
+          step: meta?.step,
+        }
+      }),
+      input_requirements: p.input_requirements || [],
+      output_capabilities: p.output_capabilities || [],
+      is_default: Boolean(p.is_default),
+    }
+  })
 }
 
 // ---------------------------------------------------------------------------
@@ -82,6 +178,18 @@ export async function fetchDashboardStats(): Promise<DashboardStats> {
 // ---------------------------------------------------------------------------
 // 3. Match Management
 // ---------------------------------------------------------------------------
+
+function normalizeMatch(m: any): Match {
+  return {
+    ...m,
+    identification_conditions: m.identification_conditions || m.player_identification_conditions || 'Unknown',
+    player_identification_conditions: m.player_identification_conditions || m.identification_conditions || 'Unknown',
+    video_uploaded: Boolean(m.video_uploaded ?? Boolean(m.video_path)),
+    roster_available: Boolean(m.roster_available),
+    has_reference_images: Boolean(m.has_reference_images),
+    video_size_mb: typeof m.video_size_mb === 'number' ? m.video_size_mb : null,
+  }
+}
 
 export async function fetchMatches(filters?: {
   competition_format?: string
@@ -106,30 +214,45 @@ export async function fetchMatches(filters?: {
   const qs = params.toString() ? `?${params.toString()}` : ''
   const res = await request<any>(`/matches${qs}`)
   const rawList = Array.isArray(res) ? res : res.matches || []
-  const matches: Match[] = rawList.map((m: any) => ({
-    ...m,
-    identification_conditions: m.identification_conditions || m.player_identification_conditions || 'Standard Jerseys',
-    video_uploaded: m.video_uploaded ?? Boolean(m.video_path),
-  }))
+  const matches: Match[] = rawList.map(normalizeMatch)
   return { matches, total: matches.length }
 }
 
 export async function fetchMatch(matchId: string): Promise<Match> {
   const res = await request<any>(`/matches/${matchId}`)
-  const raw = res.match || res
-  return {
-    ...raw,
-    identification_conditions: raw.identification_conditions || raw.player_identification_conditions || 'Standard Jerseys',
-    video_uploaded: raw.video_uploaded ?? Boolean(raw.video_path),
-  }
+  return normalizeMatch(res.match || res)
 }
 
-export async function createMatch(payload: any): Promise<{ ok: boolean; match_id: string; message: string }> {
+export async function createMatch(payload: {
+  name: string
+  match_date: string
+  venue?: string
+  team_a: string
+  team_b: string
+  competition_format: string
+  identification_conditions?: string
+  player_identification_conditions?: string
+  jersey_number_visibility: string
+  roster_available?: boolean
+  reference_images_available?: boolean
+  has_reference_images?: boolean
+}): Promise<{ ok: boolean; match_id: string; message: string }> {
   return request<{ ok: boolean; match_id: string; message: string }>('/matches', {
     method: 'POST',
     body: JSON.stringify({
-      ...payload,
-      player_identification_conditions: payload.identification_conditions || payload.player_identification_conditions || 'Standard Jerseys',
+      name: payload.name,
+      match_date: payload.match_date,
+      venue: payload.venue || undefined,
+      team_a: payload.team_a,
+      team_b: payload.team_b,
+      competition_format: payload.competition_format,
+      player_identification_conditions:
+        payload.player_identification_conditions || payload.identification_conditions || 'Unknown',
+      jersey_number_visibility: payload.jersey_number_visibility,
+      roster_available: Boolean(payload.roster_available),
+      has_reference_images: Boolean(
+        payload.has_reference_images ?? payload.reference_images_available
+      ),
     }),
   })
 }
@@ -147,37 +270,41 @@ export async function deleteMatch(matchId: string): Promise<{ ok: boolean; messa
 export async function uploadMatchVideo(
   matchId: string,
   file: File
-): Promise<{ ok: boolean; filename: string; file_size_mb: number; path: string; frames?: number; duration_s?: number; fps?: number }> {
+): Promise<{
+  ok: boolean
+  video_filename: string
+  file_size_mb?: number
+  video_path: string
+  frames?: number
+  duration_s?: number
+  fps?: number
+  message?: string
+}> {
   const formData = new FormData()
   formData.append('video', file)
 
-  const res = await request<any>(
-    `/matches/${matchId}/video`,
-    {
-      method: 'POST',
-      body: formData,
-    }
-  )
-
-  return {
-    ok: res.ok,
-    filename: res.video_filename || file.name,
-    file_size_mb: res.file_size_mb || Math.round((file.size / (1024 * 1024)) * 100) / 100,
-    path: res.video_path || '',
-    frames: res.frames,
-    duration_s: res.duration_s,
-    fps: res.fps,
-  }
+  return request(`/matches/${matchId}/video`, {
+    method: 'POST',
+    body: formData,
+  })
 }
 
 export async function startPipelineProcessing(
   matchId: string,
-  payload: { pipeline_id: string; parameters?: Record<string, any> }
-): Promise<{ ok: boolean; job_id: string; status: string }> {
+  payload: { pipeline_id: string; parameters?: Record<string, any>; acknowledge_warnings?: boolean }
+): Promise<{ ok: boolean; job_id: string; status: string; message?: string; current_stage?: string }> {
   return request(`/matches/${matchId}/process`, {
     method: 'POST',
     body: JSON.stringify(payload),
   })
+}
+
+export async function fetchJobEvents(matchId: string, jobId: string): Promise<JobEventRecord[]> {
+  return request<JobEventRecord[]>(`/matches/${matchId}/jobs/${jobId}/events`)
+}
+
+export async function fetchJobManifest(matchId: string, jobId: string): Promise<JobManifestResponse> {
+  return request<JobManifestResponse>(`/matches/${matchId}/jobs/${jobId}/manifest`)
 }
 
 export async function fetchMatchJobs(matchId: string): Promise<ProcessingJob[]> {
@@ -204,6 +331,23 @@ export async function fetchJobDetail(jobId: string): Promise<ProcessingJob> {
 // 5. Reference Image Library
 // ---------------------------------------------------------------------------
 
+function normalizeReferenceImage(r: any): ReferenceImage {
+  const resolvedName = r.file_name || r.filename || r.image_id || 'unnamed-image'
+  const sizeBytes = typeof r.file_size_bytes === 'number' ? r.file_size_bytes : undefined
+  return {
+    ...r,
+    file_name: resolvedName,
+    filename: resolvedName,
+    file_size_bytes: sizeBytes,
+    file_size_kb:
+      typeof r.file_size_kb === 'number'
+        ? r.file_size_kb
+        : sizeBytes !== undefined
+        ? Math.max(1, Math.round(sizeBytes / 1024))
+        : undefined,
+  }
+}
+
 export async function fetchReferenceCategories(): Promise<ReferenceCategory[]> {
   const data = await request<any>('/reference-categories')
   return Array.isArray(data) ? data : data.categories || []
@@ -214,69 +358,131 @@ export async function fetchReferenceImages(
   filters?: { category?: string; team?: string; search?: string }
 ): Promise<{ images: ReferenceImage[]; total: number }> {
   const params = new URLSearchParams()
-  if (filters?.category && filters.category !== 'All') params.append('category', filters.category)
-  if (filters?.team && filters.team !== 'All') params.append('team', filters.team)
-  if (filters?.search) params.append('search', filters.search)
+  if (filters?.category && filters.category !== 'All' && filters.category !== 'ALL') {
+    params.append('category', filters.category)
+  }
+  if (filters?.team && filters.team !== 'All' && filters.team !== 'ALL') {
+    params.append('team', filters.team)
+  }
+  if (filters?.search) {
+    params.append('search', filters.search)
+  }
 
   const qs = params.toString() ? `?${params.toString()}` : ''
   const data = await request<any>(`/matches/${matchId}/reference-images${qs}`)
-  const images = Array.isArray(data) ? data : data.images || []
+  const raw = Array.isArray(data) ? data : data.images || []
+  const images = raw.map(normalizeReferenceImage)
   return { images, total: images.length }
 }
 
-export async function uploadReferenceImages(
+export async function uploadReferenceImage(
   matchId: string,
   formData: FormData
-): Promise<{ ok: boolean; saved_images: any[]; count: number }> {
+): Promise<{ ok: boolean; image_id: string; file_name: string; category: string; team: string; message?: string }> {
   return request(`/matches/${matchId}/reference-images`, {
     method: 'POST',
     body: formData,
   })
 }
 
-export async function deleteReferenceImage(arg1: string, arg2?: string): Promise<{ ok: boolean; message: string }> {
-  const imageId = arg2 || arg1
+export async function deleteReferenceImage(imageId: string): Promise<{ ok: boolean; message: string }> {
   return request<{ ok: boolean; message: string }>(`/reference-images/${imageId}`, {
     method: 'DELETE',
   })
-}
-
-export async function fetchTeamReferenceImages(
-  teamName: string
-): Promise<{ team: string; images: ReferenceImage[]; total: number }> {
-  const data = await request<any>(`/teams/${encodeURIComponent(teamName)}/reference-images`)
-  const images = Array.isArray(data) ? data : data.images || []
-  return { team: teamName, images, total: images.length }
 }
 
 // ---------------------------------------------------------------------------
 // 6. Analysis Workspace & Tracklets
 // ---------------------------------------------------------------------------
 
-export async function fetchAnalysisSummary(matchId: string): Promise<AnalysisSummary> {
-  return request<AnalysisSummary>(`/matches/${matchId}/analysis`)
+export async function fetchAnalysisSummary(matchId: string): Promise<AnalysisSummary | null> {
+  try {
+    return await request<AnalysisSummary>(`/matches/${matchId}/analysis`)
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) {
+      return null
+    }
+    throw err
+  }
+}
+
+function normalizeTracklet(t: any, matchId: string): Tracklet {
+  const rawCands = Array.isArray(t.candidates)
+    ? t.candidates
+    : Array.isArray(t.candidate_identities)
+    ? t.candidate_identities
+    : []
+  return {
+    ...t,
+    tracklet_id: t.tracklet_id,
+    track_id: Number(t.track_id),
+    match_id: t.match_id || matchId,
+    job_id: t.job_id,
+    start_frame: Number(t.start_frame ?? 0),
+    end_frame: Number(t.end_frame ?? 0),
+    duration_frames: Number(t.duration_frames ?? 0),
+    duration_seconds: Number(t.duration_seconds ?? 0),
+    mean_crop_height: t.mean_crop_height ?? t.crop_height_mean ?? null,
+    embedding_quality: t.embedding_quality ?? null,
+    embedding_status: t.embedding_status ?? 'unknown',
+    candidate_team: t.candidate_team ?? t.team_candidate ?? null,
+    team_confidence: t.team_confidence ?? null,
+    detected_jersey_number: t.detected_jersey_number ?? t.jersey_number ?? null,
+    jersey_confidence: t.jersey_confidence ?? null,
+    crops: Array.isArray(t.crops) ? t.crops : [],
+    candidates: rawCands.map((c: any) => ({
+      ...c,
+      candidate_id: c.candidate_id,
+      player_id: String(c.player_id || c.candidate_player_id || ''),
+      name: String(c.name || c.candidate_player_name || 'Unnamed'),
+      team: String(c.team || c.candidate_team_name || ''),
+      jersey: c.jersey || c.roster_jersey || c.supplied_jersey_number || undefined,
+      confidence: typeof c.confidence === 'number' ? c.confidence : undefined,
+      similarity_score: typeof c.similarity_score === 'number' ? c.similarity_score : (typeof c.appearance_similarity_mean === 'number' ? c.appearance_similarity_mean : null),
+      evidence_type: String(c.evidence_type || 'Unknown'),
+      supporting_evidence: Array.isArray(c.supporting_evidence) ? c.supporting_evidence : [],
+      conflicting_evidence: Array.isArray(c.conflicting_evidence) ? c.conflicting_evidence : [],
+    })),
+    human_review_status: t.human_review_status || t.review_status || 'pending',
+    confirmed_player_name: t.confirmed_player_name ?? t.reviewed_player ?? null,
+    reviewer_notes: t.reviewer_notes ?? null,
+  }
 }
 
 export async function fetchTracklets(
   matchId: string,
-  filters?: { status?: string; team?: string; embedding_filter?: string }
-): Promise<{ tracklets: Tracklet[]; total: number }> {
+  filters?: { review_status?: string; team?: string; job_id?: string }
+): Promise<{
+  tracklets: Tracklet[]
+  total: number
+  initialized?: boolean
+  job_id?: string | null
+  staleness?: { exists: boolean; is_stale: boolean; stale_reasons: string[] }
+  audit_history?: ReviewAuditEvent[]
+}> {
   const params = new URLSearchParams()
-  if (filters?.status && filters.status !== 'All') params.append('status', filters.status)
-  if (filters?.team && filters.team !== 'All') params.append('team', filters.team)
-  if (filters?.embedding_filter && filters.embedding_filter !== 'All') {
-    params.append('embedding_filter', filters.embedding_filter)
+  if (filters?.job_id) {
+    params.append('job_id', filters.job_id)
+  }
+  if (filters?.review_status && filters.review_status !== 'All' && filters.review_status !== 'ALL') {
+    params.append('review_status', filters.review_status)
+  }
+  if (filters?.team && filters.team !== 'All' && filters.team !== 'ALL') {
+    params.append('team', filters.team)
   }
 
   const qs = params.toString() ? `?${params.toString()}` : ''
   const data = await request<any>(`/matches/${matchId}/tracklets${qs}`)
-  const tracklets = Array.isArray(data) ? data : data.tracklets || []
-  return { tracklets, total: tracklets.length }
-}
-
-export async function fetchTrackletDetail(matchId: string, trackId: number): Promise<Tracklet> {
-  const data = await request<any>(`/matches/${matchId}/tracklets/${trackId}`)
-  return data.tracklet || data
+  const rawList = Array.isArray(data) ? data : data.tracklets || []
+  const tracklets = rawList.map((t: any) => normalizeTracklet(t, matchId))
+  return {
+    tracklets,
+    total: typeof data?.total === 'number' ? data.total : tracklets.length,
+    initialized: Boolean(data?.initialized),
+    job_id: data?.job_id ?? null,
+    staleness: data?.staleness,
+    audit_history: Array.isArray(data?.audit_history) ? data.audit_history : [],
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -290,31 +496,193 @@ export async function fetchMatchReviews(matchId: string): Promise<IdentityReview
 
 export async function submitIdentityReview(
   matchId: string,
-  payload: {
-    track_id: number
-    decision: 'confirm' | 'reject' | 'manual_assign' | 'unresolved'
-    assigned_player_id?: string
-    assigned_player_name?: string
-    confidence_rating?: number
-    reviewer_notes?: string
-    reviewer?: string
-  }
-): Promise<{ ok: boolean; message: string; track_id: number; decision: string }> {
+  payload: HumanReviewSubmitPayload
+): Promise<{
+  ok: boolean
+  review_id: string
+  track_id: number
+  action: string
+  assigned_player?: string | null
+  message: string
+}> {
   return request(`/matches/${matchId}/reviews`, {
     method: 'POST',
-    body: JSON.stringify(payload),
+    body: JSON.stringify({
+      track_id: payload.track_id,
+      action: payload.action,
+      candidate_id: payload.candidate_id,
+      assigned_player_name: payload.assigned_player_name,
+      confidence: payload.confidence ?? 1.0,
+      notes: payload.notes,
+      reviewer: payload.reviewer || 'Analyst',
+    }),
   })
 }
 
 export async function fetchVerifiedReferences(matchId: string): Promise<IdentityReviewRecord[]> {
   const data = await request<any>(`/matches/${matchId}/verified-references`)
-  return Array.isArray(data) ? data : data.verified_references || []
+  return Array.isArray(data) ? data : data.verified_players || data.verified_references || []
 }
 
-// Comprehensive API object with both sets of naming conventions
+// ---------------------------------------------------------------------------
+// 8. Match Input Intelligence & Pre-Processing (Prompt 04)
+// ---------------------------------------------------------------------------
+
+export async function triggerInputAnalysis(
+  matchId: string,
+  payload?: { max_sampled_frames?: number; max_preview_width?: number; sync?: boolean }
+): Promise<{
+  ok: boolean
+  match_id: string
+  job_id: string
+  analysis_id: string
+  status: string
+  current_stage: string
+  message: string
+}> {
+  return request(`/matches/${matchId}/input-analysis`, {
+    method: 'POST',
+    body: JSON.stringify(payload || {}),
+  })
+}
+
+export async function fetchInputAnalysisOverview(
+  matchId: string
+): Promise<InputAnalysisOverviewResponse> {
+  return request<InputAnalysisOverviewResponse>(`/matches/${matchId}/input-analysis`)
+}
+
+export async function fetchInputAnalysisRun(
+  matchId: string,
+  analysisId: string
+): Promise<InputAnalysisBundle> {
+  return request<InputAnalysisBundle>(`/matches/${matchId}/input-analysis/${analysisId}`)
+}
+
+export function getPreprocessingAssetUrl(
+  matchId: string,
+  analysisId: string,
+  relSubpath: string
+): string {
+  return `${BASE_URL}/matches/${matchId}/input-analysis/${analysisId}/asset/${relSubpath}`
+}
+
+export async function fetchOperatorKnowledge(matchId: string): Promise<OperatorKnowledge> {
+  return request<OperatorKnowledge>(`/matches/${matchId}/knowledge`)
+}
+
+export async function updateOperatorKnowledge(
+  matchId: string,
+  payload: { operator_notes?: string; roster?: Array<Record<string, any>> }
+): Promise<OperatorKnowledge> {
+  return request<OperatorKnowledge>(`/matches/${matchId}/knowledge`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  })
+}
+
+// ---------------------------------------------------------------------------
+// 9. Roster, Candidate Generation & Player Analytics (Prompt 06)
+// ---------------------------------------------------------------------------
+
+export async function fetchRoster(matchId: string): Promise<RosterManifest> {
+  return request<RosterManifest>(`/matches/${matchId}/roster`)
+}
+
+export async function updateTeam(
+  matchId: string,
+  teamId: string,
+  payload: { team_name?: string; side?: string; kit_info?: string; reference_asset_ids?: string[] }
+): Promise<TeamRecord> {
+  return request<TeamRecord>(`/matches/${matchId}/teams/${teamId}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function createPlayer(
+  matchId: string,
+  payload: {
+    team_id: string
+    player_name: string
+    jersey_number?: string
+    position?: string
+    reference_asset_ids?: string[]
+    notes?: string
+  }
+): Promise<{ player: PlayerRecord; jersey_conflicts: any[] }> {
+  return request(`/matches/${matchId}/players`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function updatePlayer(
+  matchId: string,
+  playerId: string,
+  payload: {
+    team_id?: string
+    player_name?: string
+    jersey_number?: string
+    position?: string
+    reference_asset_ids?: string[]
+    notes?: string
+    status?: 'active' | 'archived'
+  }
+): Promise<{ player: PlayerRecord; jersey_conflicts: any[] }> {
+  return request(`/matches/${matchId}/players/${playerId}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function associatePlayerReference(
+  matchId: string,
+  playerId: string,
+  assetId: string
+): Promise<{ player: PlayerRecord; jersey_conflicts: any[] }> {
+  return request(`/matches/${matchId}/players/${playerId}/references`, {
+    method: 'POST',
+    body: JSON.stringify({ asset_id: assetId }),
+  })
+}
+
+export async function archivePlayer(matchId: string, playerId: string) {
+  return request(`/matches/${matchId}/players/${playerId}`, { method: 'DELETE' })
+}
+
+export async function generateMatchIdentity(
+  matchId: string,
+  payload?: { job_id?: string; extract_crops?: boolean; max_crops_per_track?: number }
+): Promise<any> {
+  return request(`/matches/${matchId}/identity/generate`, {
+    method: 'POST',
+    body: JSON.stringify(payload || {}),
+  })
+}
+
+export async function fetchReviewHistory(matchId: string, jobId?: string): Promise<ReviewAuditEvent[]> {
+  const qs = jobId ? `?job_id=${encodeURIComponent(jobId)}` : ''
+  return request<ReviewAuditEvent[]>(`/matches/${matchId}/reviews/history${qs}`)
+}
+
+export async function fetchPlayerAnalytics(matchId: string, jobId?: string): Promise<MatchPlayerAnalytics | null> {
+  try {
+    const qs = jobId ? `?job_id=${encodeURIComponent(jobId)}` : ''
+    return await request<MatchPlayerAnalytics>(`/matches/${matchId}/player-analytics${qs}`)
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) {
+      return null
+    }
+    throw err
+  }
+}
+
 export const api = {
   getHealth: fetchHealth,
   fetchHealth,
+  getSystemCapabilities: fetchSystemCapabilities,
+  fetchSystemCapabilities,
   getPipelines: fetchPipelines,
   fetchPipelines,
   getDashboardStats: fetchDashboardStats,
@@ -327,7 +695,7 @@ export const api = {
   deleteMatch,
   uploadMatchVideo,
   startPipelineProcessing,
-  processMatch: (matchId: string, payload: any) => startPipelineProcessing(matchId, payload),
+  processMatch: startPipelineProcessing,
   getMatchJobs: fetchMatchJobs,
   fetchMatchJobs,
   getJobDetail: fetchJobDetail,
@@ -337,19 +705,17 @@ export const api = {
   getReferenceImages: fetchReferenceImages,
   fetchReferenceImages,
   listReferenceImages: (matchId: string, filters?: any) =>
-    fetchReferenceImages(matchId, typeof filters === 'string' ? { category: filters } : filters).then((r) => r.images),
-  uploadReferenceImage: (matchId: string, formData: FormData) => uploadReferenceImages(matchId, formData),
-  uploadReferenceImages,
+    fetchReferenceImages(matchId, typeof filters === 'string' ? { category: filters } : filters).then(
+      (r) => r.images
+    ),
+  uploadReferenceImage,
   deleteReferenceImage,
-  fetchTeamReferenceImages,
   getAnalysisSummary: fetchAnalysisSummary,
   fetchAnalysisSummary,
   getMatchAnalysis: fetchAnalysisSummary,
   getTracklets: fetchTracklets,
   fetchTracklets,
-  listMatchTracklets: (matchId: string, filters?: any) => fetchTracklets(matchId, filters),
-  getTrackletDetail: fetchTrackletDetail,
-  fetchTrackletDetail,
+  listMatchTracklets: fetchTracklets,
   getMatchReviews: fetchMatchReviews,
   fetchMatchReviews,
   submitIdentityReview,

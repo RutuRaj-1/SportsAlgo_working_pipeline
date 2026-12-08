@@ -17,6 +17,14 @@ def repo_root() -> str:
 def data_root() -> str:
     return os.getenv("DATA_ROOT", os.path.join(repo_root(), "data"))
 
+def sportsalgo_data_root() -> str:
+    default_root = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "data",
+        "sportsalgo_local",
+    )
+    return os.getenv("SPORTSALGO_DATA_ROOT", default_root)
+
 def match_id() -> str:
     return os.getenv("MATCH_ID", "match_004")
 
@@ -206,6 +214,12 @@ CONCURRENT_TRACKER_PASSES = env_bool("CONCURRENT_TRACKER_PASSES", True)  # Forwa
 TRACKER_MAX_AGE = int(env("TRACKER_MAX_AGE", "20"))      # §6: Reduced 60→20; 95.5% of re-acq ≤12f; connector (§4b) covers the tail
 TRACKER_MIN_HITS = int(env("TRACKER_MIN_HITS", "3"))     # Min detections to confirm a track
 TRACKER_IOU_THRESH = float(env("TRACKER_IOU_THRESH", "0.3"))  # IoU threshold for tracker matching
+
+# --- Deep-EIoU fine thresholds (preserving prior stage_3/stage_4 defaults) ---
+DEEP_EIOU_TRACK_THRESH = float(env("DEEP_EIOU_TRACK_THRESH", "0.60"))
+DEEP_EIOU_LOW_THRESH = float(env("DEEP_EIOU_LOW_THRESH", "0.10"))
+DEEP_EIOU_SCALES = env("DEEP_EIOU_SCALES", "1.0,1.1,1.2,1.3")
+DEEP_EIOU_TENTATIVE_MAX_MISSES = int(env("DEEP_EIOU_TENTATIVE_MAX_MISSES", "0"))
 
 # --- ORB Global Motion Compensation (accounts for camera panning) ---
 ORB_GMC_ENABLED = env_bool("ORB_GMC_ENABLED", True)

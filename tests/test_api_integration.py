@@ -1,24 +1,49 @@
 """
-SportsAlgo Modern API Integration & Data Lineage Test Suite.
-Validates complete lifecycle from match creation, reference photo upload,
-video upload, job dispatch, human identity review recording, through cleanup.
+SportsAlgo Modern API Integration & Local Storage Test Suite.
+Validates complete lifecycle across FastAPI + LocalStorageService inside an
+isolated temporary SPORTSALGO_DATA_ROOT (never touching data/sportsalgo_local or data/work).
 """
 import io
 import os
+import tempfile
 import unittest
-from pathlib import Path
 from fastapi.testclient import TestClient
-from src.server import app
 
-client = TestClient(app)
+from src.storage import reset_local_store_cache
 
 
 class TestApiIntegration(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._prev_root = os.environ.get("SPORTSALGO_DATA_ROOT")
+        os.environ["SPORTSALGO_DATA_ROOT"] = self._tmp.name
+        reset_local_store_cache()
+        from src.server import app
+
+        self.client = TestClient(app)
+
+    def tearDown(self):
+        reset_local_store_cache()
+        if self._prev_root is None:
+            os.environ.pop("SPORTSALGO_DATA_ROOT", None)
+        else:
+            os.environ["SPORTSALGO_DATA_ROOT"] = self._prev_root
+        self._tmp.cleanup()
+
     def test_complete_match_lifecycle(self):
-        # 1. Health check
+        client = self.client
+
+        # 1. Health & capabilities check
         h = client.get("/api/health")
         self.assertEqual(h.status_code, 200)
-        self.assertEqual(h.json()["status"], "healthy")
+        h_json = h.json()
+        self.assertEqual(h_json["status"], "healthy")
+        self.assertEqual(h_json["storage_backend"], "local_filesystem")
+        self.assertTrue(h_json["storage"]["storage_ready"])
+
+        caps = client.get("/api/system/capabilities")
+        self.assertEqual(caps.status_code, 200)
+        self.assertTrue(caps.json()["storage"]["storage_ready"])
 
         # 2. Match Creation
         match_payload = {
@@ -38,7 +63,7 @@ class TestApiIntegration(unittest.TestCase):
         match_id = res.json()["match_id"]
         self.assertTrue(match_id.startswith("match_"))
 
-        # 3. Match Retrieval
+        # 3. Match Retrieval & Operator Knowledge Retrieval
         m_get = client.get(f"/api/matches/{match_id}")
         self.assertEqual(m_get.status_code, 200)
         m_data = m_get.json()
@@ -47,7 +72,14 @@ class TestApiIntegration(unittest.TestCase):
         self.assertEqual(m_data["player_identification_conditions"], "Standard Jerseys")
         self.assertEqual(m_data["reference_images_count"], 0)
 
-        # 4. Reference Image Upload
+        k_res = client.put(
+            f"/api/matches/{match_id}/knowledge",
+            json={"operator_notes": "Night lights; Audit FC in white shirts."},
+        )
+        self.assertEqual(k_res.status_code, 200)
+        self.assertIn("Night lights", k_res.json()["operator_notes"])
+
+        # 4. Reference Image Upload (valid JPEG bytes)
         jpeg_bytes = (
             b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x01\x00`\x00`\x00\x00"
             b"\xff\xdb\x00C\x00\x08\x06\x06\x07\x06\x05\x08\x07\x07\x07\t\t\x08"
@@ -67,22 +99,31 @@ class TestApiIntegration(unittest.TestCase):
             "tags": "home,primary,striker",
         }
         files = {"file": ("test_player_10.jpg", io.BytesIO(jpeg_bytes), "image/jpeg")}
-        r_upload = client.post(f"/api/matches/{match_id}/reference-images", data=upload_data, files=files)
+        r_upload = client.post(
+            f"/api/matches/{match_id}/reference-images", data=upload_data, files=files
+        )
         self.assertEqual(r_upload.status_code, 200)
         img_id = r_upload.json()["image_id"]
         self.assertTrue(img_id.startswith("img_"))
 
-        # 5. Image Stream Retrieval
+        # Reject disguised executable claiming .jpg
+        bad_upload = client.post(
+            f"/api/matches/{match_id}/reference-images",
+            data={"category": "Other match references"},
+            files={"file": ("malware.jpg", io.BytesIO(b"MZ_NOT_AN_IMAGE"), "image/jpeg")},
+        )
+        self.assertEqual(bad_upload.status_code, 400)
+
+        # 5. Image Stream Retrieval & Counter Check
         img_stream = client.get(f"/api/reference-images/{img_id}/file")
         self.assertEqual(img_stream.status_code, 200)
         self.assertEqual(len(img_stream.content), len(jpeg_bytes))
 
-        # Check match reference image counter incremented
         m_chk = client.get(f"/api/matches/{match_id}").json()
         self.assertEqual(m_chk["has_reference_images"], 1)
         self.assertEqual(m_chk["reference_images_count"], 1)
 
-        # 6. Video Upload
+        # 6. Video Upload & Video Metadata Endpoint
         fake_mp4_bytes = b"ftypisom\x00\x00\x02\x00isomiso2mp41\x00\x00\x00\x08free\x00\x00\x00\x08mdat"
         v_files = {"video": ("match_recording.mp4", io.BytesIO(fake_mp4_bytes), "video/mp4")}
         v_res = client.post(f"/api/matches/{match_id}/video", files=v_files)
@@ -90,30 +131,52 @@ class TestApiIntegration(unittest.TestCase):
         v_data = v_res.json()
         self.assertEqual(v_data["video_filename"], "match_recording.mp4")
 
+        v_meta = client.get(f"/api/matches/{match_id}/video-metadata")
+        self.assertEqual(v_meta.status_code, 200)
+        self.assertEqual(v_meta.json()["original_filename"], "match_recording.mp4")
+
         m_chk2 = client.get(f"/api/matches/{match_id}").json()
         self.assertEqual(m_chk2["video_uploaded"], 1)
         self.assertEqual(m_chk2["status"], "ready")
 
-        # 7. Processing Job Dispatch
+        # 7. Processing Job Gate Checks (Prompt 04/05 Readiness Enforcement)
         job_payload = {
             "pipeline_id": "deep_eiou_swin6",
             "parameters": {"conf_threshold": 0.40, "nms_iou": 0.50},
         }
-        j_res = client.post(f"/api/matches/{match_id}/process", json=job_payload)
-        self.assertEqual(j_res.status_code, 200)
-        job_id = j_res.json()["job_id"]
+        # Cannot queue CV execution before Input Analysis runs
+        pre_res = client.post(f"/api/matches/{match_id}/process", json=job_payload)
+        self.assertEqual(pre_res.status_code, 400)
 
+        # Running Input Analysis on invalid fake MP4 bytes yields BLOCKED state
+        ana_res = client.post(f"/api/matches/{match_id}/input-analysis", json={"sync": True})
+        self.assertEqual(ana_res.status_code, 200)
+        self.assertEqual(ana_res.json()["analysis"]["readiness"]["state"], "BLOCKED")
+
+        # BLOCKED match must still be rejected by POST /process
+        j_res = client.post(f"/api/matches/{match_id}/process", json=job_payload)
+        self.assertEqual(j_res.status_code, 400)
+
+        # Input Analysis creates 1 pre-processing job record
         jobs_list = client.get(f"/api/matches/{match_id}/jobs").json()
         self.assertEqual(len(jobs_list), 1)
-        self.assertEqual(jobs_list[0]["job_id"], job_id)
-        self.assertEqual(jobs_list[0]["status"], "queued")
-        self.assertIn("Queued", jobs_list[0]["current_stage"])
+        self.assertEqual(jobs_list[0]["pipeline_id"], "input_analysis")
+        self.assertEqual(jobs_list[0]["status"], "completed")
+
+        job_id = jobs_list[0]["job_id"]
+        events = client.get(f"/api/matches/{match_id}/jobs/{job_id}/events")
+        self.assertEqual(events.status_code, 200)
+        self.assertGreaterEqual(len(events.json()), 1)
+
+        # Analysis still honestly unavailable (404) since no CV job has executed
+        an_res = client.get(f"/api/matches/{match_id}/analysis")
+        self.assertEqual(an_res.status_code, 404)
 
         # 8. Human Review Submission
         rev_payload = {
             "track_id": 101,
             "action": "confirm",
-            "assigned_player_id": "P_101",
+            "candidate_id": "P_101",
             "assigned_player_name": "Marcus Test",
             "confidence": 0.96,
             "notes": "Verified against Jersey Front reference photo",
@@ -126,14 +189,20 @@ class TestApiIntegration(unittest.TestCase):
         self.assertEqual(len(v_refs), 1)
         self.assertEqual(v_refs[0]["assigned_player_name"], "Marcus Test")
 
-        # 9. Clean up test match & assets
+        # 9. Path traversal protection on /media
+        trav = client.get("/api/media/../../.env")
+        self.assertIn(trav.status_code, (400, 403, 404))
+
+        # 10. Reference delete & match archival to .trash
         del_img = client.delete(f"/api/reference-images/{img_id}")
         self.assertEqual(del_img.status_code, 200)
+        self.assertIsNotNone(del_img.json()["archived_to"])
 
         del_match = client.delete(f"/api/matches/{match_id}")
         self.assertEqual(del_match.status_code, 200)
+        self.assertIsNotNone(del_match.json()["archived_to"])
 
-        # Verify 404 after deletion
+        # Verify 404 after archival
         self.assertEqual(client.get(f"/api/matches/{match_id}").status_code, 404)
 
 
