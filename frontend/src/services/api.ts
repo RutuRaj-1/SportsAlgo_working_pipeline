@@ -23,7 +23,7 @@ import type {
   MatchPlayerAnalytics,
 } from '@/types'
 
-const BASE_URL = import.meta.env.VITE_API_URL || '/api'
+const BASE_URL = import.meta.env?.VITE_API_URL || '/api'
 
 export class ApiError extends Error {
   status: number
@@ -451,11 +451,21 @@ function normalizeTracklet(t: any, matchId: string): Tracklet {
 
 export async function fetchTracklets(
   matchId: string,
-  filters?: { review_status?: string; team?: string; job_id?: string }
+  filters?: {
+    lifecycle_state?: string
+    review_status?: string
+    team?: string
+    job_id?: string
+    limit?: number
+    offset?: number
+  }
 ): Promise<{
   tracklets: Tracklet[]
   total: number
-  initialized?: boolean
+  limit: number
+  offset: number
+  initialized: boolean
+  lineage_available?: boolean
   job_id?: string | null
   staleness?: { exists: boolean; is_stale: boolean; stale_reasons: string[] }
   audit_history?: ReviewAuditEvent[]
@@ -464,11 +474,20 @@ export async function fetchTracklets(
   if (filters?.job_id) {
     params.append('job_id', filters.job_id)
   }
-  if (filters?.review_status && filters.review_status !== 'All' && filters.review_status !== 'ALL') {
+  if (filters?.lifecycle_state && filters.lifecycle_state !== 'all' && filters.lifecycle_state !== 'All' && filters.lifecycle_state !== 'ALL') {
+    params.append('lifecycle_state', filters.lifecycle_state)
+  }
+  if (filters?.review_status && filters.review_status !== 'all' && filters.review_status !== 'All' && filters.review_status !== 'ALL') {
     params.append('review_status', filters.review_status)
   }
-  if (filters?.team && filters.team !== 'All' && filters.team !== 'ALL') {
+  if (filters?.team && filters.team !== 'all' && filters.team !== 'All' && filters.team !== 'ALL') {
     params.append('team', filters.team)
+  }
+  if (typeof filters?.limit === 'number') {
+    params.append('limit', String(filters.limit))
+  }
+  if (typeof filters?.offset === 'number') {
+    params.append('offset', String(filters.offset))
   }
 
   const qs = params.toString() ? `?${params.toString()}` : ''
@@ -478,7 +497,10 @@ export async function fetchTracklets(
   return {
     tracklets,
     total: typeof data?.total === 'number' ? data.total : tracklets.length,
+    limit: typeof data?.limit === 'number' ? data.limit : (filters?.limit ?? 50),
+    offset: typeof data?.offset === 'number' ? data.offset : (filters?.offset ?? 0),
     initialized: Boolean(data?.initialized),
+    lineage_available: Boolean(data?.lineage_available),
     job_id: data?.job_id ?? null,
     staleness: data?.staleness,
     audit_history: Array.isArray(data?.audit_history) ? data.audit_history : [],
@@ -510,11 +532,14 @@ export async function submitIdentityReview(
     body: JSON.stringify({
       track_id: payload.track_id,
       action: payload.action,
+      job_id: payload.job_id,
       candidate_id: payload.candidate_id,
+      assigned_player_id: payload.assigned_player_id,
       assigned_player_name: payload.assigned_player_name,
       confidence: payload.confidence ?? 1.0,
       notes: payload.notes,
       reviewer: payload.reviewer || 'Analyst',
+      acknowledge_overlap: Boolean(payload.acknowledge_overlap),
     }),
   })
 }
@@ -653,12 +678,21 @@ export async function archivePlayer(matchId: string, playerId: string) {
 
 export async function generateMatchIdentity(
   matchId: string,
-  payload?: { job_id?: string; extract_crops?: boolean; max_crops_per_track?: number }
+  payload?: {
+    job_id?: string
+    extract_crops?: boolean
+    max_crops_per_track?: number
+    min_appearance_similarity?: number
+  }
 ): Promise<any> {
   return request(`/matches/${matchId}/identity/generate`, {
     method: 'POST',
     body: JSON.stringify(payload || {}),
   })
+}
+
+export async function fetchJobLineage(matchId: string, jobId: string): Promise<any> {
+  return request<any>(`/matches/${matchId}/jobs/${jobId}/lineage`)
 }
 
 export async function fetchReviewHistory(matchId: string, jobId?: string): Promise<ReviewAuditEvent[]> {

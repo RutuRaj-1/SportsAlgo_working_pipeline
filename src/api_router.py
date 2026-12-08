@@ -1138,10 +1138,26 @@ def get_match_analysis(match_id: str):
         else (round(valid_embeddings / max(total_detections, 1) * 100, 2) if total_detections > 0 else 0.0)
     )
 
+    completed_job_out_dir = (
+        store.get_job_output_dir(match_id, completed_job["job_id"])
+        if completed_job
+        else None
+    )
+    identity_initialized = bool(
+        completed_job_out_dir is not None
+        and (completed_job_out_dir / "identity" / "tracklets_index.json").is_file()
+    )
+    lineage_available = False
+    if completed_job_out_dir is not None:
+        from src.exp_det_track.postprocess.lineage import load_job_lineage
+        lineage_available = bool(load_job_lineage(completed_job_out_dir).get("lineage_available", False))
+
     return {
         "match_id": match_id,
         "job_id": completed_job["job_id"] if completed_job else None,
         "pipeline_used": completed_job["pipeline_name"] if completed_job else "SportsAlgo CV Pipeline",
+        "identity_initialized": identity_initialized,
+        "lineage_available": lineage_available,
         "total_detections": total_detections,
         "total_frames": match_data.get("video_frames") or 0,
         "fps": fps_val,
@@ -1174,9 +1190,10 @@ def list_match_tracklets(
     match_id: str,
     job_id: Optional[str] = Query(None),
     team: Optional[str] = Query(None),
+    lifecycle_state: Optional[str] = Query(None),
     review_status: Optional[str] = Query(None),
-    limit: int = 50,
-    offset: int = 0,
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
 ):
     from src.identity import list_enriched_tracklets_for_job, resolve_latest_cv_job
 
@@ -1199,26 +1216,50 @@ def list_match_tracklets(
             filtered = []
             for t in items:
                 t_team = t.get("confirmed_team_name") or t.get("candidate_team")
-                if team and team not in {"ALL", "All"} and t_team != team:
+                if team and team not in {"ALL", "All", "all"} and t_team != team:
                     continue
-                if (
-                    review_status
-                    and review_status not in {"ALL", "All", "all"}
-                    and t.get("lifecycle_state") != review_status
-                    and t.get("human_review_status") != review_status
-                ):
-                    continue
+                if lifecycle_state and lifecycle_state not in {"ALL", "All", "all"}:
+                    if t.get("lifecycle_state") != lifecycle_state:
+                        continue
+                if review_status and review_status not in {"ALL", "All", "all"}:
+                    hr = t.get("human_review_status")
+                    lc = t.get("lifecycle_state")
+                    # Support exact action match, lifecycle fallback, or mark_unknown<->unresolved alias
+                    alias_ok = (
+                        (review_status in {"mark_unknown", "unresolved"} and hr in {"mark_unknown", "unresolved"})
+                        or (hr == review_status)
+                        or (lc == review_status)
+                    )
+                    if not alias_ok:
+                        continue
                 filtered.append(t)
             return {
                 "match_id": match_id,
                 "job_id": target_job_id,
                 "initialized": True,
+                "lineage_available": bool(enriched.get("lineage_available", False)),
                 "staleness": enriched.get("staleness"),
                 "manifest": enriched.get("manifest"),
                 "audit_history": enriched.get("audit_history", []),
                 "total": len(filtered),
+                "limit": limit,
+                "offset": offset,
                 "tracklets": filtered[offset : offset + limit],
             }
+        # CV job exists cleanly, but identity artifacts have not been generated yet
+        return {
+            "match_id": match_id,
+            "job_id": target_job_id,
+            "initialized": False,
+            "lineage_available": bool(enriched.get("lineage_available", False)),
+            "staleness": None,
+            "manifest": None,
+            "audit_history": [],
+            "total": 0,
+            "limit": limit,
+            "offset": offset,
+            "tracklets": [],
+        }
 
     reviews_map = {r["track_id"]: r for r in reviews}
     tracks_jsonl, _ = _locate_match_outputs(match_id)
@@ -1243,7 +1284,7 @@ def list_match_tracklets(
 
     filtered = []
     for t in tracklets:
-        if team and team not in {"ALL", "All"} and t.get("candidate_team") != team and t.get("team_candidate") != team:
+        if team and team not in {"ALL", "All", "all"} and t.get("candidate_team") != team and t.get("team_candidate") != team:
             continue
         if review_status and review_status not in {"ALL", "All", "all"} and t.get("review_status") != review_status:
             continue
@@ -1253,13 +1294,43 @@ def list_match_tracklets(
         "match_id": match_id,
         "job_id": target_job_id,
         "initialized": False,
+        "lineage_available": False,
+        "staleness": None,
+        "manifest": None,
+        "audit_history": [],
         "total": len(filtered),
+        "limit": limit,
+        "offset": offset,
         "tracklets": filtered[offset : offset + limit],
     }
 
 
 @router.get("/matches/{match_id}/tracklets/{track_id}")
 def get_tracklet_detail(match_id: str, track_id: int, job_id: Optional[str] = Query(None)):
+    from src.identity import list_enriched_tracklets_for_job, resolve_latest_cv_job
+
+    store = get_local_store()
+    try:
+        store.get_match(match_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+    target_job_id = job_id
+    if not target_job_id:
+        latest_cv = resolve_latest_cv_job(match_id, store=store)
+        target_job_id = latest_cv["job_id"] if latest_cv else None
+
+    if target_job_id:
+        enriched = list_enriched_tracklets_for_job(match_id, target_job_id, store=store)
+        if enriched.get("initialized"):
+            item = next((t for t in enriched.get("tracklets", []) if t.get("track_id") == track_id), None)
+            if not item:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Tracklet #{track_id} not found in match {match_id} job {target_job_id}",
+                )
+            return item
+
     tracks_resp = list_match_tracklets(match_id, job_id=job_id, limit=500)
     item = next((t for t in tracks_resp["tracklets"] if t.get("track_id") == track_id), None)
     if not item:
@@ -1268,6 +1339,23 @@ def get_tracklet_detail(match_id: str, track_id: int, job_id: Optional[str] = Qu
             detail=f"Tracklet #{track_id} not found in match {match_id}",
         )
     return item
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/lineage")
+def get_job_lineage(match_id: str, job_id: str):
+    from src.exp_det_track.postprocess.lineage import load_job_lineage
+
+    store = get_local_store()
+    try:
+        store.get_job(job_id, match_id=match_id)
+        out_dir = store.get_job_output_dir(match_id, job_id)
+        return {
+            "match_id": match_id,
+            "job_id": job_id,
+            **load_job_lineage(out_dir),
+        }
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
 
 
 # ---------------------------------------------------------------------------

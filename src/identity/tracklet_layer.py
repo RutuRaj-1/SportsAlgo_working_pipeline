@@ -134,6 +134,7 @@ def build_tracklet_representations(
         valid_embs: List[np.ndarray] = []
         valid_vis: List[np.ndarray] = []
         skip_reasons: Dict[str, int] = {}
+        genuine_det_refs: List[Dict[str, int]] = []
         matched_s2b_rows = 0
 
         for r in grp_sorted.itertuples(index=False):
@@ -142,6 +143,7 @@ def build_tracklet_representations(
             if bool(r.is_synthetic) or src_idx < 0:
                 skip_reasons["synthetic_or_no_det"] = skip_reasons.get("synthetic_or_no_det", 0) + 1
                 continue
+            genuine_det_refs.append({"frame_id": f_idx, "det_idx": src_idx})
             key = (f_idx, src_idx)
             ea = emb_by_key.get(key)
             if ea is not None:
@@ -174,12 +176,19 @@ def build_tracklet_representations(
             agg_visibilities[f"{trk_id}_vis"] = vis_agg
             mean_vis_parts = [round(float(v), 4) for v in vis_agg.tolist()]
 
+        sample_det_refs: List[Dict[str, int]] = []
+        if genuine_det_refs:
+            idxs = sorted({0, len(genuine_det_refs) // 2, len(genuine_det_refs) - 1})
+            sample_det_refs = [genuine_det_refs[i] for i in idxs]
+
         summary = {
             "schema_version": TRACKLET_SCHEMA_VERSION,
             "match_id": match_id,
             "job_id": job_id,
             "tracklet_id": trk_id,
             "original_track_id": orig_tid_int,
+            "source_stage": "stage_9",
+            "sample_detection_refs": sample_det_refs,
             "first_frame": first_f,
             "last_frame": last_f,
             "first_timestamp_s": first_s,

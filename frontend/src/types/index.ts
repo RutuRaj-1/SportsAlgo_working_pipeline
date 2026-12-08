@@ -307,12 +307,32 @@ export interface HumanReviewSubmitPayload {
   acknowledge_overlap?: boolean
 }
 
+export interface TrackletLineageSummary {
+  lineage_available: boolean
+  stage_6_method?: string | null
+  stage_5_track_ids: number[]
+  stage_3_forward_ids: number[]
+  stage_4_backward_ids: number[]
+  stage_5_methods: string[]
+}
+
+export interface TrackletRef {
+  job_id: string
+  tracklet_id: string
+  source_stage: string
+  source_track_id: number
+  lineage?: TrackletLineageSummary
+}
+
 export interface Tracklet {
   tracklet_id?: string
   track_id: number
   original_track_id?: number
   match_id: string
   job_id?: string
+  tracklet_ref?: TrackletRef
+  canonical_player_id?: string | null
+  lineage?: TrackletLineageSummary
   start_frame: number
   end_frame: number
   first_timestamp_s?: number | null
@@ -353,6 +373,8 @@ export interface AnalysisSummary {
   match_id: string
   job_id?: string | null
   pipeline_used: string
+  identity_initialized?: boolean
+  lineage_available?: boolean
   total_detections: number
   total_frames: number
   video_resolution?: string

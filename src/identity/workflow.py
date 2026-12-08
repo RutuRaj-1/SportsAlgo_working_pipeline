@@ -6,9 +6,11 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from src.exp_det_track.postprocess.lineage import load_job_lineage
 from src.pipeline.model_registry import compute_sha256
 from src.storage.local_store import LocalStorageService, StorageNotFoundError, _utc_now, get_local_store
 from .candidate_ranker import generate_candidates_for_job, inspect_calibrator_safety
+from .contracts import build_tracklet_contract
 from .human_review import (
     IdentityDecisionState,
     get_job_decision_state_map,
@@ -193,8 +195,19 @@ def list_enriched_tracklets_for_job(
     out_dir = st.get_job_output_dir(match_id, job_id)
     identity_dir = out_dir / "identity"
     idx_path = identity_dir / "tracklets_index.json"
+    lineage_bundle = load_job_lineage(out_dir)
+    lineage_available = bool(lineage_bundle.get("lineage_available", False))
+    lineage_tracks = lineage_bundle.get("tracks", {}) if lineage_available else {}
+
     if not idx_path.is_file():
-        return {"match_id": match_id, "job_id": job_id, "initialized": False, "tracklets": [], "total": 0}
+        return {
+            "match_id": match_id,
+            "job_id": job_id,
+            "initialized": False,
+            "lineage_available": lineage_available,
+            "tracklets": [],
+            "total": 0,
+        }
 
     idx_data = json.loads(idx_path.read_text(encoding="utf-8"))
     dec_by_trk = get_job_decision_state_map(match_id, job_id, store=st)
@@ -275,14 +288,37 @@ def list_enriched_tracklets_for_job(
             else "none"
         )
 
-        # Compatibility fields for existing frontend components + rich Prompt 06 fields
+        orig_tid_int = int(trk["original_track_id"])
+        lin_info = lineage_tracks.get(orig_tid_int) if lineage_available else None
+        contract = build_tracklet_contract(
+            match_id=match_id,
+            job_id=job_id,
+            tracklet_id=trk_id,
+            original_track_id=orig_tid_int,
+            lifecycle_state=lifecycle_state,
+            assigned_player_id=assigned_pid,
+            assigned_team_id=assigned_team.team_id if assigned_team else (assigned_plr.team_id if assigned_plr else None),
+            human_review_action=(dec or {}).get("action"),
+            rejected_candidate_ids=list(rejected_cids),
+            lineage_info=lin_info,
+            decision_id=(dec or {}).get("decision_id"),
+            reviewed_at=(dec or {}).get("timestamp"),
+            genuine_detection_count=int(trk.get("genuine_observation_count", 0)),
+            sample_detection_refs=trk.get("sample_detection_refs"),
+        )
+
+        # Compatibility fields for existing frontend components + rich Prompt 02/06 contracts
         enriched.append(
             {
                 "tracklet_id": trk_id,
-                "track_id": trk["original_track_id"],
-                "original_track_id": trk["original_track_id"],
+                "track_id": orig_tid_int,
+                "original_track_id": orig_tid_int,
                 "match_id": match_id,
                 "job_id": job_id,
+                "tracklet_ref": contract.tracklet_ref.model_dump(mode="json"),
+                "canonical_player_id": contract.canonical_player_id,
+                "identity_contract": contract.model_dump(mode="json"),
+                "lineage": contract.tracklet_ref.lineage.model_dump(mode="json"),
                 "start_frame": trk["first_frame"],
                 "end_frame": trk["last_frame"],
                 "first_timestamp_s": trk["first_timestamp_s"],
@@ -328,6 +364,7 @@ def list_enriched_tracklets_for_job(
         "match_id": match_id,
         "job_id": job_id,
         "initialized": True,
+        "lineage_available": lineage_available,
         "staleness": staleness,
         "manifest": man,
         "total": len(enriched),

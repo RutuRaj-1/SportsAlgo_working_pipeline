@@ -3,20 +3,38 @@ import React, { useEffect, useMemo, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import {
   Activity,
+  AlertTriangle,
   BarChart3,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Eye,
   Film,
   Info,
   Layers,
   Loader2,
+  RefreshCw,
   Search,
   ShieldCheck,
   UserCheck,
 } from 'lucide-react'
-import { fetchAnalysisSummary, fetchMatch, fetchPlayerAnalytics, fetchTracklets } from '../services/api'
+import {
+  fetchAnalysisSummary,
+  fetchMatch,
+  fetchPlayerAnalytics,
+  fetchTracklets,
+  generateMatchIdentity,
+} from '../services/api'
 import { useMatchStore } from '../store/useMatchStore'
 import { StatusBadge } from '../components/ui/StatusBadge'
+import {
+  computePagination,
+  DEFAULT_TRACKLET_PAGE_SIZE,
+  filterTrackletsLocally,
+  LIFECYCLE_STATE_OPTIONS,
+  resolveWorkspaceTrackletViewState,
+  REVIEW_ACTION_FILTER_OPTIONS,
+} from '../lib/trackletState'
 import { cn } from '../lib/utils'
 import type { AnalysisSummary, Match, MatchPlayerAnalytics, Tracklet } from '../types'
 
@@ -29,63 +47,165 @@ export const AnalysisWorkspacePage: React.FC = () => {
   const [summary, setSummary] = useState<AnalysisSummary | null>(null)
   const [playerAnalytics, setPlayerAnalytics] = useState<MatchPlayerAnalytics | null>(null)
   const [tracklets, setTracklets] = useState<Tracklet[]>([])
+  const [trackletsTotal, setTrackletsTotal] = useState(0)
+  const [pageOffset, setPageOffset] = useState(0)
+  const [initialized, setInitialized] = useState(false)
+  const [lineageAvailable, setLineageAvailable] = useState(false)
+  const [activeJobId, setActiveJobId] = useState<string | null>(null)
   const [selectedTrack, setSelectedTrack] = useState<Tracklet | null>(null)
   const [searchQuery, setSearchQuery] = useState('')
-  const [statusFilter, setStatusFilter] = useState<string>('all')
+  const [lifecycleFilter, setLifecycleFilter] = useState<string>('all')
+  const [reviewFilter, setReviewFilter] = useState<string>('all')
 
   const [loading, setLoading] = useState(true)
+  const [trackletsLoading, setTrackletsLoading] = useState(false)
+  const [generatingIdentity, setGeneratingIdentity] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [trackletsError, setTrackletsError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
 
-  useEffect(() => {
-    const load = async () => {
-      if (!matchId) {
-        setLoading(false)
-        return
-      }
+  const loadWorkspace = async (opts?: { offset?: number; lifecycle?: string; review?: string; silent?: boolean }) => {
+    if (!matchId) {
+      setLoading(false)
+      return
+    }
+    const targetOffset = opts?.offset ?? pageOffset
+    const targetLifecycle = opts?.lifecycle ?? lifecycleFilter
+    const targetReview = opts?.review ?? reviewFilter
+    try {
+      if (!opts?.silent) setLoading(true)
+      setError(null)
+      const [matchRes, summaryRes, playerRes] = await Promise.all([
+        fetchMatch(matchId),
+        fetchAnalysisSummary(matchId),
+        fetchPlayerAnalytics(matchId).catch(() => null),
+      ])
+      setMatch(matchRes)
+      setActiveMatch(matchRes)
+      setSummary(summaryRes)
+      setPlayerAnalytics(playerRes)
+
       try {
-        setLoading(true)
-        setError(null)
-        const [matchRes, summaryRes, trackletsRes, playerRes] = await Promise.all([
-          fetchMatch(matchId),
-          fetchAnalysisSummary(matchId),
-          fetchTracklets(matchId).catch(() => ({ tracklets: [], total: 0 })),
-          fetchPlayerAnalytics(matchId).catch(() => null),
-        ])
-        setMatch(matchRes)
-        setActiveMatch(matchRes)
-        setSummary(summaryRes)
-        setPlayerAnalytics(playerRes)
+        setTrackletsLoading(true)
+        setTrackletsError(null)
+        const trackletsRes = await fetchTracklets(matchId, {
+          job_id: summaryRes?.job_id ?? undefined,
+          lifecycle_state: targetLifecycle,
+          review_status: targetReview,
+          limit: DEFAULT_TRACKLET_PAGE_SIZE,
+          offset: targetOffset,
+        })
         const list = trackletsRes.tracklets || []
         setTracklets(list)
-        setSelectedTrack(list[0] || null)
-      } catch (err: any) {
-        setError(err?.message || 'Failed to inspect match analysis state.')
+        setTrackletsTotal(trackletsRes.total ?? list.length)
+        setInitialized(Boolean(trackletsRes.initialized))
+        setLineageAvailable(Boolean(trackletsRes.lineage_available))
+        setActiveJobId(trackletsRes.job_id ?? summaryRes?.job_id ?? null)
+        setSelectedTrack((prev) => {
+          if (prev && list.some((item) => item.track_id === prev.track_id)) {
+            return list.find((item) => item.track_id === prev.track_id) || list[0] || null
+          }
+          return list[0] || null
+        })
+      } catch (tErr: any) {
+        setTracklets([])
+        setTrackletsTotal(0)
+        setTrackletsError(tErr?.message || 'Failed to load tracklet records from backend.')
       } finally {
-        setLoading(false)
+        setTrackletsLoading(false)
       }
+    } catch (err: any) {
+      setError(err?.message || 'Failed to inspect match analysis state.')
+    } finally {
+      setLoading(false)
     }
-    load()
+  }
+
+  useEffect(() => {
+    setPageOffset(0)
+    loadWorkspace({ offset: 0 })
   }, [matchId])
 
-  const filteredTracklets = useMemo(() => {
-    return tracklets.filter((t) => {
-      if (statusFilter !== 'all' && t.human_review_status !== statusFilter) return false
-      if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase()
-        const hay = [
-          String(t.track_id),
-          t.candidate_team || '',
-          t.confirmed_player_name || '',
-          t.detected_jersey_number || '',
-          t.human_review_status,
-        ]
-          .join(' ')
-          .toLowerCase()
-        if (!hay.includes(q)) return false
-      }
-      return true
-    })
-  }, [tracklets, statusFilter, searchQuery])
+  const loadTrackletPage = async (nextOffset: number, nextLifecycle = lifecycleFilter, nextReview = reviewFilter) => {
+    if (!matchId) return
+    try {
+      setTrackletsLoading(true)
+      setTrackletsError(null)
+      const trackletsRes = await fetchTracklets(matchId, {
+        job_id: activeJobId ?? summary?.job_id ?? undefined,
+        lifecycle_state: nextLifecycle,
+        review_status: nextReview,
+        limit: DEFAULT_TRACKLET_PAGE_SIZE,
+        offset: nextOffset,
+      })
+      const list = trackletsRes.tracklets || []
+      setPageOffset(nextOffset)
+      setTracklets(list)
+      setTrackletsTotal(trackletsRes.total ?? list.length)
+      setInitialized(Boolean(trackletsRes.initialized))
+      setLineageAvailable(Boolean(trackletsRes.lineage_available))
+      setActiveJobId(trackletsRes.job_id ?? summary?.job_id ?? null)
+      setSelectedTrack(list[0] || null)
+    } catch (tErr: any) {
+      setTrackletsError(tErr?.message || 'Failed to fetch paginated tracklets.')
+    } finally {
+      setTrackletsLoading(false)
+    }
+  }
+
+  const handleGenerateIdentity = async () => {
+    if (!matchId) return
+    const targetJobId = activeJobId || summary?.job_id || undefined
+    try {
+      setGeneratingIdentity(true)
+      setTrackletsError(null)
+      setNotice(null)
+      const res = await generateMatchIdentity(matchId, {
+        job_id: targetJobId,
+        extract_crops: true,
+      })
+      const counts = res.manifest?.counts || {}
+      setNotice(
+        `Generated ${counts.tracklets ?? 0} tracklets, ${counts.crops_extracted ?? 0} crops, ` +
+          `${counts.valid_reference_features ?? 0} Swin6 reference feature(s), and proposals for ` +
+          `${counts.tracklets_with_candidates ?? 0} tracklet(s).`
+      )
+      setPageOffset(0)
+      await loadWorkspace({ offset: 0, silent: true })
+    } catch (err: any) {
+      setTrackletsError(err?.message || 'Failed to generate identity evidence for this CV job.')
+    } finally {
+      setGeneratingIdentity(false)
+    }
+  }
+
+  const filteredTracklets = useMemo(
+    () =>
+      filterTrackletsLocally(tracklets, {
+        searchQuery,
+        lifecycleFilter,
+        reviewFilter,
+      }),
+    [tracklets, searchQuery, lifecycleFilter, reviewFilter]
+  )
+
+  const pagination = useMemo(
+    () => computePagination(trackletsTotal, DEFAULT_TRACKLET_PAGE_SIZE, pageOffset),
+    [trackletsTotal, pageOffset]
+  )
+
+  const trackletViewState = useMemo(
+    () =>
+      resolveWorkspaceTrackletViewState({
+        loading,
+        summaryError: error,
+        trackletsError,
+        summary,
+        initialized,
+        filteredCount: filteredTracklets.length,
+      }),
+    [loading, error, trackletsError, summary, initialized, filteredTracklets.length]
+  )
 
   if (!matchId) {
     return (
@@ -152,8 +272,21 @@ export const AnalysisWorkspacePage: React.FC = () => {
       </div>
 
       {error && (
-        <div className="bg-rose-500/10 border border-rose-500/30 text-rose-300 text-sm px-4 py-3 rounded-lg">
-          {error}
+        <div className="bg-rose-500/10 border border-rose-500/30 text-rose-300 text-sm px-4 py-3 rounded-lg flex items-center justify-between gap-3">
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={() => loadWorkspace({ offset: pageOffset })}
+            className="px-3 py-1 rounded bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 text-xs font-semibold"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+      {notice && (
+        <div className="bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-sm px-4 py-3 rounded-lg flex items-center gap-2">
+          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          <span>{notice}</span>
         </div>
       )}
 
@@ -438,173 +571,352 @@ export const AnalysisWorkspacePage: React.FC = () => {
           )}
 
           {/* Tracklets Table + Detail Inspector */}
-          <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
-            <div className="xl:col-span-2 bg-slate-900/60 border border-slate-800 rounded-xl overflow-hidden flex flex-col">
-              <div className="p-4 border-b border-slate-800 flex flex-col sm:flex-row gap-3 justify-between">
-                <div className="relative flex-1">
-                  <Search className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Filter track ID, team, or confirmed player..."
-                    className="w-full pl-9 pr-3 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-100 placeholder:text-slate-500"
-                  />
+          {trackletViewState === 'identity_uninitialized' ? (
+            <div className="bg-slate-900/60 border border-amber-500/30 rounded-xl p-6 space-y-4">
+              <div className="flex flex-col md:flex-row md:items-start md:justify-between gap-4">
+                <div className="flex items-start gap-3">
+                  <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-400 shrink-0">
+                    <AlertTriangle className="w-5 h-5" />
+                  </div>
+                  <div className="space-y-1.5">
+                    <h2 className="text-base font-semibold text-white">
+                      Tracking Output Available — Identity Evidence Not Generated Yet
+                    </h2>
+                    <p className="text-xs text-slate-300 leading-relaxed max-w-3xl">
+                      Stage 9 tracking finished cleanly with{' '}
+                      <strong className="text-white tabular-nums">{summary.persistent_tracks_count.toLocaleString()}</strong>{' '}
+                      track IDs (Match <span className="font-mono text-slate-200">{matchId}</span>, Job{' '}
+                      <span className="font-mono text-slate-200">{activeJobId || summary.job_id || 'latest'}</span>), but tracklet
+                      crops, Swin6 reference features, and identity proposals (
+                      <span className="font-mono">identity/tracklets_index.json</span>) have not been generated yet.
+                    </p>
+                  </div>
                 </div>
-                <select
-                  value={statusFilter}
-                  onChange={(e) => setStatusFilter(e.target.value)}
-                  className="px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-100"
+                <button
+                  type="button"
+                  disabled={generatingIdentity}
+                  onClick={handleGenerateIdentity}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-semibold text-xs shrink-0 disabled:opacity-50"
                 >
-                  <option value="all">All Review States</option>
-                  <option value="pending">Pending</option>
-                  <option value="confirm">Confirmed</option>
-                  <option value="manual_assign">Manual Assigned</option>
-                  <option value="reject">Rejected</option>
-                  <option value="unresolved">Unresolved</option>
-                </select>
+                  {generatingIdentity ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
+                  {generatingIdentity ? 'Generating Identity Evidence...' : 'Generate Tracklet Crops & Candidates'}
+                </button>
               </div>
-
-              {filteredTracklets.length === 0 ? (
-                <div className="p-10 text-center text-sm text-slate-400">
-                  No tracklets available matching current filters.
+              {trackletsError && (
+                <div className="bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs px-3 py-2 rounded-lg">
+                  {trackletsError}
                 </div>
-              ) : (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs">
-                    <thead className="bg-slate-950 text-slate-400 border-b border-slate-800">
-                      <tr>
-                        <th className="py-2.5 px-3">Track</th>
-                        <th className="py-2.5 px-3">Frames</th>
-                        <th className="py-2.5 px-3">Duration</th>
-                        <th className="py-2.5 px-3">Candidate Team</th>
-                        <th className="py-2.5 px-3">Review Status</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-800/70">
-                      {filteredTracklets.map((t) => (
-                        <tr
-                          key={t.track_id}
-                          onClick={() => setSelectedTrack(t)}
-                          className={cn(
-                            'cursor-pointer transition-colors',
-                            selectedTrack?.track_id === t.track_id
-                              ? 'bg-emerald-500/10'
-                              : 'hover:bg-slate-950/60'
-                          )}
-                        >
-                          <td className="py-2.5 px-3 font-semibold text-white tabular-nums">
-                            #{t.track_id}
-                          </td>
-                          <td className="py-2.5 px-3 text-slate-300 tabular-nums">
-                            {t.start_frame}–{t.end_frame}
-                          </td>
-                          <td className="py-2.5 px-3 text-slate-300 tabular-nums">
-                            {t.duration_seconds.toFixed(1)}s
-                          </td>
-                          <td className="py-2.5 px-3 text-slate-300">
-                            {t.candidate_team || 'Unassigned'}
-                          </td>
-                          <td className="py-2.5 px-3">
-                            <StatusBadge status={t.human_review_status} />
-                          </td>
-                        </tr>
+              )}
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
+              <div className="xl:col-span-2 bg-slate-900/60 border border-slate-800 rounded-xl overflow-hidden flex flex-col">
+                <div className="p-4 border-b border-slate-800 flex flex-col lg:flex-row gap-3 justify-between">
+                  <div className="relative flex-1">
+                    <Search className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      placeholder="Filter current page by track ID, team, or player..."
+                      className="w-full pl-9 pr-3 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-100 placeholder:text-slate-500"
+                    />
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <select
+                      aria-label="Filter by Lifecycle State"
+                      value={lifecycleFilter}
+                      onChange={(e) => {
+                        const val = e.target.value
+                        setLifecycleFilter(val)
+                        loadTrackletPage(0, val, reviewFilter)
+                      }}
+                      className="px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-100"
+                    >
+                      {LIFECYCLE_STATE_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
                       ))}
-                    </tbody>
-                  </table>
+                    </select>
+                    <select
+                      aria-label="Filter by Review Action"
+                      value={reviewFilter}
+                      onChange={(e) => {
+                        const val = e.target.value
+                        setReviewFilter(val)
+                        loadTrackletPage(0, lifecycleFilter, val)
+                      }}
+                      className="px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-100"
+                    >
+                      {REVIEW_ACTION_FILTER_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                 </div>
-              )}
-            </div>
 
-            {/* Selected Track Inspector */}
-            <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-5 space-y-4">
-              <div className="flex items-center gap-2 text-sm font-semibold text-white">
-                <Eye className="w-4 h-4 text-emerald-400" />
-                Tracklet Evidence Inspector
+                {trackletsError ? (
+                  <div className="p-8 text-center space-y-3">
+                    <div className="text-sm font-medium text-rose-300">Failed to load tracklets</div>
+                    <p className="text-xs text-slate-400">{trackletsError}</p>
+                    <button
+                      type="button"
+                      onClick={() => loadTrackletPage(pageOffset)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-white"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      Retry Loading Tracklets
+                    </button>
+                  </div>
+                ) : trackletsLoading ? (
+                  <div className="p-10 flex items-center justify-center gap-2 text-xs text-slate-400">
+                    <Loader2 className="w-4 h-4 animate-spin text-emerald-400" />
+                    Loading tracklets...
+                  </div>
+                ) : filteredTracklets.length === 0 ? (
+                  <div className="p-10 text-center text-sm text-slate-400">
+                    {trackletsTotal === 0
+                      ? 'No initialized tracklets match the selected lifecycle or review filter.'
+                      : 'No tracklets on this page match your text search filter.'}
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-slate-950 text-slate-400 border-b border-slate-800">
+                        <tr>
+                          <th className="py-2.5 px-3">Track</th>
+                          <th className="py-2.5 px-3">Frames</th>
+                          <th className="py-2.5 px-3">Duration</th>
+                          <th className="py-2.5 px-3">Embedding Gate</th>
+                          <th className="py-2.5 px-3">Lifecycle</th>
+                          <th className="py-2.5 px-3">Review</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/70">
+                        {filteredTracklets.map((t) => (
+                          <tr
+                            key={t.track_id}
+                            onClick={() => setSelectedTrack(t)}
+                            className={cn(
+                              'cursor-pointer transition-colors',
+                              selectedTrack?.track_id === t.track_id
+                                ? 'bg-emerald-500/10'
+                                : 'hover:bg-slate-950/60'
+                            )}
+                          >
+                            <td className="py-2.5 px-3 font-semibold text-white tabular-nums">
+                              #{t.track_id}
+                            </td>
+                            <td className="py-2.5 px-3 text-slate-300 tabular-nums">
+                              {t.start_frame}–{t.end_frame}
+                            </td>
+                            <td className="py-2.5 px-3 text-slate-300 tabular-nums">
+                              {t.duration_seconds.toFixed(1)}s
+                            </td>
+                            <td className="py-2.5 px-3 text-slate-300">
+                              {t.embedding_quality || t.embedding_status}
+                            </td>
+                            <td className="py-2.5 px-3">
+                              <StatusBadge status={t.lifecycle_state || 'UNREVIEWED'} />
+                            </td>
+                            <td className="py-2.5 px-3">
+                              <StatusBadge status={t.human_review_status} />
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {initialized && trackletsTotal > 0 && (
+                  <div className="px-4 py-3 border-t border-slate-800 bg-slate-950/50 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+                    <span className="tabular-nums">
+                      Showing {pagination.startRecord}–{pagination.endRecord} of {pagination.total} tracklet(s) • Page{' '}
+                      <strong className="text-slate-200">{pagination.currentPage}</strong> of{' '}
+                      <strong className="text-slate-200">{pagination.totalPages}</strong>
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={!pagination.hasPrev || trackletsLoading}
+                        onClick={() => loadTrackletPage(0)}
+                        className="px-2 py-1 rounded border border-slate-800 bg-slate-900 text-slate-200 disabled:opacity-40"
+                      >
+                        First
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!pagination.hasPrev || trackletsLoading}
+                        onClick={() => loadTrackletPage(pagination.prevOffset)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-800 bg-slate-900 text-slate-200 disabled:opacity-40"
+                      >
+                        <ChevronLeft className="w-3.5 h-3.5" />
+                        Prev
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!pagination.hasNext || trackletsLoading}
+                        onClick={() => loadTrackletPage(pagination.nextOffset)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-800 bg-slate-900 text-slate-200 disabled:opacity-40"
+                      >
+                        Next
+                        <ChevronRight className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!pagination.hasNext || trackletsLoading}
+                        onClick={() => loadTrackletPage(pagination.lastPageOffset)}
+                        className="px-2 py-1 rounded border border-slate-800 bg-slate-900 text-slate-200 disabled:opacity-40"
+                      >
+                        Last
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
 
-              {selectedTrack ? (
-                <div className="space-y-4 text-xs">
-                  <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-                    <div>
-                      <div className="text-base font-bold text-white tabular-nums">
-                        Track #{selectedTrack.track_id}
-                      </div>
-                      <div className="text-slate-400 tabular-nums">
-                        {selectedTrack.duration_frames} frames ({selectedTrack.duration_seconds.toFixed(1)}s)
-                      </div>
-                    </div>
-                    <StatusBadge status={selectedTrack.human_review_status} />
+              {/* Selected Track Inspector */}
+              <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-5 space-y-4">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                    <Eye className="w-4 h-4 text-emerald-400" />
+                    Tracklet Evidence Inspector
                   </div>
+                  <span className="text-[11px] text-slate-400">
+                    {lineageAvailable ? 'Lineage verified' : 'Lineage unavailable (legacy run)'}
+                  </span>
+                </div>
 
-                  <div className="grid grid-cols-2 gap-2.5">
-                    <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
-                      <span className="text-slate-500 block">Mean Crop Height</span>
-                      <span className="text-white font-medium tabular-nums">
-                        {selectedTrack.mean_crop_height != null
-                          ? `${selectedTrack.mean_crop_height} px`
-                          : 'Unavailable'}
-                      </span>
-                    </div>
-                    <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
-                      <span className="text-slate-500 block">Embedding Gate</span>
-                      <span className="text-white font-medium">
-                        {selectedTrack.embedding_status || selectedTrack.embedding_quality || 'Unavailable'}
-                      </span>
-                    </div>
-                    <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
-                      <span className="text-slate-500 block">Team Confidence</span>
-                      <span className="text-white font-medium tabular-nums">
-                        {selectedTrack.team_confidence != null
-                          ? `${(selectedTrack.team_confidence * 100).toFixed(0)}%`
-                          : 'Unavailable'}
-                      </span>
-                    </div>
-                    <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
-                      <span className="text-slate-500 block">Confirmed Identity</span>
-                      <span className="text-white font-medium">
-                        {selectedTrack.confirmed_player_name || 'Pending Review'}
-                      </span>
-                    </div>
-                  </div>
-
-                  <div className="space-y-2">
-                    <div className="text-slate-400 font-medium">
-                      Candidate Proposals ({selectedTrack.candidates.length})
-                    </div>
-                    {selectedTrack.candidates.length === 0 ? (
-                      <div className="text-slate-500 bg-slate-950/50 border border-slate-800 rounded-lg p-3">
-                        No automated candidate proposals stored for this tracklet.
-                      </div>
-                    ) : (
-                      selectedTrack.candidates.map((cand) => (
-                        <div
-                          key={cand.player_id}
-                          className="bg-slate-950/70 border border-slate-800 rounded-lg p-3 space-y-1"
-                        >
-                          <div className="flex items-center justify-between">
-                            <span className="font-semibold text-white">{cand.name}</span>
-                            <span className="text-emerald-400 tabular-nums">
-                              {cand.confidence != null
-                                ? `${(cand.confidence * 100).toFixed(0)}%`
-                                : 'Score n/a'}
-                            </span>
-                          </div>
-                          <div className="text-slate-400">
-                            {cand.team} • Evidence: {cand.evidence_type}
-                          </div>
+                {selectedTrack ? (
+                  <div className="space-y-4 text-xs">
+                    <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+                      <div>
+                        <div className="text-base font-bold text-white tabular-nums">
+                          {selectedTrack.tracklet_id || `Track #${selectedTrack.track_id}`}
                         </div>
-                      ))
+                        <div className="text-slate-400 tabular-nums">
+                          Original #{selectedTrack.track_id} • {selectedTrack.duration_frames} frames ({selectedTrack.duration_seconds.toFixed(1)}s)
+                        </div>
+                      </div>
+                      <StatusBadge status={selectedTrack.lifecycle_state || selectedTrack.human_review_status} />
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
+                        <span className="text-slate-500 block">Mean Crop Height</span>
+                        <span className="text-white font-medium tabular-nums">
+                          {selectedTrack.mean_crop_height != null
+                            ? `${selectedTrack.mean_crop_height} px`
+                            : 'Unavailable'}
+                        </span>
+                      </div>
+                      <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
+                        <span className="text-slate-500 block">Embedding Gate</span>
+                        <span className="text-white font-medium">
+                          {selectedTrack.embedding_quality || selectedTrack.embedding_status || 'Unavailable'}
+                        </span>
+                      </div>
+                      <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
+                        <span className="text-slate-500 block">Canonical Player ID</span>
+                        <span className="text-white font-mono text-[11px]">
+                          {selectedTrack.canonical_player_id || 'null (Unverified)'}
+                        </span>
+                      </div>
+                      <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
+                        <span className="text-slate-500 block">Confirmed Identity</span>
+                        <span className="text-white font-medium">
+                          {selectedTrack.confirmed_player_name || 'Pending Review'}
+                        </span>
+                      </div>
+                    </div>
+
+                    {selectedTrack.lineage?.lineage_available && (
+                      <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5 space-y-1 text-[11px]">
+                        <div className="text-slate-400 font-medium">Track Lineage ({selectedTrack.lineage.stage_6_method || 'stage_6'})</div>
+                        <div className="text-slate-300 tabular-nums">
+                          Stage 5: [{selectedTrack.lineage.stage_5_track_ids.join(', ')}] • Stage 3: [{selectedTrack.lineage.stage_3_forward_ids.join(', ')}] • Stage 4: [{selectedTrack.lineage.stage_4_backward_ids.join(', ')}]
+                        </div>
+                      </div>
                     )}
+
+                    <div className="space-y-2">
+                      <div className="text-slate-400 font-medium">
+                        Representative Crops ({selectedTrack.crops?.length ?? 0})
+                      </div>
+                      {!selectedTrack.crops || selectedTrack.crops.length === 0 ? (
+                        <div className="text-slate-500 bg-slate-950/50 border border-slate-800 rounded-lg p-3">
+                          No crop image files stored for this tracklet.
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-3 gap-2">
+                          {selectedTrack.crops.map((crp) => (
+                            <div key={crp.crop_id} className="bg-slate-950/70 border border-slate-800 rounded p-1.5 text-[10px]">
+                              {crp.url ? (
+                                <img
+                                  src={crp.url}
+                                  loading="lazy"
+                                  alt={`${crp.slot} frame ${crp.frame_id}`}
+                                  className="w-full h-20 object-contain bg-slate-900 rounded"
+                                />
+                              ) : (
+                                <div className="w-full h-20 flex items-center justify-center bg-slate-900 rounded text-rose-300">
+                                  {crp.extraction_status}
+                                </div>
+                              )}
+                              <div className="flex justify-between text-slate-400 mt-1">
+                                <span className="uppercase">{crp.slot}</span>
+                                <span className="tabular-nums">f{crp.frame_id}</span>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="space-y-2">
+                      <div className="text-slate-400 font-medium">
+                        Candidate Proposals ({selectedTrack.candidates.length})
+                      </div>
+                      {selectedTrack.candidates.length === 0 ? (
+                        <div className="text-slate-500 bg-slate-950/50 border border-slate-800 rounded-lg p-3">
+                          No automated candidate proposals stored for this tracklet.
+                        </div>
+                      ) : (
+                        selectedTrack.candidates.map((cand) => (
+                          <div
+                            key={cand.candidate_id || cand.player_id}
+                            className="bg-slate-950/70 border border-slate-800 rounded-lg p-3 space-y-1"
+                          >
+                            <div className="flex items-center justify-between">
+                              <span className="font-semibold text-white">{cand.name}</span>
+                              <span className="text-emerald-400 tabular-nums">
+                                {cand.similarity_score != null
+                                  ? `sim ${cand.similarity_score.toFixed(3)}`
+                                  : cand.confidence != null
+                                  ? `${(cand.confidence * 100).toFixed(0)}%`
+                                  : 'Score n/a'}
+                              </span>
+                            </div>
+                            <div className="text-slate-400">
+                              {cand.team} • Evidence: {cand.evidence_type}
+                            </div>
+                          </div>
+                        ))
+                      )}
+                    </div>
                   </div>
-                </div>
-              ) : (
-                <div className="text-xs text-slate-400">
-                  Select a tracklet row to inspect frame span, embedding quality, and evidence.
-                </div>
-              )}
+                ) : (
+                  <div className="text-xs text-slate-400">
+                    Select a tracklet row to inspect frame span, embedding quality, crops, and evidence.
+                  </div>
+                )}
+              </div>
             </div>
-          </div>
+          )}
         </>
       )}
     </div>

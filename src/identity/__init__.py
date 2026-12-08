@@ -1,6 +1,15 @@
 """SportsAlgo Prompt 06 player identity intelligence & analytics package."""
 
 from .candidate_ranker import CANDIDATE_SCHEMA_VERSION, generate_candidates_for_job, inspect_calibrator_safety
+from .contracts import (
+    IDENTITY_CONTRACT_SCHEMA_VERSION,
+    CanonicalPlayerRef,
+    DetectionRef,
+    IdentityAssociationContract,
+    TrackletLineageSummary,
+    TrackletRef,
+    build_tracklet_contract,
+)
 from .human_review import (
     IdentityDecisionState,
     get_job_decision_state_map,
@@ -28,14 +37,21 @@ from .workflow import (
 __all__ = [
     "ANALYTICS_SCHEMA_VERSION",
     "CANDIDATE_SCHEMA_VERSION",
+    "CanonicalPlayerRef",
+    "DetectionRef",
     "FeatureExtractorFn",
+    "IDENTITY_CONTRACT_SCHEMA_VERSION",
+    "IdentityAssociationContract",
     "IdentityDecisionState",
     "JerseyConflict",
     "PlayerRecord",
     "RosterManager",
     "RosterManifest",
     "TeamRecord",
+    "TrackletLineageSummary",
+    "TrackletRef",
     "build_reference_embedding_index",
+    "build_tracklet_contract",
     "build_tracklet_representations",
     "check_identity_staleness",
     "classify_reference_suitability",

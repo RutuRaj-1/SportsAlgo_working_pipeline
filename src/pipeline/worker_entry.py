@@ -107,6 +107,7 @@ def main() -> int:
     # Apply per-job environment BEFORE importing src.config / stage modules!
     for k, v in env_overrides.items():
         os.environ[str(k)] = str(v)
+    os.environ["SPORTSALGO_JOB_ID"] = str(job_id)
 
     import cv2
     import pandas as pd  # noqa: F401
