@@ -19,6 +19,19 @@ EVENT_PREFIX = "__SPORTSALGO_EVENT__:"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
+def _sanitize_paths(text: str) -> str:
+    if not text:
+        return text
+    cleaned = text.replace(str(REPO_ROOT), "<repo>")
+    cleaned = cleaned.replace(str(REPO_ROOT).replace("\\", "/"), "<repo>")
+    try:
+        home_dir = str(Path.home())
+        cleaned = cleaned.replace(home_dir, "<home>").replace(home_dir.replace("\\", "/"), "<home>")
+    except Exception:
+        pass
+    return cleaned
+
+
 def emit_event(event_type: str, **payload: Any) -> None:
     record = {"event_type": event_type, "ts": time.time(), **payload}
     print(f"{EVENT_PREFIX}{json.dumps(record, default=str)}", flush=True)
@@ -342,8 +355,8 @@ if __name__ == "__main__":
         emit_event(
             "pipeline_failed",
             stage="Failed",
-            message=f"CV pipeline failed: {exc}",
-            details={"error_type": type(exc).__name__, "traceback": traceback.format_exc()},
+            message=_sanitize_paths(f"CV pipeline failed: {exc}"),
+            details={"error_type": type(exc).__name__, "traceback": _sanitize_paths(traceback.format_exc())},
         )
         traceback.print_exc()
         raise SystemExit(1)

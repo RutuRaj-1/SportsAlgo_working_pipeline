@@ -25,6 +25,18 @@ EVENT_PREFIX = "__SPORTSALGO_EVENT__:"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
+def _sanitize_text(text: str) -> str:
+    if not text:
+        return text
+    cleaned = text.replace(str(REPO_ROOT), "<repo>").replace(str(REPO_ROOT).replace("\\", "/"), "<repo>")
+    try:
+        home = str(Path.home())
+        cleaned = cleaned.replace(home, "<home>").replace(home.replace("\\", "/"), "<home>")
+    except Exception:
+        pass
+    return cleaned
+
+
 class PipelineBusyError(RuntimeError):
     """Raised when attempting to enqueue a duplicate active CV job for the same match."""
 
@@ -324,7 +336,9 @@ class PipelineRunner:
             else:
                 fail_ts = _utc_now()
                 tail = " | ".join(last_non_empty_lines[-5:]) if last_non_empty_lines else ""
-                err_txt = failed_msg or f"Worker process exited with non-zero code {rc}" + (f": {tail}" if tail else "")
+                err_txt = _sanitize_text(
+                    failed_msg or f"Worker process exited with non-zero code {rc}" + (f": {tail}" if tail else "")
+                )
                 st.update_job(
                     match_id,
                     job_id,
