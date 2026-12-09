@@ -19,7 +19,7 @@ from threading import Lock
 from typing import Any, Dict, List, Optional
 
 import pandas as pd
-from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, Response, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, ValidationError
 
@@ -163,6 +163,58 @@ class HumanReviewRequest(BaseModel):
     reviewer: str = "Analyst"
     acknowledge_overlap: bool = False
     idempotency_key: Optional[str] = Field(None, min_length=1, max_length=128)
+
+
+class GroundTruthDatasetCreateRequest(BaseModel):
+    annotator_id: str = Field(..., min_length=1, max_length=120)
+    dataset_split: str = Field("PILOT", description="PILOT, DEVELOPMENT, or HOLDOUT")
+    double_annotation_enabled: bool = False
+    notes: str = ""
+
+
+class GroundTruthIdentityCreateRequest(BaseModel):
+    annotator_id: str = Field(..., min_length=1, max_length=120)
+    gt_identity_key: Optional[str] = None
+    roster_player_id: Optional[str] = None
+    display_label: Optional[str] = None
+    jersey_number: Optional[str] = None
+    team_id: Optional[str] = None
+    supporting_reference_info: Optional[str] = None
+    annotation_notes: str = ""
+
+
+class GroundTruthAnnotateRequest(BaseModel):
+    annotator_id: str = Field(..., min_length=1, max_length=120)
+    label_status: str = Field(
+        ...,
+        description="IDENTIFIED, UNKNOWN, AMBIGUOUS, INSUFFICIENT_VISUAL_EVIDENCE, CONTAMINATED_TRACKLET, NOT_EVALUABLE",
+    )
+    gt_identity_key: Optional[str] = None
+    roster_player_id: Optional[str] = None
+    annotation_confidence: str = Field("MEDIUM", description="HIGH, MEDIUM, or LOW")
+    annotation_note: str = ""
+    condition_tags: List[str] = Field(default_factory=list)
+    evidence_refs: Optional[List[Dict[str, Any]]] = None
+    change_reason: str = ""
+    adjudicate: bool = False
+
+
+class GroundTruthFreezeRequest(BaseModel):
+    annotator_id: str = Field(..., min_length=1, max_length=120)
+    freeze_note: str = ""
+
+
+class GroundTruthNewRevisionRequest(BaseModel):
+    annotator_id: str = Field(..., min_length=1, max_length=120)
+    reason: str = ""
+
+
+class ReIDEvaluationRunRequest(BaseModel):
+    dataset_id: str = Field(..., min_length=1, max_length=80)
+    reconciliation_run_id: str = Field(..., min_length=1, max_length=80)
+    job_id: Optional[str] = None
+    force_rebuild: bool = False
+    notes: str = ""
 
 
 def _handle_storage_error(exc: Exception) -> HTTPException:
@@ -1774,6 +1826,315 @@ def get_job_reconciliation_candidate_detail(
     try:
         return ShadowReconciliationService(match_id, store=get_local_store()).get_reconciliation_candidate_detail(
             job_id, candidate_id, run_id=run_id
+        )
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/identity/reconciliation/runs")
+def list_job_reconciliation_runs(match_id: str, job_id: str):
+    from src.identity.reconciliation import ShadowReconciliationService
+
+    store = get_local_store()
+    try:
+        store.get_job(job_id, match_id=match_id)
+        svc = ShadowReconciliationService(match_id, store=store)
+        runs_dir = svc.root / "runs"
+        runs: List[Dict[str, Any]] = []
+        if runs_dir.is_dir():
+            for entry in sorted(runs_dir.iterdir(), key=lambda p: p.name, reverse=True):
+                if not entry.is_dir():
+                    continue
+                man_path = entry / "manifest.json"
+                if not man_path.is_file():
+                    continue
+                try:
+                    man = json.loads(man_path.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if man.get("job_id") != job_id:
+                    continue
+                try:
+                    st = svc.get_reconciliation_status(job_id, run_id=man["reconciliation_run_id"])
+                    runs.append(st)
+                except StorageError:
+                    runs.append(man)
+        return {"match_id": match_id, "job_id": job_id, "runs": runs}
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+# ---------------------------------------------------------------------------
+# Prompt 07: Independent Blind Ground-Truth Annotation Endpoints
+# (Strictly isolated from Prompt 05/06 candidate predictions)
+# ---------------------------------------------------------------------------
+
+
+@router.post("/matches/{match_id}/jobs/{job_id}/ground-truth/datasets")
+def create_ground_truth_dataset(match_id: str, job_id: str, req: GroundTruthDatasetCreateRequest):
+    from src.identity.ground_truth import GroundTruthAnnotationService
+
+    try:
+        return GroundTruthAnnotationService(match_id, store=get_local_store()).create_dataset(
+            job_id,
+            annotator_id=req.annotator_id,
+            dataset_split=req.dataset_split,
+            double_annotation_enabled=req.double_annotation_enabled,
+            notes=req.notes,
+        )
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/ground-truth/datasets")
+def list_ground_truth_datasets(match_id: str, job_id: Optional[str] = Query(None)):
+    from src.identity.ground_truth import GroundTruthAnnotationService
+
+    clean_job = job_id if isinstance(job_id, str) and job_id.strip() else None
+    try:
+        datasets = GroundTruthAnnotationService(match_id, store=get_local_store()).list_datasets(job_id=clean_job)
+        return {"match_id": match_id, "job_id": clean_job, "datasets": datasets}
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/ground-truth/datasets/{dataset_id}")
+def get_ground_truth_dataset(match_id: str, dataset_id: str):
+    from src.identity.ground_truth import GroundTruthAnnotationService
+
+    try:
+        return GroundTruthAnnotationService(match_id, store=get_local_store()).get_dataset(dataset_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.post("/matches/{match_id}/ground-truth/datasets/{dataset_id}/identities")
+def create_ground_truth_identity(match_id: str, dataset_id: str, req: GroundTruthIdentityCreateRequest):
+    from src.identity.ground_truth import GroundTruthAnnotationService
+
+    try:
+        return GroundTruthAnnotationService(match_id, store=get_local_store()).create_identity(
+            dataset_id,
+            annotator_id=req.annotator_id,
+            gt_identity_key=req.gt_identity_key,
+            roster_player_id=req.roster_player_id,
+            display_label=req.display_label,
+            jersey_number=req.jersey_number,
+            team_id=req.team_id,
+            supporting_reference_info=req.supporting_reference_info,
+            annotation_notes=req.annotation_notes,
+        )
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/ground-truth/datasets/{dataset_id}/tracklets")
+def list_ground_truth_tracklets(
+    match_id: str,
+    dataset_id: str,
+    annotation_status: Optional[str] = Query(None),
+    gt_identity_key: Optional[str] = Query(None),
+    adjudication_status: Optional[str] = Query(None),
+    tracklet_id: Optional[str] = Query(None),
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+):
+    from src.identity.ground_truth import GroundTruthAnnotationService
+
+    clean_ann = annotation_status if isinstance(annotation_status, str) and annotation_status.strip() else None
+    clean_gt = gt_identity_key if isinstance(gt_identity_key, str) and gt_identity_key.strip() else None
+    clean_adj = adjudication_status if isinstance(adjudication_status, str) and adjudication_status.strip() else None
+    clean_trk = tracklet_id if isinstance(tracklet_id, str) and tracklet_id.strip() else None
+    try:
+        return GroundTruthAnnotationService(match_id, store=get_local_store()).get_annotation_queue(
+            dataset_id,
+            annotation_status=clean_ann,
+            gt_identity_key=clean_gt,
+            adjudication_status=clean_adj,
+            tracklet_id=clean_trk,
+            limit=limit,
+            offset=offset,
+        )
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/ground-truth/datasets/{dataset_id}/tracklets/{tracklet_id}")
+def get_ground_truth_tracklet_detail(match_id: str, dataset_id: str, tracklet_id: str):
+    from src.identity.ground_truth import GroundTruthAnnotationService
+
+    try:
+        return GroundTruthAnnotationService(match_id, store=get_local_store()).get_tracklet_detail_blind(
+            dataset_id, tracklet_id
+        )
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.post("/matches/{match_id}/ground-truth/datasets/{dataset_id}/tracklets/{tracklet_id}/annotate")
+def annotate_ground_truth_tracklet(
+    match_id: str, dataset_id: str, tracklet_id: str, req: GroundTruthAnnotateRequest
+):
+    from src.identity.ground_truth import GroundTruthAnnotationService
+
+    try:
+        return GroundTruthAnnotationService(match_id, store=get_local_store()).annotate_tracklet(
+            dataset_id,
+            tracklet_id,
+            annotator_id=req.annotator_id,
+            label_status=req.label_status,
+            gt_identity_key=req.gt_identity_key,
+            roster_player_id=req.roster_player_id,
+            annotation_confidence=req.annotation_confidence,
+            annotation_note=req.annotation_note,
+            condition_tags=req.condition_tags,
+            evidence_refs=req.evidence_refs,
+            change_reason=req.change_reason,
+            adjudicate=req.adjudicate,
+        )
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/ground-truth/datasets/{dataset_id}/events")
+def list_ground_truth_events(match_id: str, dataset_id: str):
+    from src.identity.ground_truth import GroundTruthAnnotationService
+
+    try:
+        events = GroundTruthAnnotationService(match_id, store=get_local_store()).get_annotation_events(dataset_id)
+        return {"match_id": match_id, "dataset_id": dataset_id, "events": events}
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/ground-truth/datasets/{dataset_id}/completeness")
+def get_ground_truth_completeness(match_id: str, dataset_id: str):
+    from src.identity.ground_truth import GroundTruthAnnotationService
+
+    try:
+        return GroundTruthAnnotationService(match_id, store=get_local_store()).get_completeness_summary(dataset_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.post("/matches/{match_id}/ground-truth/datasets/{dataset_id}/freeze")
+def freeze_ground_truth_dataset(match_id: str, dataset_id: str, req: GroundTruthFreezeRequest):
+    from src.identity.ground_truth import GroundTruthAnnotationService
+
+    try:
+        return GroundTruthAnnotationService(match_id, store=get_local_store()).freeze_dataset(
+            dataset_id,
+            annotator_id=req.annotator_id,
+            freeze_note=req.freeze_note,
+        )
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.post("/matches/{match_id}/ground-truth/datasets/{dataset_id}/new-revision")
+def create_ground_truth_revision(match_id: str, dataset_id: str, req: GroundTruthNewRevisionRequest):
+    from src.identity.ground_truth import GroundTruthAnnotationService
+
+    try:
+        return GroundTruthAnnotationService(match_id, store=get_local_store()).create_new_revision(
+            dataset_id,
+            annotator_id=req.annotator_id,
+            reason=req.reason,
+        )
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+# ---------------------------------------------------------------------------
+# Prompt 07: Quantitative Player Re-ID Evaluation Endpoints
+# ---------------------------------------------------------------------------
+
+
+@router.post("/matches/{match_id}/evaluation/runs")
+def run_reid_evaluation(match_id: str, req: ReIDEvaluationRunRequest):
+    from src.identity.evaluation import ReIDEvaluationService
+
+    try:
+        return ReIDEvaluationService(match_id, store=get_local_store()).run_evaluation(
+            dataset_id=req.dataset_id,
+            reconciliation_run_id=req.reconciliation_run_id,
+            job_id=req.job_id,
+            force_rebuild=req.force_rebuild,
+            notes=req.notes,
+        )
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/evaluation/runs")
+def list_reid_evaluations(match_id: str, job_id: Optional[str] = Query(None)):
+    from src.identity.evaluation import ReIDEvaluationService
+
+    clean_job = job_id if isinstance(job_id, str) and job_id.strip() else None
+    try:
+        runs = ReIDEvaluationService(match_id, store=get_local_store()).list_evaluations(job_id=clean_job)
+        return {"match_id": match_id, "job_id": clean_job, "runs": runs}
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/evaluation/runs/{eval_run_id}")
+def get_reid_evaluation(match_id: str, eval_run_id: str):
+    from src.identity.evaluation import ReIDEvaluationService
+
+    try:
+        return ReIDEvaluationService(match_id, store=get_local_store()).get_evaluation(eval_run_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/evaluation/runs/{eval_run_id}/queries")
+def list_reid_evaluation_queries(
+    match_id: str,
+    eval_run_id: str,
+    gap_bucket: Optional[str] = Query(None),
+    verdict: Optional[str] = Query(None),
+    tracklet_id: Optional[str] = Query(None),
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+):
+    from src.identity.evaluation import ReIDEvaluationService
+
+    clean_bucket = gap_bucket if isinstance(gap_bucket, str) and gap_bucket.strip() else None
+    clean_verdict = verdict if isinstance(verdict, str) and verdict.strip() else None
+    clean_trk = tracklet_id if isinstance(tracklet_id, str) and tracklet_id.strip() else None
+    try:
+        return ReIDEvaluationService(match_id, store=get_local_store()).get_evaluation_queries(
+            eval_run_id,
+            gap_bucket=clean_bucket,
+            verdict=clean_verdict,
+            tracklet_id=clean_trk,
+            limit=limit,
+            offset=offset,
+        )
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/evaluation/runs/{eval_run_id}/export")
+def export_reid_evaluation_report(
+    match_id: str,
+    eval_run_id: str,
+    format: str = Query("json"),
+):
+    from src.identity.evaluation import ReIDEvaluationService
+
+    clean_fmt = format if isinstance(format, str) and format.strip() else "json"
+    try:
+        res = ReIDEvaluationService(match_id, store=get_local_store()).export_evaluation_report(
+            eval_run_id, export_format=clean_fmt
+        )
+        if res["format"] == "json":
+            return res["data"]
+        return Response(
+            content=res["content"],
+            media_type=res["content_type"],
+            headers={"Content-Disposition": f'attachment; filename="{res["filename"]}"'},
         )
     except StorageError as exc:
         raise _handle_storage_error(exc)

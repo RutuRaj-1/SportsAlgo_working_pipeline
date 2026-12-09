@@ -520,6 +520,248 @@ export async function fetchTracklets(
 // 7. Human Identity Review
 // ---------------------------------------------------------------------------
 
+export async function fetchReconciliationRuns(
+  matchId: string,
+  jobId: string
+): Promise<{ match_id: string; job_id: string; runs: ReconciliationStatusResponse[] }> {
+  return request<{ match_id: string; job_id: string; runs: ReconciliationStatusResponse[] }>(
+    `/matches/${matchId}/jobs/${jobId}/identity/reconciliation/runs`
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Prompt 07: Blind Ground-Truth Annotation & Quantitative Evaluation API
+// ---------------------------------------------------------------------------
+
+export async function createGroundTruthDataset(
+  matchId: string,
+  jobId: string,
+  payload: {
+    annotator_id: string
+    dataset_split?: string
+    double_annotation_enabled?: boolean
+    notes?: string
+  }
+) {
+  return request<import('../types').GroundTruthDatasetManifest>(
+    `/matches/${matchId}/jobs/${jobId}/ground-truth/datasets`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  )
+}
+
+export async function fetchGroundTruthDatasets(matchId: string, jobId?: string) {
+  const qs = jobId ? `?job_id=${encodeURIComponent(jobId)}` : ''
+  return request<{
+    match_id: string
+    job_id?: string | null
+    datasets: import('../types').GroundTruthDatasetManifest[]
+  }>(`/matches/${matchId}/ground-truth/datasets${qs}`)
+}
+
+export async function fetchGroundTruthDataset(matchId: string, datasetId: string) {
+  return request<
+    import('../types').GroundTruthDatasetManifest & {
+      identities: import('../types').GroundTruthIdentity[]
+      annotations: Array<Record<string, any>>
+    }
+  >(`/matches/${matchId}/ground-truth/datasets/${datasetId}`)
+}
+
+export async function createGroundTruthIdentity(
+  matchId: string,
+  datasetId: string,
+  payload: {
+    annotator_id: string
+    gt_identity_key?: string
+    roster_player_id?: string
+    display_label?: string
+    jersey_number?: string
+    team_id?: string
+    supporting_reference_info?: string
+    annotation_notes?: string
+  }
+) {
+  return request<import('../types').GroundTruthIdentity>(
+    `/matches/${matchId}/ground-truth/datasets/${datasetId}/identities`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  )
+}
+
+export async function fetchGroundTruthTracklets(
+  matchId: string,
+  datasetId: string,
+  params?: {
+    annotation_status?: string
+    gt_identity_key?: string
+    adjudication_status?: string
+    tracklet_id?: string
+    limit?: number
+    offset?: number
+  }
+) {
+  const search = new URLSearchParams()
+  if (params?.annotation_status && params.annotation_status !== 'all') {
+    search.set('annotation_status', params.annotation_status)
+  }
+  if (params?.gt_identity_key && params.gt_identity_key !== 'all') {
+    search.set('gt_identity_key', params.gt_identity_key)
+  }
+  if (params?.adjudication_status && params.adjudication_status !== 'all') {
+    search.set('adjudication_status', params.adjudication_status)
+  }
+  if (params?.tracklet_id) {
+    search.set('tracklet_id', params.tracklet_id)
+  }
+  if (typeof params?.limit === 'number') search.set('limit', String(params.limit))
+  if (typeof params?.offset === 'number') search.set('offset', String(params.offset))
+  const qs = search.toString() ? `?${search.toString()}` : ''
+  return request<import('../types').GroundTruthTrackletsResponse>(
+    `/matches/${matchId}/ground-truth/datasets/${datasetId}/tracklets${qs}`
+  )
+}
+
+export async function fetchGroundTruthTrackletDetail(
+  matchId: string,
+  datasetId: string,
+  trackletId: string
+) {
+  return request<import('../types').GroundTruthTrackletDetailResponse>(
+    `/matches/${matchId}/ground-truth/datasets/${datasetId}/tracklets/${encodeURIComponent(trackletId)}`
+  )
+}
+
+export async function annotateGroundTruthTracklet(
+  matchId: string,
+  datasetId: string,
+  trackletId: string,
+  payload: {
+    annotator_id: string
+    label_status: string
+    gt_identity_key?: string
+    roster_player_id?: string
+    annotation_confidence?: string
+    annotation_note?: string
+    condition_tags?: string[]
+    evidence_refs?: Array<Record<string, any>>
+    change_reason?: string
+    adjudicate?: boolean
+  }
+) {
+  return request<{
+    annotation: Record<string, any>
+    event: Record<string, any>
+    completeness: import('../types').GroundTruthCompletenessCounts
+  }>(`/matches/${matchId}/ground-truth/datasets/${datasetId}/tracklets/${encodeURIComponent(trackletId)}/annotate`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function fetchGroundTruthEvents(matchId: string, datasetId: string) {
+  return request<{ match_id: string; dataset_id: string; events: Array<Record<string, any>> }>(
+    `/matches/${matchId}/ground-truth/datasets/${datasetId}/events`
+  )
+}
+
+export async function freezeGroundTruthDataset(
+  matchId: string,
+  datasetId: string,
+  payload: { annotator_id: string; freeze_note?: string }
+) {
+  return request<import('../types').GroundTruthDatasetManifest>(
+    `/matches/${matchId}/ground-truth/datasets/${datasetId}/freeze`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  )
+}
+
+export async function createGroundTruthRevision(
+  matchId: string,
+  datasetId: string,
+  payload: { annotator_id: string; reason?: string }
+) {
+  return request<import('../types').GroundTruthDatasetManifest>(
+    `/matches/${matchId}/ground-truth/datasets/${datasetId}/new-revision`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  )
+}
+
+export async function runReIDEvaluation(
+  matchId: string,
+  payload: {
+    dataset_id: string
+    reconciliation_run_id: string
+    job_id?: string
+    force_rebuild?: boolean
+    notes?: string
+  }
+) {
+  return request<import('../types').ReIDEvaluationDetailResponse>(
+    `/matches/${matchId}/evaluation/runs`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  )
+}
+
+export async function fetchReIDEvaluations(matchId: string, jobId?: string) {
+  const qs = jobId ? `?job_id=${encodeURIComponent(jobId)}` : ''
+  return request<{
+    match_id: string
+    job_id?: string | null
+    runs: import('../types').ReIDEvaluationManifest[]
+  }>(`/matches/${matchId}/evaluation/runs${qs}`)
+}
+
+export async function fetchReIDEvaluation(matchId: string, evalRunId: string) {
+  return request<import('../types').ReIDEvaluationDetailResponse>(
+    `/matches/${matchId}/evaluation/runs/${evalRunId}`
+  )
+}
+
+export async function fetchReIDEvaluationQueries(
+  matchId: string,
+  evalRunId: string,
+  params?: {
+    gap_bucket?: string
+    verdict?: string
+    tracklet_id?: string
+    limit?: number
+    offset?: number
+  }
+) {
+  const search = new URLSearchParams()
+  if (params?.gap_bucket && params.gap_bucket !== 'all') search.set('gap_bucket', params.gap_bucket)
+  if (params?.verdict && params.verdict !== 'all') search.set('verdict', params.verdict)
+  if (params?.tracklet_id) search.set('tracklet_id', params.tracklet_id)
+  if (typeof params?.limit === 'number') search.set('limit', String(params.limit))
+  if (typeof params?.offset === 'number') search.set('offset', String(params.offset))
+  const qs = search.toString() ? `?${search.toString()}` : ''
+  return request<import('../types').ReIDEvaluationQueriesResponse>(
+    `/matches/${matchId}/evaluation/runs/${evalRunId}/queries${qs}`
+  )
+}
+
+export function getReIDEvaluationExportUrl(
+  matchId: string,
+  evalRunId: string,
+  format: 'json' | 'csv' | 'markdown'
+): string {
+  return `${BASE_URL}/matches/${matchId}/evaluation/runs/${evalRunId}/export?format=${format}`
+}
+
 export async function fetchMatchReviews(matchId: string): Promise<IdentityReviewRecord[]> {
   const data = await request<any>(`/matches/${matchId}/reviews`)
   return Array.isArray(data) ? data : data.reviews || []

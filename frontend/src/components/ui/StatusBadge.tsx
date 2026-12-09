@@ -53,6 +53,21 @@ const STYLE_MAP: Record<string, string> = {
   causal: 'bg-indigo-950/70 text-indigo-300 border-indigo-800/60',
   retrospective: 'bg-amber-950/70 text-amber-300 border-amber-800/60',
   all_zero_unavailable: 'bg-amber-950/70 text-amber-300 border-amber-800/60',
+  draft: 'bg-amber-950/70 text-amber-300 border-amber-800/60',
+  frozen: 'bg-sky-950/70 text-sky-300 border-sky-800/60',
+  identified: 'bg-emerald-950/70 text-emerald-300 border-emerald-800/60',
+  unannotated: 'bg-slate-900 text-slate-300 border-slate-700',
+  ambiguous: 'bg-amber-950/70 text-amber-300 border-amber-800/60',
+  insufficient_visual_evidence: 'bg-amber-950/70 text-amber-200 border-amber-800/60',
+  contaminated_tracklet: 'bg-rose-950/70 text-rose-300 border-rose-800/60',
+  not_evaluable: 'bg-slate-900 text-slate-400 border-slate-700',
+  evaluated: 'bg-emerald-950/70 text-emerald-300 border-emerald-800/60',
+  insufficient_evaluation_data: 'bg-amber-950/60 text-amber-200 border-amber-800/60',
+  insufficient_ground_truth: 'bg-amber-950/60 text-amber-200 border-amber-800/60',
+  correct: 'bg-emerald-950/70 text-emerald-300 border-emerald-800/60',
+  wrong_identity: 'bg-rose-950/70 text-rose-300 border-rose-800/60',
+  unresolved_target: 'bg-slate-900 text-slate-300 border-slate-700',
+  no_candidate: 'bg-slate-900 text-slate-400 border-slate-700',
 }
 
 export const StatusBadge: React.FC<StatusBadgeProps> = ({ status, className }) => {

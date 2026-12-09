@@ -30,6 +30,8 @@ import {
 import { useMatchStore } from '../store/useMatchStore'
 import { StatusBadge } from '../components/ui/StatusBadge'
 import { ReconciliationWorkspaceSection } from '../components/identity/ReconciliationWorkspaceSection'
+import { GroundTruthAnnotationSection } from '../components/identity/GroundTruthAnnotationSection'
+import { EvaluationDashboardSection } from '../components/identity/EvaluationDashboardSection'
 import { cn, formatIsoTimestamp } from '../lib/utils'
 import type {
   CandidateIdentity,
@@ -56,7 +58,9 @@ export const HumanReviewPage: React.FC = () => {
   const [match, setMatch] = useState<Match | null>(null)
   const [roster, setRoster] = useState<RosterManifest | null>(null)
   const [completedJobs, setCompletedJobs] = useState<ProcessingJob[]>([])
-  const [workspaceTab, setWorkspaceTab] = useState<'reconciliation' | 'tracklets'>('reconciliation')
+  const [workspaceTab, setWorkspaceTab] = useState<
+    'reconciliation' | 'ground_truth' | 'evaluation' | 'tracklets'
+  >('reconciliation')
   const [tracklets, setTracklets] = useState<Tracklet[]>([])
   const [totalTracklets, setTotalTracklets] = useState(0)
   const [offset, setOffset] = useState(0)
@@ -367,6 +371,32 @@ export const HumanReviewPage: React.FC = () => {
         <button
           type="button"
           role="tab"
+          aria-selected={workspaceTab === 'ground_truth'}
+          onClick={() => setWorkspaceTab('ground_truth')}
+          className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors ${
+            workspaceTab === 'ground_truth'
+              ? 'bg-emerald-500 text-slate-950'
+              : 'bg-slate-900 border border-slate-800 text-slate-300 hover:text-white'
+          }`}
+        >
+          Ground Truth (Blind)
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={workspaceTab === 'evaluation'}
+          onClick={() => setWorkspaceTab('evaluation')}
+          className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors ${
+            workspaceTab === 'evaluation'
+              ? 'bg-emerald-500 text-slate-950'
+              : 'bg-slate-900 border border-slate-800 text-slate-300 hover:text-white'
+          }`}
+        >
+          Re-ID Evaluation
+        </button>
+        <button
+          type="button"
+          role="tab"
           aria-selected={workspaceTab === 'tracklets'}
           onClick={() => setWorkspaceTab('tracklets')}
           className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors ${
@@ -393,6 +423,32 @@ export const HumanReviewPage: React.FC = () => {
             loadData(0, stateFilter, nextJobId)
           }}
           onReviewCommitted={() => loadData(offset, stateFilter)}
+        />
+      ) : workspaceTab === 'ground_truth' ? (
+        <GroundTruthAnnotationSection
+          matchId={matchId}
+          matchName={match?.name || 'Match'}
+          jobId={jobId}
+          completedJobs={completedJobs}
+          roster={roster}
+          annotatorId={reviewerName}
+          onSelectJob={(nextJobId) => {
+            setJobId(nextJobId)
+            setOffset(0)
+            loadData(0, stateFilter, nextJobId)
+          }}
+        />
+      ) : workspaceTab === 'evaluation' ? (
+        <EvaluationDashboardSection
+          matchId={matchId}
+          matchName={match?.name || 'Match'}
+          jobId={jobId}
+          completedJobs={completedJobs}
+          onSelectJob={(nextJobId) => {
+            setJobId(nextJobId)
+            setOffset(0)
+            loadData(0, stateFilter, nextJobId)
+          }}
         />
       ) : trackletsError ? (
         <div className="bg-rose-500/10 border border-rose-500/30 rounded-xl p-6 flex items-center justify-between gap-4">

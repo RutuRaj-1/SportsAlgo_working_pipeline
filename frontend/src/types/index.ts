@@ -1102,3 +1102,316 @@ export interface ReconciliationRunResponse {
   manifest: Record<string, any>
   run_metrics: Record<string, any>
 }
+
+// ---------------------------------------------------------------------------
+// Prompt 07: Ground-Truth Annotation & Quantitative Re-ID Evaluation Types
+// ---------------------------------------------------------------------------
+
+export type GroundTruthDatasetStatus = 'DRAFT' | 'FROZEN'
+export type GroundTruthDatasetSplit = 'PILOT' | 'DEVELOPMENT' | 'HOLDOUT'
+export type GroundTruthLabelStatus =
+  | 'IDENTIFIED'
+  | 'UNKNOWN'
+  | 'AMBIGUOUS'
+  | 'INSUFFICIENT_VISUAL_EVIDENCE'
+  | 'CONTAMINATED_TRACKLET'
+  | 'NOT_EVALUABLE'
+export type GroundTruthAnnotationConfidence = 'HIGH' | 'MEDIUM' | 'LOW'
+export type GroundTruthAdjudicationStatus =
+  | 'SINGLE_ANNOTATOR'
+  | 'AGREED'
+  | 'DISAGREEMENT'
+  | 'ADJUDICATED'
+
+export interface GroundTruthCompletenessCounts {
+  total_source_tracklets: number
+  annotated_count: number
+  unannotated_count: number
+  identified_count: number
+  unknown_count: number
+  ambiguous_count: number
+  insufficient_visual_evidence_count: number
+  contaminated_tracklet_count: number
+  not_evaluable_count: number
+  distinct_gt_identities: number
+  disagreement_count: number
+  adjudicated_count: number
+  agreed_count: number
+  evaluable_count: number
+  completeness_pct: number
+}
+
+export interface GroundTruthIdentity {
+  schema_version: string
+  gt_identity_key: string
+  roster_player_id?: string | null
+  roster_display_label?: string | null
+  jersey_number?: string | null
+  team_id?: string | null
+  team_name?: string | null
+  identity_verification_status: string
+  supporting_reference_info?: string | null
+  annotation_notes: string
+  created_by: string
+  created_at: string
+  updated_at: string
+}
+
+export interface GroundTruthDatasetManifest {
+  schema_version: string
+  dataset_id: string
+  dataset_family_id: string
+  parent_dataset_id?: string | null
+  match_id: string
+  job_id: string
+  source_video_sha256: string
+  created_at: string
+  updated_at: string
+  annotator_id: string
+  annotation_policy_version: string
+  dataset_status: GroundTruthDatasetStatus
+  dataset_revision: number
+  evidence_revision: string
+  evidence_available: boolean
+  evidence_stale: boolean
+  tracker_run_reference: string
+  model_provenance: Record<string, any>
+  embedding_space_reference: Record<string, any>
+  fps: number
+  frame_count: number
+  duration_seconds: number
+  dataset_split: GroundTruthDatasetSplit
+  split_scope: string
+  double_annotation_enabled: boolean
+  annotation_completeness: GroundTruthCompletenessCounts
+  frozen_at?: string | null
+  notes: string
+  integrity_status?: string
+  integrity_error?: string
+  blind_mode?: boolean
+  predictions_withheld?: boolean
+}
+
+export interface GroundTruthTrackletQueueItem {
+  tracklet_id: string
+  source_track_id: number
+  match_id: string
+  job_id: string
+  first_frame: number
+  last_frame: number
+  first_seen_timestamp: number
+  last_seen_timestamp: number
+  timestamp_source: string
+  duration_seconds: number
+  observation_count: number
+  genuine_count: number
+  synthetic_count: number
+  evidence_status: string
+  visibility_mask_status: string
+  evidence_sample_count: number
+  eligible_sample_count: number
+  mean_crop_quality?: number | null
+  preview_crop_url?: string | null
+  annotation_status: string
+  gt_identity_key?: string | null
+  gt_identity_label?: string | null
+  roster_player_id?: string | null
+  annotation_confidence?: GroundTruthAnnotationConfidence | null
+  adjudication_status?: GroundTruthAdjudicationStatus | null
+  condition_tags: string[]
+  annotation_revision: number
+  annotated_at?: string | null
+  annotator_id?: string | null
+  annotation_note: string
+}
+
+export interface GroundTruthTrackletsResponse {
+  dataset_id: string
+  dataset_revision: number
+  dataset_status: GroundTruthDatasetStatus
+  dataset_split: GroundTruthDatasetSplit
+  match_id: string
+  job_id: string
+  integrity_status: string
+  blind_mode: boolean
+  predictions_withheld: boolean
+  evidence_available: boolean
+  evidence_stale: boolean
+  total: number
+  limit: number
+  offset: number
+  tracklets: GroundTruthTrackletQueueItem[]
+  completeness: GroundTruthCompletenessCounts
+}
+
+export interface GroundTruthTrackletDetailResponse {
+  dataset_id: string
+  dataset_revision: number
+  dataset_status: GroundTruthDatasetStatus
+  match_id: string
+  job_id: string
+  integrity_status: string
+  blind_mode: boolean
+  predictions_withheld: boolean
+  tracklet: Record<string, any>
+  annotation?: Record<string, any> | null
+  annotation_history: Array<Record<string, any>>
+  identities: GroundTruthIdentity[]
+  static_reference_assets: Array<{
+    asset_id: string
+    category?: string | null
+    team_side?: string | null
+    player_id?: string | null
+    filename?: string | null
+    url: string
+    source_label: string
+  }>
+}
+
+export interface ReIDMetricSummary {
+  metric_status: 'EVALUATED' | 'INSUFFICIENT_EVALUATION_DATA'
+  evaluable_query_count: number
+  queries_with_any_candidate: number
+  queries_with_correct_top_1: number
+  queries_with_correct_top_5: number
+  queries_with_correct_any: number
+  queries_with_wrong_top_1: number
+  known_gt_candidates_total: number
+  wrong_identity_candidates_total: number
+  unresolved_target_candidates_total: number
+  recall_at_1: number | null
+  recall_at_5: number | null
+  precision_at_1: number | null
+  precision_at_5: number | null
+  top_1_accuracy: number | null
+  mrr: number | null
+  candidate_coverage: number | null
+  wrong_identity_candidate_rate: number | null
+  mean_gap_seconds: number | null
+  median_gap_seconds: number | null
+}
+
+export interface ReIDGapBucketRow {
+  bucket_id: string
+  label: string
+  min_seconds_inclusive: number
+  max_seconds_exclusive: number | null
+  is_primary_target: boolean
+  overall: ReIDMetricSummary
+  tracklet_reappearance: ReIDMetricSummary
+  player_reappearance: ReIDMetricSummary
+}
+
+export interface ReIDEvaluationManifest {
+  schema_version: string
+  evaluation_run_id: string
+  match_id: string
+  job_id: string
+  dataset_id: string
+  dataset_revision: number
+  dataset_split: GroundTruthDatasetSplit
+  split_scope: string
+  reconciliation_run_id: string
+  reconciliation_mode: string
+  source_video_sha256: string
+  model_provenance: Record<string, any>
+  embedding_space_reference: Record<string, any>
+  evaluation_status: 'EVALUATED' | 'INSUFFICIENT_GROUND_TRUTH'
+  real_match_reid_accuracy_status: string
+  frame_level_tracking_metrics_status: string
+  calibration_status: string
+  shadow_mode: boolean
+  auto_confirm_enabled: boolean
+  input_signature: string
+  total_gt_tracklets: number
+  total_identified_tracklets: number
+  evaluable_query_count: number
+  tracklet_reappearance_query_count: number
+  player_reappearance_query_count: number
+  integrity_status: string
+  integrity_error?: string
+  notes: string
+  created_at: string
+}
+
+export interface ReIDEvaluationDetailResponse extends ReIDEvaluationManifest {
+  metrics: {
+    schema_version: string
+    evaluation_status: 'EVALUATED' | 'INSUFFICIENT_GROUND_TRUTH'
+    real_match_reid_accuracy_status: string
+    frame_level_tracking_metrics: { status: string; reason: string }
+    calibration_status: string
+    shadow_mode: boolean
+    auto_confirm_enabled: boolean
+    reconciliation_mode: string
+    evaluation_scope: string
+    dataset_split: string
+    overall: ReIDMetricSummary
+    by_candidate_type: Record<string, ReIDMetricSummary>
+    by_gap_bucket: ReIDGapBucketRow[]
+    quality_strata: {
+      by_visibility_mask_status: Record<string, ReIDMetricSummary>
+      by_evidence_status: Record<string, ReIDMetricSummary>
+      by_condition_tag: Record<string, ReIDMetricSummary>
+    }
+    exclusion_counts: Record<string, number>
+    gt_dataset_completeness: GroundTruthCompletenessCounts
+    warnings: string[]
+  }
+  exclusions_summary: {
+    schema_version: string
+    counts: Record<string, number>
+    items: Array<Record<string, any>>
+  }
+  idempotent_reuse?: boolean
+}
+
+export interface ReIDEvaluationQueryRecord {
+  tracklet_id: string
+  source_track_id: number
+  gt_identity_key: string
+  roster_player_id?: string | null
+  first_frame: number
+  last_frame: number
+  first_seen_timestamp: number
+  last_seen_timestamp: number
+  duration_seconds: number
+  has_prior_gt_tracklet: boolean
+  latest_prior_gt_tracklet_id?: string | null
+  expected_gap_seconds?: number | null
+  gap_bucket?: string | null
+  evidence_status: string
+  visibility_mask_status: string
+  condition_tags: string[]
+  reconciliation_mode: string
+  reconciliation_outcome?: string | null
+  reconciliation_exclusion_reasons: string[]
+  candidate_count: number
+  top_1_verdict: string
+  evaluated_candidates: Array<{
+    candidate_id: string
+    candidate_rank?: number | null
+    candidate_type: string
+    source_gallery_type?: string | null
+    target_player_id?: string | null
+    target_player_name?: string | null
+    target_tracklet_id?: string | null
+    appearance_similarity?: number | null
+    best_exemplar_similarity?: number | null
+    temporal_gap_seconds?: number | null
+    retrieved_after_short_window_expiry?: boolean
+    ambiguity_flag?: boolean
+    verdict: 'CORRECT' | 'WRONG_IDENTITY' | 'UNRESOLVED_TARGET'
+    target_gt_identity_key?: string | null
+    resolution_note?: string | null
+  }>
+}
+
+export interface ReIDEvaluationQueriesResponse {
+  evaluation_run_id: string
+  match_id: string
+  total: number
+  limit: number
+  offset: number
+  queries: ReIDEvaluationQueryRecord[]
+}
