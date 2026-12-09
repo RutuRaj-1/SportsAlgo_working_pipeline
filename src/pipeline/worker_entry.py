@@ -343,16 +343,35 @@ def main() -> int:
         t_overlay = time.perf_counter()
         try:
             from src.exp_det_track.render_overlay import render as render_annotated_overlay
+            from src.identity import resolve_overlay_identity_map
 
+            overlay_identity = resolve_overlay_identity_map(match_id, job_id, store=store)
             render_annotated_overlay(
                 exp_id=str(output_dir),
                 video_path=str(v_path),
                 out_path=str(overlay_out),
+                identity_overlay=overlay_identity,
             )
+            if overlay_out.is_file():
+                meta_payload = {
+                    "schema_version": "1.0.0",
+                    "match_id": match_id,
+                    "job_id": job_id,
+                    "source_video_sha256": overlay_identity.get("source_video_sha256") or effective_cfg.source_video_sha256,
+                    "reconciliation_run_id": overlay_identity.get("reconciliation_run_id"),
+                    "identity_mapping_revision": overlay_identity.get("identity_mapping_revision"),
+                    "verified_tracklets_count": overlay_identity.get("verified_tracklets_count", 0),
+                    "verified_players_count": overlay_identity.get("verified_players_count", 0),
+                    "generated_at": _utc_now(),
+                }
+                (output_dir / "annotated_overlay_meta.json").write_text(
+                    json.dumps(meta_payload, indent=2),
+                    encoding="utf-8",
+                )
+                extra_rels.extend(["annotated_overlay.mp4", "annotated_overlay_meta.json"])
             dt_overlay = round(time.perf_counter() - t_overlay, 3)
             timings["render_overlay"] = dt_overlay
             if overlay_out.is_file():
-                extra_rels.append("annotated_overlay.mp4")
                 emit_event(
                     "stage_completed",
                     stage="render_overlay",

@@ -52,11 +52,12 @@ from __future__ import annotations
 
 import argparse
 import colorsys
+import hashlib
 import os
 import sys
 from collections import defaultdict, deque
 from pathlib import Path
-from typing import Dict, List, NamedTuple, Set, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
 import cv2
 import json
@@ -127,6 +128,15 @@ def _track_color(track_id: int) -> Tuple[int, int, int]:
     return (int(b * 255), int(g * 255), int(r * 255))   # BGR
 
 
+def _canonical_color(canonical_player_id: str) -> Tuple[int, int, int]:
+    """Deterministic vivid BGR color shared by every tracklet assigned to canonical_player_id."""
+    digest = int(hashlib.sha256(canonical_player_id.encode("utf-8")).hexdigest()[:8], 16)
+    GOLDEN = 0.6180339887
+    hue = (digest * GOLDEN) % 1.0
+    r, g, b = colorsys.hsv_to_rgb(hue, 0.88, 0.95)
+    return (int(b * 255), int(g * 255), int(r * 255))
+
+
 # ---------------------------------------------------------------------------
 # Drawing helpers
 # ---------------------------------------------------------------------------
@@ -179,6 +189,8 @@ def _draw_box(
     scale: float,
     flash_color: Optional[Tuple[int, int, int]] = None,  # override for cause color
     cause_badge: Optional[str] = None,                   # e.g. "OCCL", "PAN"
+    identity_info: Optional[Dict[str, Any]] = None,
+    identity_active: bool = False,
 ) -> None:
     h_img, w_img = frame.shape[:2]
 
@@ -201,21 +213,46 @@ def _draw_box(
     else:
         _rect_dashed(frame, (x1, y1), (x2, y2), color, _BOX_THICKNESS_NORMAL, dash[0], dash[1])
 
-    # --- Track ID label (big) ---
-    id_text  = f"#{track_id}"
-    (id_w, id_h), id_base = cv2.getTextSize(id_text, _ID_FONT, _ID_SCALE, _ID_THICKNESS)
-
-    # --- Info label (small, below ID) ---
-    # Append cause badge inline if provided
     cause_suffix = f"  [{cause_badge}]" if cause_badge else ""
-    info_text = f"c={conf:.2f}  tc={tc:.2f}  [{source}]{cause_suffix}"
+    if identity_active:
+        id_status = (identity_info or {}).get("status") or "UNKNOWN"
+        if id_status == "VERIFIED" and identity_info:
+            disp = identity_info.get("display_name") or identity_info.get("player_name") or "Player"
+            cid = identity_info.get("canonical_player_id") or ""
+            id_text = f"{disp} | {cid}"
+            gap_s = identity_info.get("gap_seconds")
+            reapp_tag = (
+                f" | REAPPEAR +{float(gap_s):.1f}s"
+                if identity_info.get("is_reappearance") and gap_s is not None
+                else ""
+            )
+            info_text = f"TRACKLET ID: #{track_id} | VERIFIED{reapp_tag}"
+        elif id_status == "CANDIDATE" and identity_info:
+            cand_lbl = identity_info.get("candidate_label") or "Match"
+            id_text = f"CANDIDATE: {cand_lbl} | UNVERIFIED"
+            sim_val = identity_info.get("candidate_similarity")
+            sim_str = f" | sim={float(sim_val):.3f}" if sim_val is not None else ""
+            info_text = f"TRACKLET ID: #{track_id}{sim_str}"
+        else:
+            id_text = "UNKNOWN / UNASSIGNED"
+            info_text = f"TRACKLET ID: #{track_id}  c={conf:.2f} [{source}]{cause_suffix}"
+        id_scale = 0.56
+        id_thickness = 2
+    else:
+        # Legacy track-only header when no identity map is supplied
+        id_text = f"#{track_id}"
+        info_text = f"c={conf:.2f}  tc={tc:.2f}  [{source}]{cause_suffix}"
+        id_scale = _ID_SCALE
+        id_thickness = _ID_THICKNESS
+
+    (id_w, id_h), id_base = cv2.getTextSize(id_text, _ID_FONT, id_scale, id_thickness)
     (inf_w, inf_h), inf_base = cv2.getTextSize(info_text, _INFO_FONT, _INFO_SCALE, _INFO_THICKNESS)
 
     lbl_w = max(id_w, inf_w) + 6
     lbl_h = id_h + id_base + inf_h + inf_base + 10
 
     # Position: above box, clamp to image top
-    lx = x1
+    lx = max(0, min(x1, max(0, w_img - lbl_w - 1)))
     ly = max(y1 - lbl_h - 2, 0)
 
     # Background pill
@@ -229,11 +266,11 @@ def _draw_box(
     lum = 0.299 * color[2] + 0.587 * color[1] + 0.114 * color[0]
     txt_col = (0, 0, 0) if lum > 140 else (255, 255, 255)
 
-    # Draw track ID
+    # Draw primary identity / track ID
     cv2.putText(
         frame, id_text,
         (lx + 3, ly + id_h + 2),
-        _ID_FONT, _ID_SCALE, txt_col, _ID_THICKNESS, cv2.LINE_AA,
+        _ID_FONT, id_scale, txt_col, id_thickness, cv2.LINE_AA,
     )
     # Draw info
     cv2.putText(
@@ -249,12 +286,15 @@ def _draw_main_hud(
     n_tracks: int,
     n_synthetic: int,
     event_strs: List[str],
+    identity_summary: Optional[str] = None,
 ) -> None:
     lines = [
         f"Frame : {frame_idx:>6}",
         f"Tracks: {n_tracks:>6}",
         f"Synth : {n_synthetic:>6}",
     ]
+    if identity_summary:
+        lines.append(identity_summary)
     if event_strs:
         lines.append("")
         lines.append("-- EVENTS THIS FRAME --")
@@ -435,18 +475,31 @@ def _resolve_parquet(exp_id: str) -> Path:
 
 
 def render(
-    exp_id:        str,
-    video_path:    str,
-    out_path:      str,
-    codec:         str            = "mp4v",
-    fps_override:  float          = 0.0,
-    start_frame:   int            = 0,
-    end_frame:     int            = -1,
-    scale:         float          = 1.0,
-    flash_frames:  int            = FLASH_FRAMES_DEFAULT,
-    analysis_path: Optional[str]  = None,
+    exp_id:           str,
+    video_path:       str,
+    out_path:         str,
+    codec:            str                      = "mp4v",
+    fps_override:     float                    = 0.0,
+    start_frame:      int                      = 0,
+    end_frame:        int                      = -1,
+    scale:            float                    = 1.0,
+    flash_frames:     int                      = FLASH_FRAMES_DEFAULT,
+    analysis_path:    Optional[str]            = None,
+    identity_overlay: Optional[Dict[str, Any]] = None,
+    identity_map_path: Optional[str]           = None,
 ) -> None:
     analysis = _load_analysis(analysis_path)
+    if identity_overlay is None and identity_map_path:
+        p_id = Path(identity_map_path)
+        if p_id.is_file():
+            identity_overlay = json.loads(p_id.read_text(encoding="utf-8"))
+    identity_tracks: Dict[str, Dict[str, Any]] = (identity_overlay or {}).get("tracks", {}) if identity_overlay else {}
+    identity_active = identity_overlay is not None
+    identity_hud = (
+        f"Canon.: {identity_overlay.get('verified_tracklets_count', 0)} trk / {identity_overlay.get('verified_players_count', 0)} plr"
+        if identity_overlay is not None
+        else None
+    )
     pq_path = _resolve_parquet(exp_id)
 
     print(f"[render] Loading parquet: {pq_path}")
@@ -552,7 +605,15 @@ def render(
 
                 for row in rows.itertuples(index=False):
                     tid    = int(row.track_id)
-                    color  = _track_color(tid)
+                    id_info = identity_tracks.get(str(tid))
+                    if id_info and id_info.get("status") == "VERIFIED" and id_info.get("canonical_player_id"):
+                        color = _canonical_color(str(id_info["canonical_player_id"]))
+                    elif id_info and id_info.get("status") == "CANDIDATE":
+                        color = (220, 175, 45)
+                    elif identity_active:
+                        color = (120, 130, 145)
+                    else:
+                        color = _track_color(tid)
                     source = getattr(row, "box_source", "original")
 
                     x1 = max(0, int(row.x1 * scale))
@@ -577,15 +638,17 @@ def render(
                     _draw_box(
                         frame,
                         x1, y1, x2, y2,
-                        color       = color,
-                        track_id    = tid,
-                        conf        = float(row.conf),
-                        tc          = float(row.track_confidence),
-                        source      = source,
-                        flash_alpha = fa,
-                        scale       = scale,
-                        flash_color = flash_col,
-                        cause_badge = cause_badge,
+                        color           = color,
+                        track_id        = tid,
+                        conf            = float(row.conf),
+                        tc              = float(row.track_confidence),
+                        source          = source,
+                        flash_alpha     = fa,
+                        scale           = scale,
+                        flash_color     = flash_col,
+                        cause_badge     = cause_badge,
+                        identity_info   = id_info,
+                        identity_active = identity_active,
                     )
 
             # --- Decay flash counters ---
@@ -595,7 +658,7 @@ def render(
                     del flash_state[tid]
 
             # --- HUD overlays ---
-            _draw_main_hud(frame, abs_idx, n_tracks, n_synthetic, this_frame_event_strs)
+            _draw_main_hud(frame, abs_idx, n_tracks, n_synthetic, this_frame_event_strs, identity_summary=identity_hud)
             _draw_event_log(frame, event_log, analysis=analysis)
 
             writer.write(frame)

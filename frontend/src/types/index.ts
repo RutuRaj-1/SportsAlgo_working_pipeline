@@ -257,6 +257,18 @@ export interface AnnotatedVideoInfo {
   codec: string
   stream_url?: string | null
   download_url?: string | null
+  generated_at?: string | null
+  source_video_sha256?: string | null
+  reconciliation_run_id?: string | null
+  identity_mapping_revision?: string | null
+  current_reconciliation_run_id?: string | null
+  current_identity_mapping_revision?: string | null
+  verified_tracklets_count?: number
+  verified_players_count?: number
+  current_verified_tracklets_count?: number
+  current_verified_players_count?: number
+  is_outdated?: boolean
+  outdated_reason?: string | null
 }
 
 export interface JobManifestResponse {
@@ -1259,12 +1271,70 @@ export interface CanonicalMappingSummary {
   verified_tracklet_coverage: number
   verified_tracklet_coverage_pct: number
   tracklets_per_canonical_player: number
+  multi_tracklet_players_count?: number
+  reappearance_associations_count?: number
+  reappearance_gaps_count?: number
+  reappearance_15_20s_gaps_count?: number
+  reconciliation_candidate_count?: number
+}
+
+export interface ReconciliationSummaryBrief {
+  reconciliation_status: string
+  reconciliation_run_id?: string | null
+  reconciliation_mode?: string | null
+  last_reconciliation_at?: string | null
+  candidate_count: number
+  player_candidate_count: number
+  tracklet_candidate_count: number
+  exclusion_count: number
+}
+
+export interface IdentityWorkspaceSummary {
+  schema_version: string
+  match_id: string
+  job_id?: string | null
+  source_video_sha256?: string | null
+  canonical_state: string
+  initialized: boolean
+  evidence_available: boolean
+  evidence_status: string
+  total_stage9_tracklets: number
+  total_canonical_players: number
+  human_verified_canonical_identities: number
+  verified_mapped_tracklets: number
+  unassigned_tracklets: number
+  candidate_associations_awaiting_review: number
+  multi_tracklet_players_count: number
+  reappearance_associations_count: number
+  reappearance_gaps_count: number
+  reappearance_15_20s_gaps_count: number
+  rejected_associations_count: number
+  memory_health: string
+  memory_revision?: string | null
+  reconciliation_status: string
+  reconciliation_run_id?: string | null
+  reconciliation_mode?: string | null
+  last_reconciliation_at?: string | null
+  last_updated?: string | null
+}
+
+export interface CanonicalPlayerDetailResponse {
+  schema_version: string
+  match_id: string
+  job_id: string
+  canonical_state: string
+  player: CanonicalPlayerCard
+  reappearances: ObservedSegmentGap[]
+  review_history: ReviewAuditEvent[]
+  reconciliation_summary?: ReconciliationSummaryBrief | null
+  last_updated?: string | null
 }
 
 export interface CanonicalPlayerMappingResponse {
   schema_version: string
   match_id: string
   job_id?: string | null
+  source_video_sha256?: string | null
   match_exists?: boolean
   job_exists?: boolean
   initialized: boolean
@@ -1285,6 +1355,8 @@ export interface CanonicalPlayerMappingResponse {
   evidence_error?: string | null
   roster_empty?: boolean
   fps?: number | null
+  last_updated?: string | null
+  reconciliation_summary?: ReconciliationSummaryBrief | null
   teams: CanonicalTeamSection[]
   players: CanonicalPlayerCard[]
   jersey_conflicts: JerseyConflict[]

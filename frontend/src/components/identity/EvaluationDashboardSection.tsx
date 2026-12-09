@@ -305,14 +305,26 @@ export const EvaluationDashboardSection: React.FC<EvaluationDashboardSectionProp
           </div>
         </div>
 
-        {datasets.length > 0 && frozenDatasets.length === 0 && (
+        {datasets.length === 0 ? (
+          <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-3 text-xs text-slate-300">
+            <strong>Status: NO_GROUND_TRUTH</strong> — Create and freeze an independent blind ground-truth dataset in the <strong>Ground Truth (Blind)</strong> tab before Re-ID accuracy can be measured.
+          </div>
+        ) : frozenDatasets.length === 0 ? (
           <div className="bg-amber-500/10 border border-amber-500/30 rounded-lg p-3 text-xs text-amber-200 flex items-center gap-2">
             <ShieldAlert className="w-4 h-4 shrink-0 text-amber-400" />
             <span>
-              Only DRAFT ground-truth datasets exist. DRAFT datasets cannot be evaluated until reviewed and frozen in the <strong>Ground Truth</strong> tab.
+              <strong>Status: DRAFT_GROUND_TRUTH / EVALUATION_BLOCKED</strong> — Only DRAFT ground-truth datasets exist. Freeze a dataset in the <strong>Ground Truth</strong> tab first.
             </span>
           </div>
-        )}
+        ) : recRuns.length === 0 ? (
+          <div className="bg-sky-500/10 border border-sky-500/30 rounded-lg p-3 text-xs text-sky-200">
+            <strong>Status: FROZEN_GROUND_TRUTH · NO_RECONCILIATION_RUN</strong> — Run reconciliation in the Reconciliation tab to generate candidates to benchmark.
+          </div>
+        ) : !evalDetail ? (
+          <div className="bg-emerald-500/10 border border-emerald-500/30 rounded-lg p-3 text-xs text-emerald-200">
+            <strong>Status: FROZEN_GROUND_TRUTH READY</strong> — Select frozen dataset and reconciliation run above, then click <strong>Run Re-ID Evaluation</strong>.
+          </div>
+        ) : null}
       </div>
 
       {error && (

@@ -1035,10 +1035,63 @@ def _build_annotated_video_info(
             "codec": "mp4v",
             "stream_url": None,
             "download_url": None,
+            "is_outdated": False,
+            "outdated_reason": None,
+            "generated_at": None,
+            "reconciliation_run_id": None,
+            "identity_mapping_revision": None,
+            "current_identity_mapping_revision": None,
+            "verified_tracklets_count": 0,
+            "verified_players_count": 0,
         }
     overlay_path = output_dir / "annotated_overlay.mp4"
     exists = overlay_path.is_file() and overlay_path.stat().st_size > 0
     size_bytes = int(overlay_path.stat().st_size) if exists else 0
+
+    meta_path = output_dir / "annotated_overlay_meta.json"
+    overlay_meta: Dict[str, Any] = {}
+    if meta_path.is_file():
+        try:
+            overlay_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            overlay_meta = {}
+
+    current_rev = None
+    current_rec_run = None
+    current_verified_trks = 0
+    current_verified_plrs = 0
+    try:
+        from src.identity import resolve_overlay_identity_map
+
+        cur = resolve_overlay_identity_map(match_id, job_id, store=get_local_store())
+        current_rev = cur.get("identity_mapping_revision")
+        current_rec_run = cur.get("reconciliation_run_id")
+        current_verified_trks = int(cur.get("verified_tracklets_count") or 0)
+        current_verified_plrs = int(cur.get("verified_players_count") or 0)
+    except Exception:
+        pass
+
+    is_outdated = False
+    outdated_reason: Optional[str] = None
+    if exists:
+        if not overlay_meta:
+            if current_verified_trks > 0 or current_rec_run:
+                is_outdated = True
+                outdated_reason = (
+                    "Existing annotated_overlay.mp4 predates canonical identity overlay metadata; regenerate to bake canonical IDs."
+                )
+        else:
+            if current_rev and overlay_meta.get("identity_mapping_revision") != current_rev:
+                is_outdated = True
+                outdated_reason = (
+                    f"Canonical identity mapping changed (video rev {overlay_meta.get('identity_mapping_revision')} != current {current_rev})."
+                )
+            elif current_rec_run and overlay_meta.get("reconciliation_run_id") != current_rec_run:
+                is_outdated = True
+                outdated_reason = (
+                    f"Reconciliation run updated ({overlay_meta.get('reconciliation_run_id')} -> {current_rec_run})."
+                )
+
     return {
         "available": exists,
         "job_id": job_id,
@@ -1048,6 +1101,18 @@ def _build_annotated_video_info(
         "codec": "mp4v",
         "stream_url": f"/api/media/matches/{match_id}/outputs/{job_id}/annotated_overlay.mp4" if exists else None,
         "download_url": f"/api/matches/{match_id}/jobs/{job_id}/annotated-video/download" if exists else None,
+        "generated_at": overlay_meta.get("generated_at"),
+        "source_video_sha256": overlay_meta.get("source_video_sha256"),
+        "reconciliation_run_id": overlay_meta.get("reconciliation_run_id"),
+        "identity_mapping_revision": overlay_meta.get("identity_mapping_revision"),
+        "current_reconciliation_run_id": current_rec_run,
+        "current_identity_mapping_revision": current_rev,
+        "verified_tracklets_count": overlay_meta.get("verified_tracklets_count", 0),
+        "verified_players_count": overlay_meta.get("verified_players_count", 0),
+        "current_verified_tracklets_count": current_verified_trks,
+        "current_verified_players_count": current_verified_plrs,
+        "is_outdated": is_outdated,
+        "outdated_reason": outdated_reason,
     }
 
 
@@ -1078,7 +1143,9 @@ def generate_job_annotated_video(
     payload: Optional[AnnotatedVideoRenderRequest] = None,
 ):
     from src.exp_det_track.render_overlay import render as render_annotated_overlay
+    from src.identity import resolve_overlay_identity_map
     from src.pipeline.model_registry import compute_sha256
+    from src.storage.local_store import _utc_now
 
     req = payload or AnnotatedVideoRenderRequest()
     store = get_local_store()
@@ -1105,22 +1172,40 @@ def generate_job_annotated_video(
 
     overlay_path = out_dir / "annotated_overlay.mp4"
     with _annotated_video_lock:
-        if overlay_path.is_file() and overlay_path.stat().st_size > 0 and not req.force:
+        pre_info = _build_annotated_video_info(match_id, job_id, out_dir)
+        if pre_info["available"] and not req.force and not pre_info.get("is_outdated"):
             return {
                 "ok": True,
                 "generated": False,
                 "match_id": match_id,
                 "job_id": job_id,
-                "message": "Annotated overlay video already exists.",
-                "annotated_video": _build_annotated_video_info(match_id, job_id, out_dir),
+                "message": "Annotated overlay video is already up to date with current canonical identity mappings.",
+                "annotated_video": pre_info,
             }
 
         try:
+            overlay_identity = resolve_overlay_identity_map(match_id, job_id, store=store)
             render_annotated_overlay(
                 exp_id=str(out_dir),
                 video_path=str(video_abs),
                 out_path=str(overlay_path),
                 scale=req.scale,
+                identity_overlay=overlay_identity,
+            )
+            meta_payload = {
+                "schema_version": "1.0.0",
+                "match_id": match_id,
+                "job_id": job_id,
+                "source_video_sha256": overlay_identity.get("source_video_sha256"),
+                "reconciliation_run_id": overlay_identity.get("reconciliation_run_id"),
+                "identity_mapping_revision": overlay_identity.get("identity_mapping_revision"),
+                "verified_tracklets_count": overlay_identity.get("verified_tracklets_count", 0),
+                "verified_players_count": overlay_identity.get("verified_players_count", 0),
+                "generated_at": _utc_now(),
+            }
+            (out_dir / "annotated_overlay_meta.json").write_text(
+                json.dumps(meta_payload, indent=2),
+                encoding="utf-8",
             )
         except Exception as exc:
             logger.exception("Failed rendering annotated overlay video for %s/%s", match_id, job_id)
@@ -1161,7 +1246,7 @@ def generate_job_annotated_video(
         "generated": True,
         "match_id": match_id,
         "job_id": job_id,
-        "message": "Generated annotated_overlay.mp4 from stage_9_final.parquet.",
+        "message": "Generated annotated_overlay.mp4 with canonical identity mappings.",
         "annotated_video": _build_annotated_video_info(match_id, job_id, out_dir),
     }
 
@@ -2498,6 +2583,16 @@ def get_review_audit_history(
         raise _handle_storage_error(exc)
 
 
+@router.get("/matches/{match_id}/identity/summary")
+def get_match_identity_summary(match_id: str, job_id: Optional[str] = Query(None)):
+    from src.identity import build_identity_workspace_summary
+
+    try:
+        return build_identity_workspace_summary(match_id, job_id=job_id, store=get_local_store())
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
 @router.get("/matches/{match_id}/canonical-players")
 def get_match_canonical_players(match_id: str, job_id: Optional[str] = Query(None)):
     from src.identity import build_canonical_player_mapping_workspace, resolve_latest_cv_job
@@ -2510,6 +2605,106 @@ def get_match_canonical_players(match_id: str, job_id: Optional[str] = Query(Non
             latest = resolve_latest_cv_job(match_id, store=store)
             target_job_id = latest["job_id"] if latest else None
         return build_canonical_player_mapping_workspace(match_id, target_job_id, store=store)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/identity/canonical-players")
+def get_job_canonical_players(match_id: str, job_id: str):
+    from src.identity import build_canonical_player_mapping_workspace
+
+    try:
+        return build_canonical_player_mapping_workspace(match_id, job_id, store=get_local_store())
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/identity/tracklet-associations")
+def list_job_tracklet_associations(match_id: str, job_id: str):
+    from src.identity import list_tracklet_associations_for_job
+
+    try:
+        return list_tracklet_associations_for_job(match_id, job_id, store=get_local_store())
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/identity/unassigned-tracklets")
+def list_job_unassigned_tracklets(
+    match_id: str,
+    job_id: str,
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+):
+    return list_match_tracklets(
+        match_id,
+        assigned_status="unassigned",
+        job_id=job_id,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.post("/matches/{match_id}/jobs/{job_id}/identity/reconciliation/run")
+def run_job_shadow_reconciliation_alias(
+    match_id: str,
+    job_id: str,
+    payload: Optional[ReconciliationRunRequest] = None,
+):
+    return run_job_shadow_reconciliation(match_id, job_id, payload=payload)
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/identity/reconciliation/runs/{run_id}")
+def get_job_reconciliation_run_detail(match_id: str, job_id: str, run_id: str):
+    from src.identity.reconciliation import ShadowReconciliationService
+
+    try:
+        svc = ShadowReconciliationService(match_id, store=get_local_store())
+        status_doc = svc.get_reconciliation_status(job_id, run_id=run_id)
+        cands_doc = svc.get_reconciliation_candidates(job_id, run_id=run_id, limit=200, offset=0)
+        return {
+            **status_doc,
+            "candidates_total": cands_doc.get("total", 0),
+            "exclusions_total": len(cands_doc.get("exclusions") or []),
+            "candidates_preview": cands_doc.get("candidates", [])[:25],
+        }
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/identity/player/{player_id}")
+def get_job_canonical_player_detail(match_id: str, job_id: str, player_id: str):
+    from src.identity import get_canonical_player_detail
+
+    try:
+        return get_canonical_player_detail(match_id, job_id, player_id, store=get_local_store())
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/identity/player/{player_id}/reappearances")
+def get_job_canonical_player_reappearances(match_id: str, job_id: str, player_id: str):
+    from src.identity import get_canonical_player_detail
+
+    try:
+        detail = get_canonical_player_detail(match_id, job_id, player_id, store=get_local_store())
+        card = detail["player"]
+        reapps = detail["reappearances"]
+        gaps_15_20s = [
+            g
+            for g in reapps
+            if not g.get("overlaps") and g.get("gap_seconds") is not None and 15.0 <= float(g["gap_seconds"]) <= 20.0
+        ]
+        return {
+            "match_id": match_id,
+            "job_id": job_id,
+            "player_id": player_id,
+            "player_name": card["player_name"],
+            "associated_tracklets": card["associated_tracklets"],
+            "reappearances": reapps,
+            "gaps_15_20s": gaps_15_20s,
+            "reconciliation_run_id": (detail.get("reconciliation_summary") or {}).get("reconciliation_run_id"),
+        }
     except StorageError as exc:
         raise _handle_storage_error(exc)
 

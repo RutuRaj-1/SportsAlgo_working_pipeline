@@ -2,10 +2,12 @@
 import type {
   AnnotatedVideoInfo,
   AnalysisSummary,
+  CanonicalPlayerDetailResponse,
   CanonicalPlayerMappingResponse,
   DashboardStats,
   HumanReviewSubmitPayload,
   IdentityReviewRecord,
+  IdentityWorkspaceSummary,
   Match,
   PipelineDefinition,
   ProcessingJob,
@@ -983,6 +985,24 @@ export async function fetchCanonicalPlayerMapping(
 ): Promise<CanonicalPlayerMappingResponse> {
   const qs = jobId ? `?job_id=${encodeURIComponent(jobId)}` : ''
   return request<CanonicalPlayerMappingResponse>(`/matches/${matchId}/canonical-players${qs}`)
+}
+
+export async function fetchIdentitySummary(
+  matchId: string,
+  jobId?: string | null
+): Promise<IdentityWorkspaceSummary> {
+  const qs = jobId ? `?job_id=${encodeURIComponent(jobId)}` : ''
+  return request<IdentityWorkspaceSummary>(`/matches/${matchId}/identity/summary${qs}`)
+}
+
+export async function fetchCanonicalPlayerDetail(
+  matchId: string,
+  jobId: string,
+  playerId: string
+): Promise<CanonicalPlayerDetailResponse> {
+  return request<CanonicalPlayerDetailResponse>(
+    `/matches/${matchId}/jobs/${encodeURIComponent(jobId)}/identity/player/${encodeURIComponent(playerId)}`
+  )
 }
 
 export async function generateJobAnnotatedVideo(

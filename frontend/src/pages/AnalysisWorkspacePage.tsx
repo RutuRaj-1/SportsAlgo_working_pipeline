@@ -603,15 +603,21 @@ export const AnalysisWorkspacePage: React.FC = () => {
             <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="space-y-1">
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 flex-wrap">
                     <Film className="w-4 h-4 text-emerald-400" />
                     <h2 className="text-sm font-semibold text-white">
                       Annotated Tracking Overlay Video
                     </h2>
                     {summary.annotated_video?.available ? (
-                      <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/10 text-emerald-300 border border-emerald-500/30">
-                        Ready ({(summary.annotated_video.size_bytes / (1024 * 1024)).toFixed(1)} MB)
-                      </span>
+                      summary.annotated_video.is_outdated ? (
+                        <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-amber-500/15 text-amber-300 border border-amber-500/40">
+                          Outdated (Identity Mapping Updated — Re-render Required)
+                        </span>
+                      ) : (
+                        <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/10 text-emerald-300 border border-emerald-500/30">
+                          Ready ({(summary.annotated_video.size_bytes / (1024 * 1024)).toFixed(1)} MB)
+                        </span>
+                      )
                     ) : (
                       <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-amber-500/10 text-amber-300 border border-amber-500/30">
                         Not Rendered Yet
@@ -620,8 +626,19 @@ export const AnalysisWorkspacePage: React.FC = () => {
                   </div>
                   <p className="text-xs text-slate-400">
                     <code>{summary.annotated_video?.relative_path || `matches/${matchId}/outputs/${summary.job_id}/annotated_overlay.mp4`}</code>
-                    {' '}• Bounding boxes, persistent Stage 9 track IDs, synthetic markers, and emerge/gone event HUD ({summary.annotated_video?.codec || 'mp4v'}).
+                    {' '}• Renders verified canonical player IDs + Stage 9 tracklet IDs ({summary.annotated_video?.codec || 'mp4v'}).
+                    {summary.annotated_video?.identity_mapping_revision && (
+                      <span className="ml-1.5 text-slate-300 font-mono">
+                        rev {summary.annotated_video.identity_mapping_revision}
+                        {summary.annotated_video.verified_tracklets_count != null
+                          ? ` • ${summary.annotated_video.verified_tracklets_count} verified tracklet(s)`
+                          : ''}
+                      </span>
+                    )}
                   </p>
+                  {summary.annotated_video?.outdated_reason && (
+                    <p className="text-[11px] text-amber-300 mt-1">{summary.annotated_video.outdated_reason}</p>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">

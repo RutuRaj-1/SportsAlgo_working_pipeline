@@ -4,7 +4,11 @@ from .candidate_ranker import CANDIDATE_SCHEMA_VERSION, generate_candidates_for_
 from .canonical_mapping import (
     CANONICAL_MAPPING_SCHEMA_VERSION,
     build_canonical_player_mapping_workspace,
+    build_identity_workspace_summary,
     compute_chronological_segment_gaps,
+    get_canonical_player_detail,
+    list_tracklet_associations_for_job,
+    resolve_overlay_identity_map,
     summarize_canonical_tracklet_states,
 )
 from .contracts import (

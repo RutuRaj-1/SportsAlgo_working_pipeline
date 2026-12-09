@@ -21,19 +21,25 @@ import {
 import type {
   AnalysisSummary,
   CanonicalPlayerCard,
+  CanonicalPlayerDetailResponse,
   CanonicalPlayerMappingResponse,
   EvidenceSamplesResponse,
   ProcessingJob,
+  ReconciliationCandidate,
   RosterManifest,
   Tracklet,
 } from '@/types'
 import {
   ApiError,
   fetchAnalysisSummary,
+  fetchCanonicalPlayerDetail,
   fetchCanonicalPlayerMapping,
   fetchEvidenceSamples,
+  fetchReconciliationCandidates,
   fetchTracklets,
+  generateJobAnnotatedVideo,
   generateMatchIdentity,
+  runJobReconciliation,
   submitIdentityReview,
 } from '@/services/api'
 import {
@@ -94,6 +100,8 @@ export const CanonicalPlayerMappingSection: React.FC<CanonicalPlayerMappingSecti
   const [analysis, setAnalysis] = useState<AnalysisSummary | null>(null)
   const [evidenceSamples, setEvidenceSamples] = useState<EvidenceSamplesResponse | null>(null)
   const [selectedPlayerId, setSelectedPlayerId] = useState<string | null>(null)
+  const [selectedPlayerDetail, setSelectedPlayerDetail] = useState<CanonicalPlayerDetailResponse | null>(null)
+  const [recCandidatesByTrk, setRecCandidatesByTrk] = useState<Record<string, ReconciliationCandidate[]>>({})
 
   const [unassigned, setUnassigned] = useState<Tracklet[]>([])
   const [unassignedTotal, setUnassignedTotal] = useState(0)
@@ -105,6 +113,8 @@ export const CanonicalPlayerMappingSection: React.FC<CanonicalPlayerMappingSecti
   const [loading, setLoading] = useState(false)
   const [queueLoading, setQueueLoading] = useState(false)
   const [generatingEvidence, setGeneratingEvidence] = useState(false)
+  const [runningReconciliation, setRunningReconciliation] = useState(false)
+  const [regeneratingVideo, setRegeneratingVideo] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [mappingError, setMappingError] = useState<CanonicalApiFailureInfo | null>(null)
   const [trackletsError, setTrackletsError] = useState<CanonicalApiFailureInfo | null>(null)
@@ -212,9 +222,101 @@ export const CanonicalPlayerMappingSection: React.FC<CanonicalPlayerMappingSecti
       setAnalysis(null)
     }
 
+    // Fetch latest persisted reconciliation candidates (best-effort) so unassigned queue displays reappearance suggestions
+    if (mapSettled.status === 'fulfilled' && mapSettled.value.reconciliation_summary?.reconciliation_run_id) {
+      try {
+        const cResp = await fetchReconciliationCandidates(matchId, jobId, {
+          run_id: mapSettled.value.reconciliation_summary.reconciliation_run_id,
+          limit: 200,
+          offset: 0,
+        })
+        const grouped: Record<string, ReconciliationCandidate[]> = {}
+        for (const cand of cResp.candidates || []) {
+          if (!grouped[cand.source_tracklet_id]) grouped[cand.source_tracklet_id] = []
+          grouped[cand.source_tracklet_id].push(cand)
+        }
+        setRecCandidatesByTrk(grouped)
+      } catch {
+        setRecCandidatesByTrk({})
+      }
+    } else {
+      setRecCandidatesByTrk({})
+    }
+
     setLoading(false)
     setQueueLoading(false)
   }, [matchId, jobId, unassignedOffset])
+
+  useEffect(() => {
+    if (!matchId || !jobId || !selectedPlayerId || !mapping?.initialized) {
+      setSelectedPlayerDetail(null)
+      return
+    }
+    let cancelled = false
+    fetchCanonicalPlayerDetail(matchId, jobId, selectedPlayerId)
+      .then((res) => {
+        if (!cancelled) setSelectedPlayerDetail(res)
+      })
+      .catch(() => {
+        if (!cancelled) setSelectedPlayerDetail(null)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [matchId, jobId, selectedPlayerId, mapping?.last_updated, mapping?.initialized])
+
+  const handleRunRetrospectiveReconciliation = async () => {
+    if (!matchId || !jobId || runningReconciliation) return
+    try {
+      setRunningReconciliation(true)
+      setError(null)
+      setNotice(null)
+      const res = await runJobReconciliation(matchId, jobId, {
+        reconciliation_mode: 'RETROSPECTIVE',
+        force_rebuild: true,
+      })
+      const runId = res.manifest?.reconciliation_run_id
+      setNotice(
+        `Retrospective reconciliation complete (${runId || 'run'}) • ${
+          res.run_metrics?.total_candidates ?? res.manifest?.candidate_count ?? 0
+        } candidate(s) ready for review.`
+      )
+      await loadCanonicalWorkspace(unassignedOffset)
+      await onReviewCommitted()
+    } catch (err: any) {
+      setError(
+        err instanceof ApiError
+          ? `${err.url || ''} -> HTTP ${err.status}: ${err.detail}`
+          : err?.message || 'Failed to run retrospective reconciliation.'
+      )
+    } finally {
+      setRunningReconciliation(false)
+    }
+  }
+
+  const handleRegenerateAnnotatedVideo = async () => {
+    if (!matchId || !jobId || regeneratingVideo) return
+    try {
+      setRegeneratingVideo(true)
+      setError(null)
+      setNotice(null)
+      const res = await generateJobAnnotatedVideo(matchId, jobId, { force: true })
+      setNotice(
+        `${res.message} (rev ${res.annotated_video?.identity_mapping_revision || 'updated'}, ${
+          res.annotated_video?.verified_tracklets_count ?? 0
+        } verified tracklet(s)).`
+      )
+      await loadCanonicalWorkspace(unassignedOffset)
+    } catch (err: any) {
+      setError(
+        err instanceof ApiError
+          ? `${err.url || ''} -> HTTP ${err.status}: ${err.detail}`
+          : err?.message || 'Failed to regenerate canonical annotated video.'
+      )
+    } finally {
+      setRegeneratingVideo(false)
+    }
+  }
 
   const handleGenerateEvidence = async () => {
     if (!matchId || !jobId || generatingEvidence) return
@@ -402,6 +504,24 @@ export const CanonicalPlayerMappingSection: React.FC<CanonicalPlayerMappingSecti
             )}
             <button
               type="button"
+              disabled={generatingEvidence}
+              onClick={handleGenerateEvidence}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-700 hover:border-slate-600 text-xs text-slate-200 disabled:opacity-45"
+            >
+              {generatingEvidence && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              {mapping?.initialized ? 'Refresh Evidence / Memory' : 'Initialize Evidence'}
+            </button>
+            <button
+              type="button"
+              disabled={runningReconciliation || !mapping?.initialized}
+              onClick={handleRunRetrospectiveReconciliation}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-500/20 border border-sky-500/40 hover:bg-sky-500/30 text-xs text-sky-200 font-medium disabled:opacity-45"
+            >
+              {runningReconciliation && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              Run Retrospective Reconciliation
+            </button>
+            <button
+              type="button"
               disabled={loading}
               onClick={() => loadCanonicalWorkspace(unassignedOffset)}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-700 hover:border-slate-600 text-xs text-slate-200"
@@ -412,51 +532,139 @@ export const CanonicalPlayerMappingSection: React.FC<CanonicalPlayerMappingSecti
           </div>
         </div>
 
+        {/* Job, Reconciliation Run & Provenance Bar */}
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-400 bg-slate-950/60 border border-slate-800/80 rounded-lg px-3 py-2 tabular-nums">
+          <span>
+            <strong className="text-slate-300">Job ID:</strong> <code className="text-emerald-300">{jobId}</code>
+          </span>
+          <span>
+            <strong className="text-slate-300">Video SHA-256:</strong>{' '}
+            <code className="text-slate-300">{mapping?.source_video_sha256 ? mapping.source_video_sha256.slice(0, 12) : '—'}</code>
+          </span>
+          <span>
+            <strong className="text-slate-300">Reconciliation Run:</strong>{' '}
+            <code className="text-sky-300">
+              {mapping?.reconciliation_summary?.reconciliation_run_id || 'NOT_RUN'}
+            </code>
+            {mapping?.reconciliation_summary?.reconciliation_mode && (
+              <span className="ml-1 text-slate-400">({mapping.reconciliation_summary.reconciliation_mode})</span>
+            )}
+          </span>
+          <span>
+            <strong className="text-slate-300">Reconciliation Status:</strong>{' '}
+            <span className="text-slate-200">{mapping?.reconciliation_summary?.reconciliation_status || 'NOT_RUN'}</span>
+          </span>
+          <span>
+            <strong className="text-slate-300">Last Updated:</strong>{' '}
+            <span className="text-slate-300">
+              {mapping?.last_updated ? new Date(mapping.last_updated).toLocaleTimeString() : '—'}
+            </span>
+          </span>
+        </div>
+
         {mapping?.summary && (
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs tabular-nums">
             <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
-              <span className="text-slate-400 block">Verified Canonical Players</span>
+              <span className="text-slate-400 block">Stage 9 Tracklets</span>
+              <span className="text-lg font-bold text-white">{mapping.summary.total_tracklets}</span>
+              <span className="text-[10px] text-slate-500 block">
+                {mapping.summary.verified_mapped_tracklets} verified ({mapping.summary.verified_tracklet_coverage_pct.toFixed(1)}%)
+              </span>
+            </div>
+            <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
+              <span className="text-slate-400 block">Canonical Players</span>
               <span className="text-lg font-bold text-emerald-300">
                 {mapping.summary.unique_verified_canonical_players}
               </span>
               <span className="text-[10px] text-slate-500 block">
-                of {mapping.summary.active_roster_players ?? 0} active roster players
-              </span>
-            </div>
-            <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
-              <span className="text-slate-400 block">Verified Mapped Tracklets</span>
-              <span className="text-lg font-bold text-white">
-                {mapping.summary.verified_mapped_tracklets} / {mapping.summary.total_tracklets}
-              </span>
-              <span className="text-[10px] text-slate-500 block">
-                {mapping.summary.verified_tracklet_coverage_pct.toFixed(1)}% coverage
+                verified of {mapping.summary.active_roster_players ?? 0} active roster
               </span>
             </div>
             <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
               <span className="text-slate-400 block">Unassigned Tracklets</span>
               <span className="text-lg font-bold text-amber-300">{mapping.summary.unassigned_tracklets}</span>
               <span className="text-[10px] text-slate-500 block">
-                {mapping.summary.pending_identity_review_tracklets} pending review
+                {mapping.summary.pending_identity_review_tracklets} awaiting review
               </span>
             </div>
             <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
-              <span className="text-slate-400 block">Candidates Proposed</span>
-              <span className="text-lg font-bold text-sky-300">{mapping.summary.candidate_available_tracklets}</span>
-              <span className="text-[10px] text-slate-500 block">Unverified suggestions</span>
+              <span className="text-slate-400 block">Candidates Awaiting Review</span>
+              <span className="text-lg font-bold text-sky-300">
+                {mapping.summary.candidate_available_tracklets}
+              </span>
+              <span className="text-[10px] text-slate-500 block">
+                {mapping.summary.reconciliation_candidate_count ?? 0} reconciliation proposal(s)
+              </span>
             </div>
             <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
-              <span className="text-slate-400 block">Deferred / Unknown / Rej</span>
+              <span className="text-slate-400 block">Reappearances / Multi-Trk</span>
+              <span className="text-lg font-bold text-white">
+                {mapping.summary.reappearance_associations_count ?? 0} / {mapping.summary.multi_tracklet_players_count ?? 0}
+              </span>
+              <span className="text-[10px] text-slate-500 block">
+                {mapping.summary.reappearance_gaps_count ?? 0} gap(s) ({mapping.summary.reappearance_15_20s_gaps_count ?? 0} in 15–20s)
+              </span>
+            </div>
+            <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
+              <span className="text-slate-400 block">Rejected / Unknown / Mem</span>
               <span className="text-lg font-bold text-slate-200">
-                {mapping.summary.deferred_tracklets} / {mapping.summary.unknown_tracklets} / {mapping.summary.rejected_tracklets}
+                {mapping.summary.rejected_tracklets} / {mapping.summary.unknown_tracklets}
               </span>
-              <span className="text-[10px] text-slate-500 block">Preserved non-assigned states</span>
-            </div>
-            <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
-              <span className="text-slate-400 block">Tracklets / Canonical Player</span>
-              <span className="text-lg font-bold text-white">{mapping.summary.tracklets_per_canonical_player.toFixed(2)}</span>
               <span className="text-[10px] text-slate-500 block">
                 Memory: {mapping.identity_memory?.memory_health || 'UNINITIALIZED'}
               </span>
+            </div>
+          </div>
+        )}
+
+        {/* Canonical Annotated Video Sync Status Banner */}
+        {analysis?.annotated_video && (
+          <div
+            className={`rounded-lg border px-3.5 py-2.5 text-xs flex flex-wrap items-center justify-between gap-3 ${
+              analysis.annotated_video.is_outdated
+                ? 'bg-amber-500/10 border-amber-500/30 text-amber-100'
+                : 'bg-slate-950/70 border-slate-800 text-slate-300'
+            }`}
+          >
+            <div className="space-y-0.5">
+              <div className="font-semibold flex items-center gap-2">
+                <span>
+                  Annotated Video:{' '}
+                  {analysis.annotated_video.available
+                    ? analysis.annotated_video.is_outdated
+                      ? 'Outdated — Identity Mapping Updated'
+                      : 'Synced With Canonical Mapping'
+                    : 'Not Rendered Yet'}
+                </span>
+                {analysis.annotated_video.identity_mapping_revision && (
+                  <code className="text-[10px] px-1.5 py-0.5 rounded bg-slate-900 text-emerald-300">
+                    rev {analysis.annotated_video.identity_mapping_revision}
+                  </code>
+                )}
+              </div>
+              {analysis.annotated_video.outdated_reason && (
+                <div className="text-[11px] text-amber-200/90">{analysis.annotated_video.outdated_reason}</div>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              {analysis.annotated_video.download_url && (
+                <a
+                  href={analysis.annotated_video.download_url}
+                  download={analysis.annotated_video.filename}
+                  className="px-2.5 py-1.5 rounded-lg border border-slate-700 hover:border-slate-600 text-slate-200"
+                >
+                  Download MP4
+                </a>
+              )}
+              <button
+                type="button"
+                disabled={regeneratingVideo}
+                onClick={handleRegenerateAnnotatedVideo}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-semibold disabled:opacity-45"
+              >
+                {regeneratingVideo && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                {analysis.annotated_video.available ? 'Regenerate Canonical Video' : 'Generate Canonical Video'}
+              </button>
             </div>
           </div>
         )}
@@ -830,6 +1038,26 @@ export const CanonicalPlayerMappingSection: React.FC<CanonicalPlayerMappingSecti
                     })}
                   </div>
                 )}
+                {selectedPlayerDetail && selectedPlayerDetail.review_history.length > 0 && (
+                  <div className="pt-2 border-t border-slate-800 space-y-1.5">
+                    <div className="text-[11px] font-semibold text-slate-300">
+                      Human Verification Provenance ({selectedPlayerDetail.review_history.length} event(s))
+                    </div>
+                    <div className="max-h-28 overflow-y-auto space-y-1 text-[11px] text-slate-400">
+                      {selectedPlayerDetail.review_history.slice(0, 6).map((ev, evIdx) => (
+                        <div key={ev.review_id || `rev_${evIdx}`} className="flex flex-wrap items-center justify-between gap-2 bg-slate-950/60 border border-slate-800 rounded px-2.5 py-1">
+                          <span>
+                            <strong className="text-slate-200">{ev.action}</strong> on{' '}
+                            <code className="text-emerald-300">{ev.tracklet_id}</code> by {ev.reviewer}
+                          </span>
+                          <span className="text-[10px] text-slate-500 font-mono">
+                            {new Date(ev.timestamp).toLocaleString()}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </>
             )}
           </section>
@@ -979,6 +1207,107 @@ export const CanonicalPlayerMappingSection: React.FC<CanonicalPlayerMappingSecti
                         No representative crops stored for this tracklet.
                       </div>
                     )}
+
+                    {/* Candidate Player Suggestions (Reconciliation / Static Reference) */}
+                    {(() => {
+                      const trkKey = selectedUnassignedTrack.tracklet_id || ''
+                      const recCands = recCandidatesByTrk[trkKey] || []
+                      const staticCands = selectedUnassignedTrack.candidates || []
+                      if (recCands.length === 0 && staticCands.length === 0) return null
+                      return (
+                        <div className="bg-slate-900/70 border border-sky-500/30 rounded-lg p-2.5 space-y-2">
+                          <div className="text-[11px] font-semibold text-sky-300">
+                            Unverified Identity Proposals ({recCands.length + staticCands.length})
+                          </div>
+                          {recCands.slice(0, 2).map((rc) => {
+                            const cr = rc.canonical_resolution
+                            const resolvedPid = rc.target_player_id || cr?.resolved_player_id || null
+                            const resolvedName =
+                              rc.target_player_name ||
+                              cr?.resolved_player_name ||
+                              rc.target_tracklet_id ||
+                              'Candidate'
+                            const eligibleAssign = Boolean(
+                              resolvedPid && (rc.candidate_type === 'PLAYER_REAPPEARANCE_CANDIDATE' || cr?.eligible_for_canonical_assignment)
+                            )
+                            return (
+                              <div
+                                key={rc.candidate_id}
+                                className="flex flex-wrap items-center justify-between gap-2 bg-slate-950/70 border border-slate-800 rounded p-2 text-[11px]"
+                              >
+                                <div>
+                                  <span className="font-semibold text-white">{resolvedName}</span>{' '}
+                                  <span className="text-slate-400">
+                                    • sim={rc.appearance_similarity.toFixed(3)}
+                                    {rc.temporal_gap_seconds != null ? ` • gap=${rc.temporal_gap_seconds.toFixed(1)}s` : ''}
+                                  </span>
+                                  <span className="block text-[10px] text-slate-500">{rc.candidate_type}</span>
+                                </div>
+                                <div className="flex items-center gap-1.5">
+                                  {eligibleAssign && resolvedPid && (
+                                    <button
+                                      type="button"
+                                      disabled={submitting}
+                                      onClick={() => {
+                                        setAssignDialog({
+                                          track: {
+                                            track_id: selectedUnassignedTrack.track_id,
+                                            tracklet_id: selectedUnassignedTrack.tracklet_id,
+                                            start_frame: selectedUnassignedTrack.start_frame,
+                                            end_frame: selectedUnassignedTrack.end_frame,
+                                            first_timestamp_s: selectedUnassignedTrack.first_timestamp_s,
+                                            last_timestamp_s: selectedUnassignedTrack.last_timestamp_s,
+                                            appearance_status: selectedUnassignedTrack.embedding_quality || undefined,
+                                            crops: selectedUnassignedTrack.crops,
+                                          },
+                                          action: 'manual_assign',
+                                          targetPlayerId: resolvedPid,
+                                          reason: `Approved reconciliation proposal ${rc.candidate_id} (sim=${rc.appearance_similarity.toFixed(3)})`,
+                                        })
+                                        setAssignNotes('')
+                                        setAckOverlap(false)
+                                      }}
+                                      className="px-2 py-1 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 font-semibold"
+                                    >
+                                      Assign
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    disabled={submitting}
+                                    onClick={async () => {
+                                      if (!jobId || submitting) return
+                                      try {
+                                        setSubmitting(true)
+                                        await submitIdentityReview(matchId, {
+                                          track_id: selectedUnassignedTrack.track_id,
+                                          job_id: jobId,
+                                          action: 'reject',
+                                          candidate_id: rc.candidate_id,
+                                          assigned_player_id: resolvedPid || undefined,
+                                          reviewer: reviewerName.trim() || 'Analyst',
+                                          notes: `Rejected proposal ${rc.candidate_id}`,
+                                        })
+                                        setNotice(`Rejected candidate ${rc.candidate_id} (cannot-link recorded).`)
+                                        await loadCanonicalWorkspace(unassignedOffset)
+                                        await onReviewCommitted()
+                                      } catch (err: any) {
+                                        setError(err?.message || 'Failed to reject candidate.')
+                                      } finally {
+                                        setSubmitting(false)
+                                      }
+                                    }}
+                                    className="px-2 py-1 rounded bg-rose-500/10 border border-rose-500/30 text-rose-300"
+                                  >
+                                    Reject
+                                  </button>
+                                </div>
+                              </div>
+                            )
+                          })}
+                        </div>
+                      )
+                    })()}
 
                     <div className="flex flex-wrap items-center gap-2 pt-1">
                       <button
