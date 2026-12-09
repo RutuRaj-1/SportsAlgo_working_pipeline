@@ -209,12 +209,24 @@ export interface JobEventRecord {
   details?: Record<string, any> | null
 }
 
+export interface AnnotatedVideoInfo {
+  available: boolean
+  job_id?: string | null
+  filename: string
+  relative_path?: string | null
+  size_bytes: number
+  codec: string
+  stream_url?: string | null
+  download_url?: string | null
+}
+
 export interface JobManifestResponse {
   match_id: string
   job_id: string
   job: ProcessingJob
   manifest?: Record<string, any> | null
   tracking_metrics?: Record<string, any> | null
+  annotated_video?: AnnotatedVideoInfo | null
 }
 
 export interface ActivityEvent {
@@ -394,6 +406,7 @@ export interface AnalysisSummary {
   }
   tracking_metrics?: Record<string, any> | null
   manifest?: Record<string, any> | null
+  annotated_video?: AnnotatedVideoInfo | null
   scientific_integrity?: {
     ground_truth_labels_available: boolean
     accuracy_metrics: string

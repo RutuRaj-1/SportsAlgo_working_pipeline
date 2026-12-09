@@ -359,6 +359,121 @@ class TestApiReadinessGatesAndRecovery(unittest.TestCase):
         self.assertIn("restart", recovered_job["error_message"].lower())
         self.assertEqual(self.store.get_match(m_id).status, "failed")
 
+    def test_annotated_video_config_and_on_demand_endpoint(self):
+        cfg_default = build_effective_job_config(
+            pipeline_id="deep_eiou_swin6",
+            match_id="m_cfg",
+            identification_condition="Standard Jerseys",
+            input_analysis_id="ana_cfg",
+            active_video_relative_path="matches/m_cfg/input/video/original_video.mp4",
+            source_video_sha256="abc",
+            output_dir_abs="C:/nonexistent",
+        )
+        self.assertEqual(cfg_default.env_overrides["RENDER_ANNOTATED_VIDEO"], "1")
+        self.assertTrue(cfg_default.parameters_snapshot["render_annotated_video"])
+
+        cfg_disabled = build_effective_job_config(
+            pipeline_id="deep_eiou_swin6",
+            match_id="m_cfg",
+            identification_condition="Standard Jerseys",
+            input_analysis_id="ana_cfg",
+            active_video_relative_path="matches/m_cfg/input/video/original_video.mp4",
+            source_video_sha256="abc",
+            output_dir_abs="C:/nonexistent",
+            raw_parameters={"render_annotated_video": False},
+        )
+        self.assertEqual(cfg_disabled.env_overrides["RENDER_ANNOTATED_VIDEO"], "0")
+        self.assertFalse(cfg_disabled.parameters_snapshot["render_annotated_video"])
+
+        c = self.client
+        m = c.post(
+            "/api/matches",
+            json={
+                "name": "Overlay Test Match",
+                "match_date": "2026-12-09",
+                "team_a": "Alpha",
+                "team_b": "Beta",
+                "competition_format": "League",
+                "player_identification_conditions": "Standard Jerseys",
+            },
+        ).json()
+        m_id = m["match_id"]
+        v_bytes = _make_dummy_mp4_bytes(6)
+        self.assertEqual(
+            c.post(f"/api/matches/{m_id}/video", files={"video": ("tiny.mp4", v_bytes, "video/mp4")}).status_code,
+            200,
+        )
+
+        job = self.store.create_job(
+            m_id,
+            pipeline_id="deep_eiou_swin6",
+            pipeline_name="SportsAlgo Deep-EIoU + Swin6 BPBReID",
+            configuration={},
+            job_type="cv_pipeline",
+            status=JobStatus.COMPLETED,
+            current_stage="Completed",
+        )
+        out_dir = self.store.get_job_output_dir(m_id, job.job_id)
+        pd.DataFrame(
+            [
+                {
+                    "frame_id": 0,
+                    "track_id": 12,
+                    "x1": 20.0,
+                    "y1": 50.0,
+                    "x2": 60.0,
+                    "y2": 170.0,
+                    "conf": 0.9,
+                    "track_confidence": 0.92,
+                    "is_synthetic": False,
+                    "box_source": "real",
+                },
+                {
+                    "frame_id": 1,
+                    "track_id": 12,
+                    "x1": 25.0,
+                    "y1": 50.0,
+                    "x2": 65.0,
+                    "y2": 170.0,
+                    "conf": 0.88,
+                    "track_confidence": 0.92,
+                    "is_synthetic": False,
+                    "box_source": "real",
+                },
+            ]
+        ).to_parquet(out_dir / "stage_9_final.parquet", index=False)
+        evaluate_tracking_outputs(
+            out_dir,
+            exp_id=f"exp_{m_id}",
+            match_id=m_id,
+            job_id=job.job_id,
+            fps_hint=25.0,
+        )
+
+        before_an = c.get(f"/api/matches/{m_id}/analysis").json()
+        self.assertFalse(before_an["annotated_video"]["available"])
+
+        gen = c.post(f"/api/matches/{m_id}/jobs/{job.job_id}/annotated-video")
+        self.assertEqual(gen.status_code, 200, gen.text)
+        gen_body = gen.json()
+        self.assertTrue(gen_body["generated"])
+        self.assertTrue(gen_body["annotated_video"]["available"])
+        self.assertGreater(gen_body["annotated_video"]["size_bytes"], 0)
+
+        again = c.post(f"/api/matches/{m_id}/jobs/{job.job_id}/annotated-video").json()
+        self.assertFalse(again["generated"])
+
+        after_an = c.get(f"/api/matches/{m_id}/analysis").json()
+        self.assertTrue(after_an["annotated_video"]["available"])
+        self.assertEqual(
+            c.get(after_an["annotated_video"]["download_url"]).status_code,
+            200,
+        )
+        self.assertEqual(
+            c.get(after_an["annotated_video"]["stream_url"]).status_code,
+            200,
+        )
+
 
 class TestLiveGpuPipelineE2E(unittest.TestCase):
     @unittest.skipUnless(TEST_VIDEO_SRC.is_file() and TEST_DETECTOR.is_file() and TEST_SWIN6.is_file(), "Local GPU checkpoints/video missing")

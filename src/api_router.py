@@ -46,6 +46,7 @@ logger = logging.getLogger("sportsalgo.api")
 
 router = APIRouter(prefix="/api", tags=["SportsAlgo Match Analysis"])
 _identity_generation_lock = Lock()
+_annotated_video_lock = Lock()
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -215,6 +216,11 @@ class ReIDEvaluationRunRequest(BaseModel):
     job_id: Optional[str] = None
     force_rebuild: bool = False
     notes: str = ""
+
+
+class AnnotatedVideoRenderRequest(BaseModel):
+    force: bool = False
+    scale: float = Field(1.0, ge=0.25, le=1.0)
 
 
 def _handle_storage_error(exc: Exception) -> HTTPException:
@@ -437,6 +443,7 @@ def _build_dynamic_pipelines() -> List[Dict[str, Any]]:
                 "AFLink global temporal stitching & profile-gated linking",
                 "GSI trajectory smoothing",
                 "Parquet diagnostics & SHA-256 pipeline_manifest.json",
+                "Auto-rendered annotated tracking overlay MP4 (annotated_overlay.mp4)",
             ],
             "default_parameters": {
                 "detector_model_path": default_det["relative_path"] if default_det else defs["player_model_path"],
@@ -451,6 +458,7 @@ def _build_dynamic_pipelines() -> List[Dict[str, Any]]:
                 "aflink_gap": 60,
                 "gsi_tau": 10,
                 "smoothing_method": "gsi",
+                "render_annotated_video": True,
             },
             "is_default": True,
         },
@@ -478,6 +486,7 @@ def _build_dynamic_pipelines() -> List[Dict[str, Any]]:
                 "Player tracklets (stage_3/4/5/9 Parquets)",
                 "ORB-GMC camera compensation (BoostTrack path only)",
                 "Parquet diagnostics & SHA-256 pipeline_manifest.json",
+                "Auto-rendered annotated tracking overlay MP4 (annotated_overlay.mp4)",
             ],
             "default_parameters": {
                 "detector_model_path": default_det["relative_path"] if default_det else defs["player_model_path"],
@@ -489,6 +498,7 @@ def _build_dynamic_pipelines() -> List[Dict[str, Any]]:
                 "aflink_gap": 60,
                 "gsi_tau": 10,
                 "smoothing_method": "gsi",
+                "render_annotated_video": True,
             },
             "is_default": False,
         },
@@ -934,6 +944,37 @@ def process_match(match_id: str, payload: ProcessMatchRequest):
         raise _handle_storage_error(exc)
 
 
+def _build_annotated_video_info(
+    match_id: str,
+    job_id: Optional[str],
+    output_dir: Optional[Path],
+) -> Dict[str, Any]:
+    if not job_id or output_dir is None:
+        return {
+            "available": False,
+            "job_id": job_id,
+            "filename": "annotated_overlay.mp4",
+            "relative_path": None,
+            "size_bytes": 0,
+            "codec": "mp4v",
+            "stream_url": None,
+            "download_url": None,
+        }
+    overlay_path = output_dir / "annotated_overlay.mp4"
+    exists = overlay_path.is_file() and overlay_path.stat().st_size > 0
+    size_bytes = int(overlay_path.stat().st_size) if exists else 0
+    return {
+        "available": exists,
+        "job_id": job_id,
+        "filename": "annotated_overlay.mp4",
+        "relative_path": f"matches/{match_id}/outputs/{job_id}/annotated_overlay.mp4",
+        "size_bytes": size_bytes,
+        "codec": "mp4v",
+        "stream_url": f"/api/media/matches/{match_id}/outputs/{job_id}/annotated_overlay.mp4" if exists else None,
+        "download_url": f"/api/matches/{match_id}/jobs/{job_id}/annotated-video/download" if exists else None,
+    }
+
+
 @router.get("/matches/{match_id}/jobs/{job_id}/manifest")
 def get_job_manifest_and_metrics(match_id: str, job_id: str):
     store = get_local_store()
@@ -941,15 +982,135 @@ def get_job_manifest_and_metrics(match_id: str, job_id: str):
         job = store.get_job(job_id, match_id=match_id)
         manifest = store.get_job_output_manifest(match_id, job_id)
         metrics = store.get_job_tracking_metrics(match_id, job_id)
+        out_dir = store.get_job_output_dir(match_id, job_id)
         return {
             "match_id": match_id,
             "job_id": job_id,
             "job": job,
             "manifest": manifest,
             "tracking_metrics": metrics,
+            "annotated_video": _build_annotated_video_info(match_id, job_id, out_dir),
         }
     except StorageError as exc:
         raise _handle_storage_error(exc)
+
+
+@router.post("/matches/{match_id}/jobs/{job_id}/annotated-video")
+def generate_job_annotated_video(
+    match_id: str,
+    job_id: str,
+    payload: Optional[AnnotatedVideoRenderRequest] = None,
+):
+    from src.exp_det_track.render_overlay import render as render_annotated_overlay
+    from src.pipeline.model_registry import compute_sha256
+
+    req = payload or AnnotatedVideoRenderRequest()
+    store = get_local_store()
+    try:
+        store.get_match(match_id)
+        store.get_job(job_id, match_id=match_id)
+        out_dir = store.get_job_output_dir(match_id, job_id)
+        video_abs = store.get_match_video_abs_path(match_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+    parquet_candidates = [out_dir / "pipeline" / "stage_9_final.parquet", out_dir / "stage_9_final.parquet"]
+    if not any(p.is_file() for p in parquet_candidates):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Job {job_id} does not have stage_9_final.parquet yet. Run CV processing first.",
+        )
+
+    if video_abs is None or not video_abs.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail=f"Source video file for match {match_id} is not available on disk.",
+        )
+
+    overlay_path = out_dir / "annotated_overlay.mp4"
+    with _annotated_video_lock:
+        if overlay_path.is_file() and overlay_path.stat().st_size > 0 and not req.force:
+            return {
+                "ok": True,
+                "generated": False,
+                "match_id": match_id,
+                "job_id": job_id,
+                "message": "Annotated overlay video already exists.",
+                "annotated_video": _build_annotated_video_info(match_id, job_id, out_dir),
+            }
+
+        try:
+            render_annotated_overlay(
+                exp_id=str(out_dir),
+                video_path=str(video_abs),
+                out_path=str(overlay_path),
+                scale=req.scale,
+            )
+        except Exception as exc:
+            logger.exception("Failed rendering annotated overlay video for %s/%s", match_id, job_id)
+            raise HTTPException(
+                status_code=500,
+                detail=f"Failed rendering annotated overlay video: {exc}",
+            )
+
+        manifest_path = out_dir / "pipeline_manifest.json"
+        if manifest_path.is_file() and overlay_path.is_file():
+            try:
+                manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+                arts = [
+                    a
+                    for a in manifest_data.get("artifacts", [])
+                    if a.get("relative_path") != "annotated_overlay.mp4"
+                ]
+                arts.append(
+                    {
+                        "artifact_type": "annotated_video",
+                        "stage": "render_overlay",
+                        "relative_path": "annotated_overlay.mp4",
+                        "size_bytes": int(overlay_path.stat().st_size),
+                        "sha256": compute_sha256(overlay_path),
+                        "row_count": None,
+                        "columns": None,
+                        "schema_valid": True,
+                        "schema_error": None,
+                    }
+                )
+                manifest_data["artifacts"] = arts
+                manifest_path.write_text(json.dumps(manifest_data, indent=2), encoding="utf-8")
+            except Exception as exc:
+                logger.warning("Failed updating pipeline_manifest.json with annotated_overlay.mp4: %s", exc)
+
+    return {
+        "ok": True,
+        "generated": True,
+        "match_id": match_id,
+        "job_id": job_id,
+        "message": "Generated annotated_overlay.mp4 from stage_9_final.parquet.",
+        "annotated_video": _build_annotated_video_info(match_id, job_id, out_dir),
+    }
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/annotated-video/download")
+def download_job_annotated_video(match_id: str, job_id: str):
+    store = get_local_store()
+    try:
+        store.get_match(match_id)
+        store.get_job(job_id, match_id=match_id)
+        out_dir = store.get_job_output_dir(match_id, job_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+    overlay_path = out_dir / "annotated_overlay.mp4"
+    if not overlay_path.is_file() or overlay_path.stat().st_size == 0:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Annotated overlay video has not been generated for job {job_id}.",
+        )
+    return FileResponse(
+        str(overlay_path),
+        media_type="video/mp4",
+        filename=f"{match_id}_{job_id}_annotated_overlay.mp4",
+    )
 
 
 @router.get("/matches/{match_id}/outputs")
@@ -963,6 +1124,8 @@ def list_match_outputs(match_id: str):
             j_id = j["job_id"]
             manifest = store.get_job_output_manifest(match_id, j_id)
             metrics = store.get_job_tracking_metrics(match_id, j_id)
+            out_dir = store.get_job_output_dir(match_id, j_id)
+            video_info = _build_annotated_video_info(match_id, j_id, out_dir)
             items.append(
                 {
                     "job_id": j_id,
@@ -973,6 +1136,8 @@ def list_match_outputs(match_id: str):
                     "completed_at": j.get("completed_at"),
                     "has_manifest": manifest is not None,
                     "has_tracking_metrics": metrics is not None,
+                    "has_annotated_video": video_info["available"],
+                    "annotated_video": video_info,
                     "artifact_count": len((manifest or {}).get("artifacts", [])),
                     "summary": (metrics or {}).get("summary"),
                     "execution": (metrics or {}).get("execution"),
@@ -1240,6 +1405,11 @@ def get_match_analysis(match_id: str):
         },
         "tracking_metrics": tracking_metrics,
         "manifest": manifest,
+        "annotated_video": _build_annotated_video_info(
+            match_id,
+            completed_job["job_id"] if completed_job else None,
+            completed_job_out_dir,
+        ),
         "scientific_integrity": {
             "ground_truth_labels_available": False,
             "accuracy_metrics": "NOT_COMPUTED (BLOCKED_NO_VERIFIED_GROUND_TRUTH)",

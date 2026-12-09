@@ -77,6 +77,7 @@ class PipelineParametersInput(BaseModel):
     backfill_max_gap_frames: Optional[int] = Field(None, ge=0, le=240)
     gsi_tau: Optional[int] = Field(None, ge=1, le=60)
     smoothing_method: Literal["gsi"] = "gsi"
+    render_annotated_video: Optional[bool] = None
 
     @field_validator("img_size")
     @classmethod
@@ -253,6 +254,7 @@ def build_effective_job_config(
     eff_aflink_score = pick("AFLINK_SCORE_THRESH", params.aflink_score_thresh, float(cv_cfg.AFLINK_SCORE_THRESH), "default", "stage_6_aflink")
     eff_backfill_gap = pick("BACKFILL_MAX_GAP_FRAMES", params.backfill_max_gap_frames, int(cv_cfg.BACKFILL_MAX_GAP_FRAMES), "default", "stage_7_backfill")
     eff_gsi_tau = pick("GSI_TAU", params.gsi_tau, int(cv_cfg.GSI_TAU), "default", "stage_8_smooth")
+    eff_render_overlay = pick("RENDER_ANNOTATED_VIDEO", params.render_annotated_video, True, "default", "render_overlay")
 
     entries.extend([
         ConfigEntry(key="JERSEY_MODE", value=profile.jersey_mode, source="identification_profile", stage="stage_5_6"),
@@ -304,6 +306,7 @@ def build_effective_job_config(
         "BACKFILL_MAX_GAP_FRAMES": str(eff_backfill_gap),
         "SMOOTHING_METHOD": params.smoothing_method,
         "GSI_TAU": str(eff_gsi_tau),
+        "RENDER_ANNOTATED_VIDEO": "1" if eff_render_overlay else "0",
         "SAVE_DEBUG_FRAMES": "0",
     }
 
@@ -335,6 +338,7 @@ def build_effective_job_config(
         "backfill_max_gap_frames": eff_backfill_gap,
         "gsi_tau": eff_gsi_tau,
         "smoothing_method": params.smoothing_method,
+        "render_annotated_video": bool(eff_render_overlay),
         "jersey_mode": profile.jersey_mode,
         "appearance_association_enabled": profile.appearance_association_enabled,
     }

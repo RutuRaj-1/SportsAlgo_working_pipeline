@@ -8,11 +8,13 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Download,
   Eye,
   Film,
   Info,
   Layers,
   Loader2,
+  Play,
   RefreshCw,
   Search,
   ShieldCheck,
@@ -23,6 +25,7 @@ import {
   fetchMatch,
   fetchPlayerAnalytics,
   fetchTracklets,
+  generateJobAnnotatedVideo,
   generateMatchIdentity,
 } from '../services/api'
 import { useMatchStore } from '../store/useMatchStore'
@@ -60,6 +63,9 @@ export const AnalysisWorkspacePage: React.FC = () => {
   const [loading, setLoading] = useState(true)
   const [trackletsLoading, setTrackletsLoading] = useState(false)
   const [generatingIdentity, setGeneratingIdentity] = useState(false)
+  const [renderingOverlay, setRenderingOverlay] = useState(false)
+  const [showOverlayPlayer, setShowOverlayPlayer] = useState(false)
+  const [overlayError, setOverlayError] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [trackletsError, setTrackletsError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
@@ -176,6 +182,26 @@ export const AnalysisWorkspacePage: React.FC = () => {
       setTrackletsError(err?.message || 'Failed to generate identity evidence for this CV job.')
     } finally {
       setGeneratingIdentity(false)
+    }
+  }
+
+  const handleRenderAnnotatedVideo = async (force = false) => {
+    const targetJobId = summary?.job_id || activeJobId
+    if (!matchId || !targetJobId) return
+    try {
+      setRenderingOverlay(true)
+      setOverlayError(null)
+      setNotice(null)
+      const res = await generateJobAnnotatedVideo(matchId, targetJobId, { force })
+      setNotice(
+        res.message ||
+          `Annotated tracking video (${res.annotated_video?.filename || 'annotated_overlay.mp4'}) is ready.`
+      )
+      await loadWorkspace({ offset: pageOffset, silent: true })
+    } catch (err: any) {
+      setOverlayError(err?.message || 'Failed to render annotated tracking video.')
+    } finally {
+      setRenderingOverlay(false)
     }
   }
 
@@ -455,6 +481,98 @@ export const AnalysisWorkspacePage: React.FC = () => {
               <p className="text-[11px] text-slate-400">
                 Track IDs represent spatiotemporal player trajectories, not confirmed roster identities (candidate identity association belongs to Prompt 06).
               </p>
+            </div>
+          )}
+
+          {summary.job_id && (
+            <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <Film className="w-4 h-4 text-emerald-400" />
+                    <h2 className="text-sm font-semibold text-white">
+                      Annotated Tracking Overlay Video
+                    </h2>
+                    {summary.annotated_video?.available ? (
+                      <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/10 text-emerald-300 border border-emerald-500/30">
+                        Ready ({(summary.annotated_video.size_bytes / (1024 * 1024)).toFixed(1)} MB)
+                      </span>
+                    ) : (
+                      <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-amber-500/10 text-amber-300 border border-amber-500/30">
+                        Not Rendered Yet
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-400">
+                    <code>{summary.annotated_video?.relative_path || `matches/${matchId}/outputs/${summary.job_id}/annotated_overlay.mp4`}</code>
+                    {' '}• Bounding boxes, persistent Stage 9 track IDs, synthetic markers, and emerge/gone event HUD ({summary.annotated_video?.codec || 'mp4v'}).
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {summary.annotated_video?.available ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setShowOverlayPlayer((prev) => !prev)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-700 hover:border-slate-600 bg-slate-950 text-slate-200 text-xs font-medium"
+                      >
+                        <Play className="w-3.5 h-3.5 text-emerald-400" />
+                        {showOverlayPlayer ? 'Hide Preview' : 'Preview Video'}
+                      </button>
+                      {summary.annotated_video.download_url && (
+                        <a
+                          href={summary.annotated_video.download_url}
+                          download={summary.annotated_video.filename}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-slate-950 text-xs font-semibold"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          Download Annotated MP4
+                        </a>
+                      )}
+                      <button
+                        type="button"
+                        disabled={renderingOverlay}
+                        onClick={() => handleRenderAnnotatedVideo(true)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-700 hover:border-slate-600 text-slate-300 text-xs font-medium disabled:opacity-50"
+                      >
+                        {renderingOverlay ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                        Re-render
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={renderingOverlay}
+                      onClick={() => handleRenderAnnotatedVideo(false)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-slate-950 text-xs font-semibold disabled:opacity-50"
+                    >
+                      {renderingOverlay ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Film className="w-3.5 h-3.5" />}
+                      {renderingOverlay ? 'Rendering Annotated MP4...' : 'Generate Annotated Video'}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {overlayError && (
+                <div className="text-xs text-rose-300 bg-rose-500/10 border border-rose-500/30 rounded-lg px-3 py-2">
+                  {overlayError}
+                </div>
+              )}
+
+              {showOverlayPlayer && summary.annotated_video?.available && summary.annotated_video.stream_url && (
+                <div className="space-y-2 pt-2 border-t border-slate-800">
+                  <video
+                    controls
+                    preload="metadata"
+                    src={summary.annotated_video.stream_url}
+                    className="w-full max-h-[480px] rounded-lg bg-black border border-slate-800"
+                  />
+                  <p className="text-[11px] text-slate-500">
+                    Encoded with OpenCV MPEG-4 (<code>mp4v</code>). If your browser cannot decode <code>mp4v</code> inline, use <strong>Download Annotated MP4</strong> to open it in VLC or Windows Media Player.
+                  </p>
+                </div>
+              )}
             </div>
           )}
 

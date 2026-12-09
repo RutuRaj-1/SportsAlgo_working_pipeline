@@ -318,11 +318,13 @@ def evaluate_tracking_outputs(
     for rel_extra in extra_artifact_rel_paths or []:
         ep = output_dir / rel_extra
         if ep.is_file():
+            norm_rel = rel_extra.replace("\\", "/")
+            is_overlay_video = norm_rel == "annotated_overlay.mp4"
             artifacts.append(
                 {
-                    "artifact_type": "support_artifact",
-                    "stage": "runtime",
-                    "relative_path": rel_extra.replace("\\", "/"),
+                    "artifact_type": "annotated_video" if is_overlay_video else "support_artifact",
+                    "stage": "render_overlay" if is_overlay_video else "runtime",
+                    "relative_path": norm_rel,
                     "size_bytes": int(ep.stat().st_size),
                     "sha256": compute_sha256(ep),
                     "row_count": None,

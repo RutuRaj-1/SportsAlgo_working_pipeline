@@ -331,9 +331,49 @@ def main() -> int:
         lambda: stage_9_emit.run(exp_id=exp_id, force_rerun=True),
     )
 
+    extra_rels = ["effective_config.json"]
+    if str(env_overrides.get("RENDER_ANNOTATED_VIDEO", "1")) == "1":
+        overlay_out = output_dir / "annotated_overlay.mp4"
+        emit_event(
+            "stage_started",
+            stage="render_overlay",
+            label="Render Annotated Video",
+            message="Rendering annotated_overlay.mp4 from stage_9_final.parquet...",
+        )
+        t_overlay = time.perf_counter()
+        try:
+            from src.exp_det_track.render_overlay import render as render_annotated_overlay
+
+            render_annotated_overlay(
+                exp_id=str(output_dir),
+                video_path=str(v_path),
+                out_path=str(overlay_out),
+            )
+            dt_overlay = round(time.perf_counter() - t_overlay, 3)
+            timings["render_overlay"] = dt_overlay
+            if overlay_out.is_file():
+                extra_rels.append("annotated_overlay.mp4")
+                emit_event(
+                    "stage_completed",
+                    stage="render_overlay",
+                    label="Render Annotated Video",
+                    elapsed_sec=dt_overlay,
+                    message=f"Render Annotated Video completed in {dt_overlay:.2f}s (annotated_overlay.mp4).",
+                )
+        except Exception as overlay_exc:
+            dt_overlay = round(time.perf_counter() - t_overlay, 3)
+            timings["render_overlay"] = dt_overlay
+            emit_event(
+                "stage_completed",
+                stage="render_overlay",
+                label="Render Annotated Video",
+                elapsed_sec=dt_overlay,
+                warning=_sanitize_paths(f"Annotated overlay export skipped/failed: {overlay_exc}"),
+                message=_sanitize_paths(f"Render Annotated Video skipped after tracking completed: {overlay_exc}"),
+            )
+
     # Evaluation & Artifact Manifest
     emit_event("stage_started", stage="evaluation", label="Diagnostics & Manifest", message="Computing Parquet diagnostics and manifest...")
-    extra_rels = ["effective_config.json"]
     if (output_dir / "logs" / "pipeline.log").is_file():
         extra_rels.append("logs/pipeline.log")
 

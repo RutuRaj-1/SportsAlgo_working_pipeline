@@ -52,6 +52,7 @@ from __future__ import annotations
 
 import argparse
 import colorsys
+import os
 import sys
 from collections import defaultdict, deque
 from pathlib import Path
@@ -409,6 +410,10 @@ def _resolve_parquet(exp_id: str) -> Path:
         candidates.append(exp_path / "pipeline" / "stage_9_final.parquet")
         candidates.append(exp_path / "stage_9_final.parquet")
     else:
+        # Support repo-relative local storage paths (e.g. data/sportsalgo_local/matches/.../outputs/job_...)
+        repo_rel = (_REPO_ROOT / exp_path).resolve()
+        candidates.append(repo_rel / "pipeline" / "stage_9_final.parquet")
+        candidates.append(repo_rel / "stage_9_final.parquet")
         # Legacy relative-id resolution (supports relative traversal like ../../../experiments/…)
         resolved = (_REPO_ROOT / "data" / "experiments" / exp_id).resolve()
         candidates.append(resolved / "pipeline" / "stage_9_final.parquet")
@@ -496,107 +501,117 @@ def render(
     print(f"[render] Output: {out_w}x{out_h} @ {out_fps:.2f} fps  frames [{start_frame}, {_end})")
     print(f"[render] Output path: {out_path}")
 
-    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    out_file = Path(out_path)
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_file.with_name(f".{out_file.stem}.{os.getpid()}.tmp{out_file.suffix or '.mp4'}")
     fourcc = cv2.VideoWriter_fourcc(*codec)
-    writer = cv2.VideoWriter(str(out_path), fourcc, out_fps, (out_w, out_h))
+    writer = cv2.VideoWriter(str(tmp_path), fourcc, out_fps, (out_w, out_h))
     if not writer.isOpened():
+        cap.release()
+        tmp_path.unlink(missing_ok=True)
         raise RuntimeError(f"VideoWriter failed. codec={codec!r}, path={out_path!r}")
 
     if start_frame > 0:
         cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
 
     processed = 0
+    succeeded = False
+    try:
+        for abs_idx in range(start_frame, _end):
+            ret, frame = cap.read()
+            if not ret:
+                print(f"[render] Video ended early at frame {abs_idx}")
+                break
 
-    for abs_idx in range(start_frame, _end):
-        ret, frame = cap.read()
-        if not ret:
-            print(f"[render] Video ended early at frame {abs_idx}")
-            break
+            if scale != 1.0:
+                frame = cv2.resize(frame, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
 
-        if scale != 1.0:
-            frame = cv2.resize(frame, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
+            # --- Process ID events for this frame ---
+            this_frame_events: List[IDEvent] = id_events.get(abs_idx, [])
+            this_frame_event_strs: List[str] = []
 
-        # --- Process ID events for this frame ---
-        this_frame_events: List[IDEvent] = id_events.get(abs_idx, [])
-        this_frame_event_strs: List[str] = []
+            for evt in this_frame_events:
+                flash_state[evt.track_id] = flash_frames
+                # Get cause metadata from analysis if available
+                cause_short = ""
+                if analysis and str(evt.track_id) in analysis:
+                    cause_short = analysis[str(evt.track_id)].get("cause_short", "")
+                event_log.append((evt.frame_id, evt.event_type, evt.track_id, cause_short))
+                marker = "▶ EMERGE" if evt.event_type == "emerge" else "✕ GONE"
+                cause_tag = f" ({cause_short})" if cause_short else ""
+                this_frame_event_strs.append(f"{marker} #{evt.track_id}{cause_tag}")
 
-        for evt in this_frame_events:
-            flash_state[evt.track_id] = flash_frames
-            # Get cause metadata from analysis if available
-            cause_short = ""
-            if analysis and str(evt.track_id) in analysis:
-                cause_short = analysis[str(evt.track_id)].get("cause_short", "")
-            event_log.append((evt.frame_id, evt.event_type, evt.track_id, cause_short))
-            marker = "▶ EMERGE" if evt.event_type == "emerge" else "✕ GONE"
-            cause_tag = f" ({cause_short})" if cause_short else ""
-            this_frame_event_strs.append(f"{marker} #{evt.track_id}{cause_tag}")
+            # --- Draw boxes ---
+            rows = frame_data.get(abs_idx)
+            n_tracks    = 0
+            n_synthetic = 0
 
-        # --- Draw boxes ---
-        rows = frame_data.get(abs_idx)
-        n_tracks    = 0
-        n_synthetic = 0
+            if rows is not None:
+                n_tracks    = len(rows)
+                n_synthetic = int(rows["is_synthetic"].sum())
 
-        if rows is not None:
-            n_tracks    = len(rows)
-            n_synthetic = int(rows["is_synthetic"].sum())
+                for row in rows.itertuples(index=False):
+                    tid    = int(row.track_id)
+                    color  = _track_color(tid)
+                    source = getattr(row, "box_source", "original")
 
-            for row in rows.itertuples(index=False):
-                tid    = int(row.track_id)
-                color  = _track_color(tid)
-                source = getattr(row, "box_source", "original")
+                    x1 = max(0, int(row.x1 * scale))
+                    y1 = max(0, int(row.y1 * scale))
+                    x2 = min(out_w - 1, int(row.x2 * scale))
+                    y2 = min(out_h - 1, int(row.y2 * scale))
 
-                x1 = max(0, int(row.x1 * scale))
-                y1 = max(0, int(row.y1 * scale))
-                x2 = min(out_w - 1, int(row.x2 * scale))
-                y2 = min(out_h - 1, int(row.y2 * scale))
+                    # Flash alpha: ramps from 1.0 → 0.0 over flash_frames
+                    remaining = flash_state.get(tid, 0)
+                    fa = remaining / flash_frames if remaining > 0 else 0.0
 
-                # Flash alpha: ramps from 1.0 → 0.0 over flash_frames
-                remaining = flash_state.get(tid, 0)
-                fa = remaining / flash_frames if remaining > 0 else 0.0
+                    # Cause-specific flash color + cause badge from analysis
+                    flash_col   = None
+                    cause_badge = None
+                    if analysis and str(tid) in analysis:
+                        a_entry    = analysis[str(tid)]
+                        cause_badge = a_entry.get("cause_short")
+                        raw_col    = a_entry.get("flash_color_bgr")
+                        if raw_col:
+                            flash_col = tuple(raw_col)
 
-                # Cause-specific flash color + cause badge from analysis
-                flash_col   = None
-                cause_badge = None
-                if analysis and str(tid) in analysis:
-                    a_entry    = analysis[str(tid)]
-                    cause_badge = a_entry.get("cause_short")
-                    raw_col    = a_entry.get("flash_color_bgr")
-                    if raw_col:
-                        flash_col = tuple(raw_col)
+                    _draw_box(
+                        frame,
+                        x1, y1, x2, y2,
+                        color       = color,
+                        track_id    = tid,
+                        conf        = float(row.conf),
+                        tc          = float(row.track_confidence),
+                        source      = source,
+                        flash_alpha = fa,
+                        scale       = scale,
+                        flash_color = flash_col,
+                        cause_badge = cause_badge,
+                    )
 
-                _draw_box(
-                    frame,
-                    x1, y1, x2, y2,
-                    color       = color,
-                    track_id    = tid,
-                    conf        = float(row.conf),
-                    tc          = float(row.track_confidence),
-                    source      = source,
-                    flash_alpha = fa,
-                    scale       = scale,
-                    flash_color = flash_col,
-                    cause_badge = cause_badge,
-                )
+            # --- Decay flash counters ---
+            for tid in list(flash_state):
+                flash_state[tid] -= 1
+                if flash_state[tid] <= 0:
+                    del flash_state[tid]
 
-        # --- Decay flash counters ---
-        for tid in list(flash_state):
-            flash_state[tid] -= 1
-            if flash_state[tid] <= 0:
-                del flash_state[tid]
+            # --- HUD overlays ---
+            _draw_main_hud(frame, abs_idx, n_tracks, n_synthetic, this_frame_event_strs)
+            _draw_event_log(frame, event_log, analysis=analysis)
 
-        # --- HUD overlays ---
-        _draw_main_hud(frame, abs_idx, n_tracks, n_synthetic, this_frame_event_strs)
-        _draw_event_log(frame, event_log, analysis=analysis)
+            writer.write(frame)
+            processed += 1
 
-        writer.write(frame)
-        processed += 1
-
-        if processed % 100 == 0:
-            pct = 100.0 * processed / max(1, _end - start_frame)
-            print(f"[render]  {processed}/{_end - start_frame} frames ({pct:.1f}%)")
-
-    cap.release()
-    writer.release()
+            if processed % 100 == 0:
+                pct = 100.0 * processed / max(1, _end - start_frame)
+                print(f"[render]  {processed}/{_end - start_frame} frames ({pct:.1f}%)")
+        succeeded = True
+    finally:
+        cap.release()
+        writer.release()
+        if succeeded and tmp_path.is_file():
+            os.replace(tmp_path, out_file)
+        elif tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
     print(f"[render] Done. {processed} frames written -> {out_path}")
 
     # Print event summary table for easy seek reference

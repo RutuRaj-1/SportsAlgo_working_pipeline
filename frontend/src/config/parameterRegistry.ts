@@ -819,6 +819,21 @@ export const PARAMETER_REGISTRY: ParameterSpec[] = [
     consumer: 'stage_8_smooth.py -> gsi.py',
     description: 'Gaussian smoothing kernel width along player trajectories (kernel_len = 2*tau + 1).',
   },
+  {
+    key: 'RENDER_ANNOTATED_VIDEO',
+    apiKey: 'render_annotated_video',
+    label: 'Auto-Render Annotated Overlay MP4',
+    group: 'backfill_smoothing',
+    layer: 'processing',
+    configurability: 'api-payload',
+    defaultValue: true,
+    validRange: 'boolean (true / false)',
+    inputType: 'boolean',
+    supportedPipelines: ['deep_eiou_swin6', 'yolo_boosttrack'],
+    sourceFile: 'src/pipeline/worker_entry.py & src/exp_det_track/render_overlay.py',
+    consumer: 'render_overlay.py -> annotated_overlay.mp4',
+    description: 'Automatically renders stage_9_final.parquet bounding boxes and track IDs onto annotated_overlay.mp4 after CV tracking finishes.',
+  },
 
   // --- H. Hardware ---
   {

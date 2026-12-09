@@ -12,6 +12,7 @@ import {
 import {
   fetchJobLineage,
   fetchTracklets,
+  generateJobAnnotatedVideo,
   generateMatchIdentity,
   submitIdentityReview,
 } from '../src/services/api.ts'
@@ -290,6 +291,11 @@ test('api client builds paginated tracklet queries, preserves full review payloa
 
     await fetchJobLineage('m_dec', 'job_dec')
     assert.equal(captured[3].url, '/api/matches/m_dec/jobs/job_dec/lineage')
+
+    await generateJobAnnotatedVideo('m_dec', 'job_dec', { force: true })
+    assert.equal(captured[4].url, '/api/matches/m_dec/jobs/job_dec/annotated-video')
+    assert.equal(captured[4].method, 'POST')
+    assert.deepEqual(captured[4].body, { force: true })
   } finally {
     globalThis.fetch = originalFetch
   }

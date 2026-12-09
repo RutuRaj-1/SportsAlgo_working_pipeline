@@ -1,5 +1,6 @@
 // frontend/src/services/api.ts
 import type {
+  AnnotatedVideoInfo,
   AnalysisSummary,
   DashboardStats,
   HumanReviewSubmitPayload,
@@ -110,6 +111,7 @@ const PARAMETER_UI_META: Record<
   aflink_gap: { name: 'AFLink Max Frame Gap', min: 10, max: 120, step: 5 },
   gsi_tau: { name: 'GSI Smoothing Tau (frames)', min: 2, max: 30, step: 1 },
   smoothing_method: { name: 'Smoothing Method', options: ['gsi'] },
+  render_annotated_video: { name: 'Auto-Render Annotated Overlay MP4' },
   max_age: { name: 'Tracklet Max Age (frames)', min: 5, max: 120, step: 5 },
   min_det_score: { name: 'Face Detection Threshold', min: 0.1, max: 0.95, step: 0.05 },
   min_face_size: { name: 'Minimum Face Size (px)', min: 20, max: 200, step: 10 },
@@ -950,6 +952,24 @@ export async function fetchJobLineage(matchId: string, jobId: string): Promise<a
   return request<any>(`/matches/${matchId}/jobs/${jobId}/lineage`)
 }
 
+export async function generateJobAnnotatedVideo(
+  matchId: string,
+  jobId: string,
+  payload?: { force?: boolean; scale?: number }
+): Promise<{
+  ok: boolean
+  generated: boolean
+  match_id: string
+  job_id: string
+  message: string
+  annotated_video: AnnotatedVideoInfo
+}> {
+  return request(`/matches/${matchId}/jobs/${jobId}/annotated-video`, {
+    method: 'POST',
+    body: JSON.stringify(payload || {}),
+  })
+}
+
 export async function fetchIdentityMemorySummary(matchId: string): Promise<IdentityMemorySummary> {
   return request<IdentityMemorySummary>(`/matches/${matchId}/identity-memory`)
 }
@@ -1128,4 +1148,5 @@ export const api = {
   submitIdentityReview,
   fetchVerifiedReferences,
   getVerifiedReferences: fetchVerifiedReferences,
+  generateJobAnnotatedVideo,
 }
