@@ -41,6 +41,8 @@ class PipelineParametersInput(BaseModel):
     """
 
     model_config = ConfigDict(extra="forbid")
+    context_snapshot_interval_seconds: float = Field(20.0, ge=1.0, le=3600.0)
+    identity_memory_short_window_seconds: Optional[float] = Field(None, gt=0, le=600, allow_inf_nan=False)
 
     # Model selection (explicit paths or registry keys)
     detector_model_path: Optional[str] = None
@@ -75,6 +77,7 @@ class PipelineParametersInput(BaseModel):
     backfill_max_gap_frames: Optional[int] = Field(None, ge=0, le=240)
     gsi_tau: Optional[int] = Field(None, ge=1, le=60)
     smoothing_method: Literal["gsi"] = "gsi"
+    render_annotated_video: Optional[bool] = None
 
     @field_validator("img_size")
     @classmethod
@@ -91,6 +94,7 @@ class EffectiveJobConfig(BaseModel):
     input_analysis_id: str
     active_video_relative_path: str
     source_video_sha256: Optional[str] = None
+    context_snapshot_interval_seconds: float = Field(20.0, ge=1.0, le=3600.0)
     detector_backend: str
     detector_model_path: str
     detector_sha256: str
@@ -250,6 +254,7 @@ def build_effective_job_config(
     eff_aflink_score = pick("AFLINK_SCORE_THRESH", params.aflink_score_thresh, float(cv_cfg.AFLINK_SCORE_THRESH), "default", "stage_6_aflink")
     eff_backfill_gap = pick("BACKFILL_MAX_GAP_FRAMES", params.backfill_max_gap_frames, int(cv_cfg.BACKFILL_MAX_GAP_FRAMES), "default", "stage_7_backfill")
     eff_gsi_tau = pick("GSI_TAU", params.gsi_tau, int(cv_cfg.GSI_TAU), "default", "stage_8_smooth")
+    eff_render_overlay = pick("RENDER_ANNOTATED_VIDEO", params.render_annotated_video, True, "default", "render_overlay")
 
     entries.extend([
         ConfigEntry(key="JERSEY_MODE", value=profile.jersey_mode, source="identification_profile", stage="stage_5_6"),
@@ -301,10 +306,13 @@ def build_effective_job_config(
         "BACKFILL_MAX_GAP_FRAMES": str(eff_backfill_gap),
         "SMOOTHING_METHOD": params.smoothing_method,
         "GSI_TAU": str(eff_gsi_tau),
+        "RENDER_ANNOTATED_VIDEO": "1" if eff_render_overlay else "0",
         "SAVE_DEBUG_FRAMES": "0",
     }
 
     snapshot = {
+        "context_snapshot_interval_seconds": params.context_snapshot_interval_seconds,
+        "identity_memory_short_window_seconds": params.identity_memory_short_window_seconds,
         "conf_threshold": eff_nms_conf,
         "player_conf": eff_player_conf,
         "nms_iou": eff_nms_iou,
@@ -330,6 +338,7 @@ def build_effective_job_config(
         "backfill_max_gap_frames": eff_backfill_gap,
         "gsi_tau": eff_gsi_tau,
         "smoothing_method": params.smoothing_method,
+        "render_annotated_video": bool(eff_render_overlay),
         "jersey_mode": profile.jersey_mode,
         "appearance_association_enabled": profile.appearance_association_enabled,
     }
@@ -340,6 +349,7 @@ def build_effective_job_config(
         input_analysis_id=input_analysis_id,
         active_video_relative_path=active_video_relative_path,
         source_video_sha256=source_video_sha256,
+        context_snapshot_interval_seconds=params.context_snapshot_interval_seconds,
         detector_backend=str(det_info["backend"]),
         detector_model_path=str(det_info["relative_path"]),
         detector_sha256=str(det_info["sha256"]),

@@ -6,7 +6,7 @@ import sys
 import time
 from collections import defaultdict
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 import pandas as pd
@@ -29,6 +29,18 @@ from src.exp_det_track.utils import (
     pipeline_logger,
     get_checkpoint_dir,
     validate_schema,
+)
+from src.exp_det_track.postprocess.lineage import (
+    LINEAGE_SCHEMA_VERSION,
+    LineageArtifactRef,
+    STAGE_5_LINEAGE_FILENAME,
+    Stage5LineageManifest,
+    Stage5MergeRecord,
+    Stage5SourceTrack,
+    atomic_write_json,
+    check_duplicate_track_frames,
+    compute_file_sha256,
+    resolve_job_id_from_dir,
 )
 
 _log = pipeline_logger(__name__)
@@ -429,29 +441,78 @@ def run(
 
     # --- Accept only matches that exceed the IoU threshold ---
     accepted_pairs: List[Tuple[int, int]] = []  # (fwd_id, bwd_id) accepted matches
+    pair_evidence: Dict[Tuple[int, int], Dict[str, Any]] = {}
+    rejected_merge_records: List[Stage5MergeRecord] = []
+
     for r, c in zip(row_ind, col_ind):
+        fid_val = fwd_ids[r]
+        bid_val = bwd_ids[c]
         mean_iou = iou_matrix[r, c]
+        shared_frames = len(set(fwd_lookup[fid_val].keys()) & set(bwd_lookup[bid_val].keys()))
+        max_len = max(len(fwd_lookup[fid_val]), len(bwd_lookup[bid_val]))
+        ov_ratio = round(shared_frames / max_len, 4) if max_len > 0 else 0.0
+
         if mean_iou >= _iou_thresh:
             # 1h VETO — motion has PROPOSED this pair; appearance may only BLOCK it, never re-pair.
             if fwd_app is not None:
-                vetoed, cos, mode = _stage5_app_veto_pair(fwd_app, bwd_app, fwd_ids[r], bwd_ids[c])
+                vetoed, cos, mode = _stage5_app_veto_pair(fwd_app, bwd_app, fid_val, bid_val)
                 if vetoed:
                     n_app_vetoed += 1
                     _log.info(
                         "[Stage 5][APP-VETO] Match VETOED (cos=%.4f < %.4f, mode=%s): fwd_id=%d  bwd_id=%d "
                         "mean_iou=%.3f — appearance-discontinuous; bwd becomes an orphan for Stage-6 to re-stitch",
-                        cos, STAGE5_APP_VETO_FLOOR, mode, fwd_ids[r], bwd_ids[c], mean_iou,
+                        cos, STAGE5_APP_VETO_FLOOR, mode, fid_val, bid_val, mean_iou,
+                    )
+                    rejected_merge_records.append(
+                        Stage5MergeRecord(
+                            output_track_id=None,
+                            sources=[
+                                Stage5SourceTrack(stage="stage_3", track_id=fid_val, direction="forward"),
+                                Stage5SourceTrack(stage="stage_4", track_id=bid_val, direction="backward"),
+                            ],
+                            method="stage5_app_veto",
+                            accepted=False,
+                            overlap_frames=shared_frames,
+                            overlap_ratio=ov_ratio,
+                            mean_iou=round(float(mean_iou), 4),
+                            cos_sim=round(float(cos), 4) if np.isfinite(cos) else None,
+                            rejection_reason=f"cos={cos:.4f} < {STAGE5_APP_VETO_FLOOR:.4f} ({mode})",
+                        )
                     )
                     continue
-            accepted_pairs.append((fwd_ids[r], bwd_ids[c]))
+            accepted_pairs.append((fid_val, bid_val))
+            pair_evidence[(fid_val, bid_val)] = {
+                "overlap_frames": shared_frames,
+                "overlap_ratio": ov_ratio,
+                "mean_iou": round(float(mean_iou), 4),
+            }
             _log.info(
                 "[Stage 5] Match accepted: fwd_id=%d  bwd_id=%d  mean_iou=%.3f",
-                fwd_ids[r], bwd_ids[c], mean_iou,
+                fid_val, bid_val, mean_iou,
             )
         else:
+            rejected_merge_records.append(
+                Stage5MergeRecord(
+                    output_track_id=None,
+                    sources=[
+                        Stage5SourceTrack(stage="stage_3", track_id=fid_val, direction="forward"),
+                        Stage5SourceTrack(stage="stage_4", track_id=bid_val, direction="backward"),
+                    ],
+                    method="hungarian_iou_rejected",
+                    accepted=False,
+                    overlap_frames=shared_frames,
+                    overlap_ratio=ov_ratio,
+                    mean_iou=round(float(mean_iou), 4),
+                    rejection_reason=(
+                        f"overlap_ratio={ov_ratio:.4f} < {_overlap_rat:.2f}"
+                        if ov_ratio < _overlap_rat
+                        else f"mean_iou={mean_iou:.4f} < {_iou_thresh:.2f}"
+                    ),
+                )
+            )
             _log.info(
                 "[Stage 5] Match REJECTED (iou=%.3f < %.2f): fwd_id=%d  bwd_id=%d",
-                mean_iou, _iou_thresh, fwd_ids[r], bwd_ids[c],
+                mean_iou, _iou_thresh, fid_val, bid_val,
             )
 
     n_matched = len(accepted_pairs)
@@ -495,6 +556,7 @@ def run(
     # 3. Unmatched backward tracks — assign new orphan IDs starting at ORPHAN_ID_START
     n_unmatched_bwd = 0
     next_orphan_id = ORPHAN_ID_START
+    bwd_to_orphan: Dict[int, int] = {}
     for bwd_id, grp in bwd_by_id.items():
         if bwd_id in matched_bwd_ids:
             continue  # already merged above
@@ -503,6 +565,7 @@ def run(
         grp_copy["track_id"] = next_orphan_id  # reassign to orphan namespace
         grp_copy["box_source"] = "original"
         all_output_rows.append(grp_copy)
+        bwd_to_orphan[int(bwd_id)] = next_orphan_id
         next_orphan_id += 1
 
     _log.info(
@@ -541,9 +604,11 @@ def run(
     # --- S1-FIX: per-detection dedup pass (gated; default-OFF byte-identical) ---
     # A strictly-after pass — the merge/orphan/Hungarian assignment above is untouched. When OFF,
     # out_df is written exactly as the pre-fix code produced it. See _dedup_assignments / FINDINGS §30.1.
+    dropped_tracks_set: Set[int] = set()
     if _dedup:
         n_before = len(out_df)
         out_df, dstats = _dedup_assignments(out_df, fwd_df)
+        dropped_tracks_set = {int(t) for t in dstats.get("dropped_tracks", [])}
         _log.info(
             "[Stage 5][DEDUP] ENABLED — enforcing (frame_id,src_det_idx)->1 track. "
             "duplicate_keys=%d  rows_dropped=%d  (%d -> %d rows)",
@@ -632,6 +697,108 @@ def run(
         "[Stage 5] Written: %s  (%d rows, %d tracks, %.1f MB)",
         out_path, len(out_df), n_merged_tracks, out_path.stat().st_size / 1e6,
     )
+
+    # --- Write structured Stage 5 lineage sidecar (stage_5_lineage.json) ---
+    lineage_records: List[Stage5MergeRecord] = []
+    source_to_output_map: Dict[str, Optional[int]] = {}
+
+    for fid_val, bid_val in accepted_pairs:
+        out_tid = None if int(fid_val) in dropped_tracks_set else int(fid_val)
+        ev = pair_evidence[(fid_val, bid_val)]
+        lineage_records.append(
+            Stage5MergeRecord(
+                output_track_id=out_tid,
+                sources=[
+                    Stage5SourceTrack(stage="stage_3", track_id=int(fid_val), direction="forward"),
+                    Stage5SourceTrack(stage="stage_4", track_id=int(bid_val), direction="backward"),
+                ],
+                method="hungarian_iou",
+                accepted=True,
+                overlap_frames=int(ev["overlap_frames"]),
+                overlap_ratio=float(ev["overlap_ratio"]),
+                mean_iou=float(ev["mean_iou"]),
+                dedup_dropped_completely=(out_tid is None),
+            )
+        )
+        source_to_output_map[f"stage_3:{int(fid_val)}"] = out_tid
+        source_to_output_map[f"stage_4:{int(bid_val)}"] = out_tid
+
+    for fid_val in fwd_ids:
+        if fid_val in matched_fwd_ids:
+            continue
+        out_tid = None if int(fid_val) in dropped_tracks_set else int(fid_val)
+        lineage_records.append(
+            Stage5MergeRecord(
+                output_track_id=out_tid,
+                sources=[Stage5SourceTrack(stage="stage_3", track_id=int(fid_val), direction="forward")],
+                method="unmatched_forward",
+                accepted=False,
+                overlap_frames=0,
+                dedup_dropped_completely=(out_tid is None),
+            )
+        )
+        source_to_output_map[f"stage_3:{int(fid_val)}"] = out_tid
+
+    for bid_val in bwd_ids:
+        if bid_val in matched_bwd_ids:
+            continue
+        orphan_tid = bwd_to_orphan[int(bid_val)]
+        was_dropped = orphan_tid in dropped_tracks_set
+        final_tid = None if was_dropped else orphan_tid
+        lineage_records.append(
+            Stage5MergeRecord(
+                output_track_id=final_tid,
+                sources=[Stage5SourceTrack(stage="stage_4", track_id=int(bid_val), direction="backward")],
+                method="unmatched_backward_orphan",
+                accepted=False,
+                overlap_frames=0,
+                dedup_dropped_completely=was_dropped,
+                rejection_reason="dedup_reduced_to_zero_frames" if was_dropped else None,
+            )
+        )
+        source_to_output_map[f"stage_4:{int(bid_val)}"] = final_tid
+
+    lineage_records.extend(rejected_merge_records)
+
+    lineage_manifest = Stage5LineageManifest(
+        schema_version=LINEAGE_SCHEMA_VERSION,
+        job_id=resolve_job_id_from_dir(ckpt_dir, fallback_exp_id=exp_id),
+        inputs={
+            "stage_3": LineageArtifactRef(
+                relative_path=STAGE3_INPUT_FILENAME,
+                sha256=compute_file_sha256(in3_path),
+                row_count=int(len(fwd_df)),
+                unique_track_count=int(n_fwd_tracks),
+            ),
+            "stage_4": LineageArtifactRef(
+                relative_path=STAGE4_INPUT_FILENAME,
+                sha256=compute_file_sha256(in4_path),
+                row_count=int(len(bwd_df)),
+                unique_track_count=int(n_bwd_tracks),
+            ),
+        },
+        output=LineageArtifactRef(
+            relative_path=STAGE_OUTPUT_FILENAME,
+            sha256=compute_file_sha256(out_path),
+            row_count=int(len(out_df)),
+            unique_track_count=int(n_merged_tracks),
+        ),
+        merges=lineage_records,
+        source_to_output_map=source_to_output_map,
+        counts={
+            "stage_3_tracks": int(n_fwd_tracks),
+            "stage_4_tracks": int(n_bwd_tracks),
+            "matched_pairs": int(n_matched),
+            "unmatched_forward": int(n_unmatched_fwd),
+            "unmatched_backward_orphans": int(n_unmatched_bwd),
+            "hungarian_rejected_or_vetoed": int(len(rejected_merge_records)),
+            "dedup_dropped_tracks": int(len(dropped_tracks_set)),
+            "stage_5_output_tracks": int(n_merged_tracks),
+        },
+    )
+    lineage_path = ckpt_dir / STAGE_5_LINEAGE_FILENAME
+    atomic_write_json(lineage_path, lineage_manifest.model_dump(mode="json"))
+    _log.info("[Stage 5] Lineage sidecar written -> %s (%d merges logged)", lineage_path, len(lineage_records))
 
     return out_path
 

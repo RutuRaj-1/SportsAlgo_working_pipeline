@@ -52,10 +52,12 @@ from __future__ import annotations
 
 import argparse
 import colorsys
+import hashlib
+import os
 import sys
 from collections import defaultdict, deque
 from pathlib import Path
-from typing import Dict, List, NamedTuple, Set, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
 import cv2
 import json
@@ -126,6 +128,15 @@ def _track_color(track_id: int) -> Tuple[int, int, int]:
     return (int(b * 255), int(g * 255), int(r * 255))   # BGR
 
 
+def _canonical_color(canonical_player_id: str) -> Tuple[int, int, int]:
+    """Deterministic vivid BGR color shared by every tracklet assigned to canonical_player_id."""
+    digest = int(hashlib.sha256(canonical_player_id.encode("utf-8")).hexdigest()[:8], 16)
+    GOLDEN = 0.6180339887
+    hue = (digest * GOLDEN) % 1.0
+    r, g, b = colorsys.hsv_to_rgb(hue, 0.88, 0.95)
+    return (int(b * 255), int(g * 255), int(r * 255))
+
+
 # ---------------------------------------------------------------------------
 # Drawing helpers
 # ---------------------------------------------------------------------------
@@ -178,6 +189,8 @@ def _draw_box(
     scale: float,
     flash_color: Optional[Tuple[int, int, int]] = None,  # override for cause color
     cause_badge: Optional[str] = None,                   # e.g. "OCCL", "PAN"
+    identity_info: Optional[Dict[str, Any]] = None,
+    identity_active: bool = False,
 ) -> None:
     h_img, w_img = frame.shape[:2]
 
@@ -200,21 +213,46 @@ def _draw_box(
     else:
         _rect_dashed(frame, (x1, y1), (x2, y2), color, _BOX_THICKNESS_NORMAL, dash[0], dash[1])
 
-    # --- Track ID label (big) ---
-    id_text  = f"#{track_id}"
-    (id_w, id_h), id_base = cv2.getTextSize(id_text, _ID_FONT, _ID_SCALE, _ID_THICKNESS)
-
-    # --- Info label (small, below ID) ---
-    # Append cause badge inline if provided
     cause_suffix = f"  [{cause_badge}]" if cause_badge else ""
-    info_text = f"c={conf:.2f}  tc={tc:.2f}  [{source}]{cause_suffix}"
+    if identity_active:
+        id_status = (identity_info or {}).get("status") or "UNKNOWN"
+        if id_status == "VERIFIED" and identity_info:
+            disp = identity_info.get("display_name") or identity_info.get("player_name") or "Player"
+            cid = identity_info.get("canonical_player_id") or ""
+            id_text = f"{disp} | {cid}"
+            gap_s = identity_info.get("gap_seconds")
+            reapp_tag = (
+                f" | REAPPEAR +{float(gap_s):.1f}s"
+                if identity_info.get("is_reappearance") and gap_s is not None
+                else ""
+            )
+            info_text = f"TRACKLET ID: #{track_id} | VERIFIED{reapp_tag}"
+        elif id_status == "CANDIDATE" and identity_info:
+            cand_lbl = identity_info.get("candidate_label") or "Match"
+            id_text = f"CANDIDATE: {cand_lbl} | UNVERIFIED"
+            sim_val = identity_info.get("candidate_similarity")
+            sim_str = f" | sim={float(sim_val):.3f}" if sim_val is not None else ""
+            info_text = f"TRACKLET ID: #{track_id}{sim_str}"
+        else:
+            id_text = "UNKNOWN / UNASSIGNED"
+            info_text = f"TRACKLET ID: #{track_id}  c={conf:.2f} [{source}]{cause_suffix}"
+        id_scale = 0.56
+        id_thickness = 2
+    else:
+        # Legacy track-only header when no identity map is supplied
+        id_text = f"#{track_id}"
+        info_text = f"c={conf:.2f}  tc={tc:.2f}  [{source}]{cause_suffix}"
+        id_scale = _ID_SCALE
+        id_thickness = _ID_THICKNESS
+
+    (id_w, id_h), id_base = cv2.getTextSize(id_text, _ID_FONT, id_scale, id_thickness)
     (inf_w, inf_h), inf_base = cv2.getTextSize(info_text, _INFO_FONT, _INFO_SCALE, _INFO_THICKNESS)
 
     lbl_w = max(id_w, inf_w) + 6
     lbl_h = id_h + id_base + inf_h + inf_base + 10
 
     # Position: above box, clamp to image top
-    lx = x1
+    lx = max(0, min(x1, max(0, w_img - lbl_w - 1)))
     ly = max(y1 - lbl_h - 2, 0)
 
     # Background pill
@@ -228,11 +266,11 @@ def _draw_box(
     lum = 0.299 * color[2] + 0.587 * color[1] + 0.114 * color[0]
     txt_col = (0, 0, 0) if lum > 140 else (255, 255, 255)
 
-    # Draw track ID
+    # Draw primary identity / track ID
     cv2.putText(
         frame, id_text,
         (lx + 3, ly + id_h + 2),
-        _ID_FONT, _ID_SCALE, txt_col, _ID_THICKNESS, cv2.LINE_AA,
+        _ID_FONT, id_scale, txt_col, id_thickness, cv2.LINE_AA,
     )
     # Draw info
     cv2.putText(
@@ -248,12 +286,15 @@ def _draw_main_hud(
     n_tracks: int,
     n_synthetic: int,
     event_strs: List[str],
+    identity_summary: Optional[str] = None,
 ) -> None:
     lines = [
         f"Frame : {frame_idx:>6}",
         f"Tracks: {n_tracks:>6}",
         f"Synth : {n_synthetic:>6}",
     ]
+    if identity_summary:
+        lines.append(identity_summary)
     if event_strs:
         lines.append("")
         lines.append("-- EVENTS THIS FRAME --")
@@ -409,6 +450,10 @@ def _resolve_parquet(exp_id: str) -> Path:
         candidates.append(exp_path / "pipeline" / "stage_9_final.parquet")
         candidates.append(exp_path / "stage_9_final.parquet")
     else:
+        # Support repo-relative local storage paths (e.g. data/sportsalgo_local/matches/.../outputs/job_...)
+        repo_rel = (_REPO_ROOT / exp_path).resolve()
+        candidates.append(repo_rel / "pipeline" / "stage_9_final.parquet")
+        candidates.append(repo_rel / "stage_9_final.parquet")
         # Legacy relative-id resolution (supports relative traversal like ../../../experiments/…)
         resolved = (_REPO_ROOT / "data" / "experiments" / exp_id).resolve()
         candidates.append(resolved / "pipeline" / "stage_9_final.parquet")
@@ -430,18 +475,31 @@ def _resolve_parquet(exp_id: str) -> Path:
 
 
 def render(
-    exp_id:        str,
-    video_path:    str,
-    out_path:      str,
-    codec:         str            = "mp4v",
-    fps_override:  float          = 0.0,
-    start_frame:   int            = 0,
-    end_frame:     int            = -1,
-    scale:         float          = 1.0,
-    flash_frames:  int            = FLASH_FRAMES_DEFAULT,
-    analysis_path: Optional[str]  = None,
+    exp_id:           str,
+    video_path:       str,
+    out_path:         str,
+    codec:            str                      = "mp4v",
+    fps_override:     float                    = 0.0,
+    start_frame:      int                      = 0,
+    end_frame:        int                      = -1,
+    scale:            float                    = 1.0,
+    flash_frames:     int                      = FLASH_FRAMES_DEFAULT,
+    analysis_path:    Optional[str]            = None,
+    identity_overlay: Optional[Dict[str, Any]] = None,
+    identity_map_path: Optional[str]           = None,
 ) -> None:
     analysis = _load_analysis(analysis_path)
+    if identity_overlay is None and identity_map_path:
+        p_id = Path(identity_map_path)
+        if p_id.is_file():
+            identity_overlay = json.loads(p_id.read_text(encoding="utf-8"))
+    identity_tracks: Dict[str, Dict[str, Any]] = (identity_overlay or {}).get("tracks", {}) if identity_overlay else {}
+    identity_active = identity_overlay is not None
+    identity_hud = (
+        f"Canon.: {identity_overlay.get('verified_tracklets_count', 0)} trk / {identity_overlay.get('verified_players_count', 0)} plr"
+        if identity_overlay is not None
+        else None
+    )
     pq_path = _resolve_parquet(exp_id)
 
     print(f"[render] Loading parquet: {pq_path}")
@@ -496,107 +554,127 @@ def render(
     print(f"[render] Output: {out_w}x{out_h} @ {out_fps:.2f} fps  frames [{start_frame}, {_end})")
     print(f"[render] Output path: {out_path}")
 
-    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    out_file = Path(out_path)
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_file.with_name(f".{out_file.stem}.{os.getpid()}.tmp{out_file.suffix or '.mp4'}")
     fourcc = cv2.VideoWriter_fourcc(*codec)
-    writer = cv2.VideoWriter(str(out_path), fourcc, out_fps, (out_w, out_h))
+    writer = cv2.VideoWriter(str(tmp_path), fourcc, out_fps, (out_w, out_h))
     if not writer.isOpened():
+        cap.release()
+        tmp_path.unlink(missing_ok=True)
         raise RuntimeError(f"VideoWriter failed. codec={codec!r}, path={out_path!r}")
 
     if start_frame > 0:
         cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
 
     processed = 0
+    succeeded = False
+    try:
+        for abs_idx in range(start_frame, _end):
+            ret, frame = cap.read()
+            if not ret:
+                print(f"[render] Video ended early at frame {abs_idx}")
+                break
 
-    for abs_idx in range(start_frame, _end):
-        ret, frame = cap.read()
-        if not ret:
-            print(f"[render] Video ended early at frame {abs_idx}")
-            break
+            if scale != 1.0:
+                frame = cv2.resize(frame, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
 
-        if scale != 1.0:
-            frame = cv2.resize(frame, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
+            # --- Process ID events for this frame ---
+            this_frame_events: List[IDEvent] = id_events.get(abs_idx, [])
+            this_frame_event_strs: List[str] = []
 
-        # --- Process ID events for this frame ---
-        this_frame_events: List[IDEvent] = id_events.get(abs_idx, [])
-        this_frame_event_strs: List[str] = []
+            for evt in this_frame_events:
+                flash_state[evt.track_id] = flash_frames
+                # Get cause metadata from analysis if available
+                cause_short = ""
+                if analysis and str(evt.track_id) in analysis:
+                    cause_short = analysis[str(evt.track_id)].get("cause_short", "")
+                event_log.append((evt.frame_id, evt.event_type, evt.track_id, cause_short))
+                marker = "▶ EMERGE" if evt.event_type == "emerge" else "✕ GONE"
+                cause_tag = f" ({cause_short})" if cause_short else ""
+                this_frame_event_strs.append(f"{marker} #{evt.track_id}{cause_tag}")
 
-        for evt in this_frame_events:
-            flash_state[evt.track_id] = flash_frames
-            # Get cause metadata from analysis if available
-            cause_short = ""
-            if analysis and str(evt.track_id) in analysis:
-                cause_short = analysis[str(evt.track_id)].get("cause_short", "")
-            event_log.append((evt.frame_id, evt.event_type, evt.track_id, cause_short))
-            marker = "▶ EMERGE" if evt.event_type == "emerge" else "✕ GONE"
-            cause_tag = f" ({cause_short})" if cause_short else ""
-            this_frame_event_strs.append(f"{marker} #{evt.track_id}{cause_tag}")
+            # --- Draw boxes ---
+            rows = frame_data.get(abs_idx)
+            n_tracks    = 0
+            n_synthetic = 0
 
-        # --- Draw boxes ---
-        rows = frame_data.get(abs_idx)
-        n_tracks    = 0
-        n_synthetic = 0
+            if rows is not None:
+                n_tracks    = len(rows)
+                n_synthetic = int(rows["is_synthetic"].sum())
 
-        if rows is not None:
-            n_tracks    = len(rows)
-            n_synthetic = int(rows["is_synthetic"].sum())
+                for row in rows.itertuples(index=False):
+                    tid    = int(row.track_id)
+                    id_info = identity_tracks.get(str(tid))
+                    if id_info and id_info.get("status") == "VERIFIED" and id_info.get("canonical_player_id"):
+                        color = _canonical_color(str(id_info["canonical_player_id"]))
+                    elif id_info and id_info.get("status") == "CANDIDATE":
+                        color = (220, 175, 45)
+                    elif identity_active:
+                        color = (120, 130, 145)
+                    else:
+                        color = _track_color(tid)
+                    source = getattr(row, "box_source", "original")
 
-            for row in rows.itertuples(index=False):
-                tid    = int(row.track_id)
-                color  = _track_color(tid)
-                source = getattr(row, "box_source", "original")
+                    x1 = max(0, int(row.x1 * scale))
+                    y1 = max(0, int(row.y1 * scale))
+                    x2 = min(out_w - 1, int(row.x2 * scale))
+                    y2 = min(out_h - 1, int(row.y2 * scale))
 
-                x1 = max(0, int(row.x1 * scale))
-                y1 = max(0, int(row.y1 * scale))
-                x2 = min(out_w - 1, int(row.x2 * scale))
-                y2 = min(out_h - 1, int(row.y2 * scale))
+                    # Flash alpha: ramps from 1.0 → 0.0 over flash_frames
+                    remaining = flash_state.get(tid, 0)
+                    fa = remaining / flash_frames if remaining > 0 else 0.0
 
-                # Flash alpha: ramps from 1.0 → 0.0 over flash_frames
-                remaining = flash_state.get(tid, 0)
-                fa = remaining / flash_frames if remaining > 0 else 0.0
+                    # Cause-specific flash color + cause badge from analysis
+                    flash_col   = None
+                    cause_badge = None
+                    if analysis and str(tid) in analysis:
+                        a_entry    = analysis[str(tid)]
+                        cause_badge = a_entry.get("cause_short")
+                        raw_col    = a_entry.get("flash_color_bgr")
+                        if raw_col:
+                            flash_col = tuple(raw_col)
 
-                # Cause-specific flash color + cause badge from analysis
-                flash_col   = None
-                cause_badge = None
-                if analysis and str(tid) in analysis:
-                    a_entry    = analysis[str(tid)]
-                    cause_badge = a_entry.get("cause_short")
-                    raw_col    = a_entry.get("flash_color_bgr")
-                    if raw_col:
-                        flash_col = tuple(raw_col)
+                    _draw_box(
+                        frame,
+                        x1, y1, x2, y2,
+                        color           = color,
+                        track_id        = tid,
+                        conf            = float(row.conf),
+                        tc              = float(row.track_confidence),
+                        source          = source,
+                        flash_alpha     = fa,
+                        scale           = scale,
+                        flash_color     = flash_col,
+                        cause_badge     = cause_badge,
+                        identity_info   = id_info,
+                        identity_active = identity_active,
+                    )
 
-                _draw_box(
-                    frame,
-                    x1, y1, x2, y2,
-                    color       = color,
-                    track_id    = tid,
-                    conf        = float(row.conf),
-                    tc          = float(row.track_confidence),
-                    source      = source,
-                    flash_alpha = fa,
-                    scale       = scale,
-                    flash_color = flash_col,
-                    cause_badge = cause_badge,
-                )
+            # --- Decay flash counters ---
+            for tid in list(flash_state):
+                flash_state[tid] -= 1
+                if flash_state[tid] <= 0:
+                    del flash_state[tid]
 
-        # --- Decay flash counters ---
-        for tid in list(flash_state):
-            flash_state[tid] -= 1
-            if flash_state[tid] <= 0:
-                del flash_state[tid]
+            # --- HUD overlays ---
+            _draw_main_hud(frame, abs_idx, n_tracks, n_synthetic, this_frame_event_strs, identity_summary=identity_hud)
+            _draw_event_log(frame, event_log, analysis=analysis)
 
-        # --- HUD overlays ---
-        _draw_main_hud(frame, abs_idx, n_tracks, n_synthetic, this_frame_event_strs)
-        _draw_event_log(frame, event_log, analysis=analysis)
+            writer.write(frame)
+            processed += 1
 
-        writer.write(frame)
-        processed += 1
-
-        if processed % 100 == 0:
-            pct = 100.0 * processed / max(1, _end - start_frame)
-            print(f"[render]  {processed}/{_end - start_frame} frames ({pct:.1f}%)")
-
-    cap.release()
-    writer.release()
+            if processed % 100 == 0:
+                pct = 100.0 * processed / max(1, _end - start_frame)
+                print(f"[render]  {processed}/{_end - start_frame} frames ({pct:.1f}%)")
+        succeeded = True
+    finally:
+        cap.release()
+        writer.release()
+        if succeeded and tmp_path.is_file():
+            os.replace(tmp_path, out_file)
+        elif tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
     print(f"[render] Done. {processed} frames written -> {out_path}")
 
     # Print event summary table for easy seek reference

@@ -4,19 +4,28 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from src import config as cv_cfg
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+_SHA256_CACHE: Dict[str, Tuple[int, int, str]] = {}
 
 
 def compute_sha256(path: Path) -> str:
+    resolved = path.resolve()
+    st = resolved.stat()
+    key = str(resolved)
+    cached = _SHA256_CACHE.get(key)
+    if cached and cached[0] == st.st_size and cached[1] == st.st_mtime_ns:
+        return cached[2]
     h = hashlib.sha256()
-    with open(path, "rb") as fh:
+    with open(resolved, "rb") as fh:
         for chunk in iter(lambda: fh.read(4 * 1024 * 1024), b""):
             h.update(chunk)
-    return h.hexdigest()
+    digest = h.hexdigest()
+    _SHA256_CACHE[key] = (st.st_size, st.st_mtime_ns, digest)
+    return digest
 
 
 def safe_resolve_repo_path(rel_or_path: str) -> Path:

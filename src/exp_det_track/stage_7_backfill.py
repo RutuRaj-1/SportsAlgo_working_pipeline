@@ -5,7 +5,7 @@ from __future__ import annotations
 import sys
 import time
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 
@@ -30,6 +30,7 @@ from src.exp_det_track.utils import (
 from src.exp_det_track.postprocess.backfill_interp import run_interpolation
 from src.exp_det_track.postprocess.backfill_kalman import run_kalman_backfill
 from src.exp_det_track.postprocess.backfill_optflow import run_optflow_backfill
+from src.exp_det_track.postprocess.lineage import assert_unique_track_frame
 
 _log = pipeline_logger(__name__)
 
@@ -240,6 +241,7 @@ def run(
 
     # --- Load stage 6 output ---
     in_df = pd.read_parquet(in_path)
+    assert_unique_track_frame(in_df, "Stage 7 Input (Stage 6)")
     n_input_rows   = len(in_df)
     n_input_tracks = in_df["track_id"].nunique()
 

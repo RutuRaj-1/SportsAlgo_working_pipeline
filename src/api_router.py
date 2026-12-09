@@ -15,10 +15,11 @@ import datetime
 import json
 import logging
 from pathlib import Path
+from threading import Lock
 from typing import Any, Dict, List, Optional
 
 import pandas as pd
-from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, Response, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, ValidationError
 
@@ -29,6 +30,8 @@ from src.pipeline import (
     enumerate_detector_checkpoints,
     enumerate_reid_checkpoints,
     get_pipeline_runner,
+    resolve_verified_detector,
+    resolve_verified_reid,
 )
 
 from src.storage import (
@@ -44,6 +47,8 @@ from src.storage.schemas import JobStatus
 logger = logging.getLogger("sportsalgo.api")
 
 router = APIRouter(prefix="/api", tags=["SportsAlgo Match Analysis"])
+_identity_generation_lock = Lock()
+_annotated_video_lock = Lock()
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -136,8 +141,17 @@ class PlayerReferenceAssocRequest(BaseModel):
 class IdentityGenerateRequest(BaseModel):
     job_id: Optional[str] = None
     extract_crops: bool = True
-    max_crops_per_track: int = Field(3, ge=1, le=5)
+    max_crops_per_track: int = Field(5, ge=1, le=5)
     min_appearance_similarity: float = Field(-1.0, ge=-1.0, le=1.0)
+
+
+class ReconciliationRunRequest(BaseModel):
+    reconciliation_mode: str = Field("CAUSAL", description="CAUSAL or RETROSPECTIVE (shadow mode only)")
+    as_of_timestamp: Optional[float] = Field(None, ge=0.0, allow_inf_nan=False)
+    max_short_window_seconds: Optional[float] = Field(None, gt=0.0, le=600.0, allow_inf_nan=False)
+    top_k: int = Field(5, ge=1, le=25)
+    tracklet_id: Optional[str] = None
+    force_rebuild: bool = False
 
 
 class HumanReviewRequest(BaseModel):
@@ -151,6 +165,64 @@ class HumanReviewRequest(BaseModel):
     notes: Optional[str] = None
     reviewer: str = "Analyst"
     acknowledge_overlap: bool = False
+    idempotency_key: Optional[str] = Field(None, min_length=1, max_length=128)
+
+
+class GroundTruthDatasetCreateRequest(BaseModel):
+    annotator_id: str = Field(..., min_length=1, max_length=120)
+    dataset_split: str = Field("PILOT", description="PILOT, DEVELOPMENT, or HOLDOUT")
+    double_annotation_enabled: bool = False
+    notes: str = ""
+
+
+class GroundTruthIdentityCreateRequest(BaseModel):
+    annotator_id: str = Field(..., min_length=1, max_length=120)
+    gt_identity_key: Optional[str] = None
+    roster_player_id: Optional[str] = None
+    display_label: Optional[str] = None
+    jersey_number: Optional[str] = None
+    team_id: Optional[str] = None
+    supporting_reference_info: Optional[str] = None
+    annotation_notes: str = ""
+
+
+class GroundTruthAnnotateRequest(BaseModel):
+    annotator_id: str = Field(..., min_length=1, max_length=120)
+    label_status: str = Field(
+        ...,
+        description="IDENTIFIED, UNKNOWN, AMBIGUOUS, INSUFFICIENT_VISUAL_EVIDENCE, CONTAMINATED_TRACKLET, NOT_EVALUABLE",
+    )
+    gt_identity_key: Optional[str] = None
+    roster_player_id: Optional[str] = None
+    annotation_confidence: str = Field("MEDIUM", description="HIGH, MEDIUM, or LOW")
+    annotation_note: str = ""
+    condition_tags: List[str] = Field(default_factory=list)
+    evidence_refs: Optional[List[Dict[str, Any]]] = None
+    change_reason: str = ""
+    adjudicate: bool = False
+
+
+class GroundTruthFreezeRequest(BaseModel):
+    annotator_id: str = Field(..., min_length=1, max_length=120)
+    freeze_note: str = ""
+
+
+class GroundTruthNewRevisionRequest(BaseModel):
+    annotator_id: str = Field(..., min_length=1, max_length=120)
+    reason: str = ""
+
+
+class ReIDEvaluationRunRequest(BaseModel):
+    dataset_id: str = Field(..., min_length=1, max_length=80)
+    reconciliation_run_id: str = Field(..., min_length=1, max_length=80)
+    job_id: Optional[str] = None
+    force_rebuild: bool = False
+    notes: str = ""
+
+
+class AnnotatedVideoRenderRequest(BaseModel):
+    force: bool = False
+    scale: float = Field(1.0, ge=0.25, le=1.0)
 
 
 def _handle_storage_error(exc: Exception) -> HTTPException:
@@ -247,10 +319,38 @@ def _inspect_system_capabilities() -> Dict[str, Any]:
                 )
 
     confirmed_weights.sort(key=lambda x: (x["kind"], x["relative_path"]))
-    verified_detectors = enumerate_detector_checkpoints()
-    verified_reid = enumerate_reid_checkpoints()
+    verified_detectors = enumerate_detector_checkpoints(include_sha256=True)
+    verified_reid = enumerate_reid_checkpoints(include_sha256=True)
     hw_profile = detect_hardware_profile().model_dump(mode="json")
     storage_health = get_local_store().get_health_info()
+
+    eff_det = None
+    det_error = None
+    try:
+        eff_det = resolve_verified_detector(None)
+    except FileNotFoundError as exc:
+        det_error = str(exc)
+
+    eff_reid = None
+    reid_error = None
+    try:
+        eff_reid = resolve_verified_reid(None)
+    except FileNotFoundError as exc:
+        reid_error = str(exc)
+
+    vram_warning = bool(
+        cuda_available and vram_total_gb > 0 and cv_cfg.VRAM_CAP_GB > vram_total_gb
+    )
+    eff_cap_gb = hw_profile.get("vram_cap_gb")
+    vram_warning_message = (
+        f"Static CLI default VRAM_CAP_GB ({cv_cfg.VRAM_CAP_GB} GB) exceeds physical {vram_total_gb} GB VRAM, "
+        f"but web jobs automatically apply '{hw_profile.get('profile_label')}' "
+        f"(VRAM_CAP_GB={eff_cap_gb} GB, margin={hw_profile.get('vram_safety_margin_gb')} GB, "
+        f"detect_batch={hw_profile.get('detect_batch_size')}, reid_batch={hw_profile.get('reid_batch_size')}, "
+        f"reid_fp16={hw_profile.get('reid_use_fp16')})."
+        if vram_warning
+        else None
+    )
 
     return {
         "hardware": {
@@ -259,9 +359,11 @@ def _inspect_system_capabilities() -> Dict[str, Any]:
             "vram_total_gb": vram_total_gb,
             "configured_vram_cap_gb": cv_cfg.VRAM_CAP_GB,
             "configured_vram_safety_margin_gb": cv_cfg.VRAM_SAFETY_MARGIN_GB,
-            "vram_warning": bool(
-                cuda_available and vram_total_gb > 0 and cv_cfg.VRAM_CAP_GB > vram_total_gb
-            ),
+            "effective_vram_cap_gb": eff_cap_gb,
+            "effective_vram_safety_margin_gb": hw_profile.get("vram_safety_margin_gb"),
+            "profile_label": hw_profile.get("profile_label"),
+            "vram_warning": vram_warning,
+            "vram_warning_message": vram_warning_message,
         },
         "hardware_profile": hw_profile,
         "configured_defaults": {
@@ -276,7 +378,51 @@ def _inspect_system_capabilities() -> Dict[str, Any]:
             "player_conf": cv_cfg.PLAYER_CONF,
             "nms_iou_thresh": cv_cfg.NMS_IOU_THRESH,
             "nms_conf_thresh": cv_cfg.NMS_CONF_THRESH,
+            "active_for_web_jobs": False,
+            "note": (
+                "Legacy CLI defaults in src/config.py are inactive for web processing jobs unless present on disk "
+                "and explicitly selected; web runs use effective_runtime + hardware_profile."
+            ),
         },
+        "effective_runtime": {
+            "detector_backend": eff_det["backend"] if eff_det else None,
+            "detector_model_path": eff_det["relative_path"] if eff_det else None,
+            "detector_sha256": eff_det.get("sha256") if eff_det else None,
+            "detector_selection_note": eff_det.get("selection_note") if eff_det else det_error,
+            "reid_backend": eff_reid["backend"] if eff_reid else None,
+            "reid_model_path": eff_reid["relative_path"] if eff_reid else None,
+            "reid_sha256": eff_reid.get("sha256") if eff_reid else None,
+            "reid_backbone": eff_reid.get("backbone") if eff_reid else None,
+            "reid_selection_note": eff_reid.get("selection_note") if eff_reid else reid_error,
+            "hardware_profile_label": hw_profile.get("profile_label"),
+            "effective_vram_cap_gb": eff_cap_gb,
+            "effective_vram_safety_margin_gb": hw_profile.get("vram_safety_margin_gb"),
+            "detect_batch_size": hw_profile.get("detect_batch_size"),
+            "reid_batch_size": hw_profile.get("reid_batch_size"),
+            "reid_use_fp16": hw_profile.get("reid_use_fp16"),
+            "concurrent_tracker_passes": hw_profile.get("concurrent_tracker_passes"),
+            "legacy_cli_40gb_cap_active_in_web": False,
+        },
+        "pipeline_selections": [
+            {
+                "pipeline_id": "deep_eiou_swin6",
+                "detector_model_path": eff_det["relative_path"] if eff_det else None,
+                "detector_sha256": eff_det.get("sha256") if eff_det else None,
+                "reid_backend": eff_reid["backend"] if eff_reid else None,
+                "reid_model_path": eff_reid["relative_path"] if eff_reid else None,
+                "reid_sha256": eff_reid.get("sha256") if eff_reid else None,
+                "runtime_ready": bool(eff_det and eff_reid),
+            },
+            {
+                "pipeline_id": "yolo_boosttrack",
+                "detector_model_path": eff_det["relative_path"] if eff_det else None,
+                "detector_sha256": eff_det.get("sha256") if eff_det else None,
+                "reid_backend": None,
+                "reid_model_path": None,
+                "reid_sha256": None,
+                "runtime_ready": bool(eff_det),
+            },
+        ],
         "verified_detectors": verified_detectors,
         "verified_reid": verified_reid,
         "confirmed_local_weights": confirmed_weights,
@@ -373,6 +519,7 @@ def _build_dynamic_pipelines() -> List[Dict[str, Any]]:
                 "AFLink global temporal stitching & profile-gated linking",
                 "GSI trajectory smoothing",
                 "Parquet diagnostics & SHA-256 pipeline_manifest.json",
+                "Auto-rendered annotated tracking overlay MP4 (annotated_overlay.mp4)",
             ],
             "default_parameters": {
                 "detector_model_path": default_det["relative_path"] if default_det else defs["player_model_path"],
@@ -387,6 +534,7 @@ def _build_dynamic_pipelines() -> List[Dict[str, Any]]:
                 "aflink_gap": 60,
                 "gsi_tau": 10,
                 "smoothing_method": "gsi",
+                "render_annotated_video": True,
             },
             "is_default": True,
         },
@@ -414,6 +562,7 @@ def _build_dynamic_pipelines() -> List[Dict[str, Any]]:
                 "Player tracklets (stage_3/4/5/9 Parquets)",
                 "ORB-GMC camera compensation (BoostTrack path only)",
                 "Parquet diagnostics & SHA-256 pipeline_manifest.json",
+                "Auto-rendered annotated tracking overlay MP4 (annotated_overlay.mp4)",
             ],
             "default_parameters": {
                 "detector_model_path": default_det["relative_path"] if default_det else defs["player_model_path"],
@@ -425,6 +574,7 @@ def _build_dynamic_pipelines() -> List[Dict[str, Any]]:
                 "aflink_gap": 60,
                 "gsi_tau": 10,
                 "smoothing_method": "gsi",
+                "render_annotated_video": True,
             },
             "is_default": False,
         },
@@ -870,6 +1020,102 @@ def process_match(match_id: str, payload: ProcessMatchRequest):
         raise _handle_storage_error(exc)
 
 
+def _build_annotated_video_info(
+    match_id: str,
+    job_id: Optional[str],
+    output_dir: Optional[Path],
+) -> Dict[str, Any]:
+    if not job_id or output_dir is None:
+        return {
+            "available": False,
+            "job_id": job_id,
+            "filename": "annotated_overlay.mp4",
+            "relative_path": None,
+            "size_bytes": 0,
+            "codec": "mp4v",
+            "stream_url": None,
+            "download_url": None,
+            "is_outdated": False,
+            "outdated_reason": None,
+            "generated_at": None,
+            "reconciliation_run_id": None,
+            "identity_mapping_revision": None,
+            "current_identity_mapping_revision": None,
+            "verified_tracklets_count": 0,
+            "verified_players_count": 0,
+        }
+    overlay_path = output_dir / "annotated_overlay.mp4"
+    exists = overlay_path.is_file() and overlay_path.stat().st_size > 0
+    size_bytes = int(overlay_path.stat().st_size) if exists else 0
+
+    meta_path = output_dir / "annotated_overlay_meta.json"
+    overlay_meta: Dict[str, Any] = {}
+    if meta_path.is_file():
+        try:
+            overlay_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            overlay_meta = {}
+
+    current_rev = None
+    current_rec_run = None
+    current_verified_trks = 0
+    current_verified_plrs = 0
+    try:
+        from src.identity import resolve_overlay_identity_map
+
+        cur = resolve_overlay_identity_map(match_id, job_id, store=get_local_store())
+        current_rev = cur.get("identity_mapping_revision")
+        current_rec_run = cur.get("reconciliation_run_id")
+        current_verified_trks = int(cur.get("verified_tracklets_count") or 0)
+        current_verified_plrs = int(cur.get("verified_players_count") or 0)
+    except Exception:
+        pass
+
+    is_outdated = False
+    outdated_reason: Optional[str] = None
+    if exists:
+        if not overlay_meta:
+            if current_verified_trks > 0 or current_rec_run:
+                is_outdated = True
+                outdated_reason = (
+                    "Existing annotated_overlay.mp4 predates canonical identity overlay metadata; regenerate to bake canonical IDs."
+                )
+        else:
+            if current_rev and overlay_meta.get("identity_mapping_revision") != current_rev:
+                is_outdated = True
+                outdated_reason = (
+                    f"Canonical identity mapping changed (video rev {overlay_meta.get('identity_mapping_revision')} != current {current_rev})."
+                )
+            elif current_rec_run and overlay_meta.get("reconciliation_run_id") != current_rec_run:
+                is_outdated = True
+                outdated_reason = (
+                    f"Reconciliation run updated ({overlay_meta.get('reconciliation_run_id')} -> {current_rec_run})."
+                )
+
+    return {
+        "available": exists,
+        "job_id": job_id,
+        "filename": "annotated_overlay.mp4",
+        "relative_path": f"matches/{match_id}/outputs/{job_id}/annotated_overlay.mp4",
+        "size_bytes": size_bytes,
+        "codec": "mp4v",
+        "stream_url": f"/api/media/matches/{match_id}/outputs/{job_id}/annotated_overlay.mp4" if exists else None,
+        "download_url": f"/api/matches/{match_id}/jobs/{job_id}/annotated-video/download" if exists else None,
+        "generated_at": overlay_meta.get("generated_at"),
+        "source_video_sha256": overlay_meta.get("source_video_sha256"),
+        "reconciliation_run_id": overlay_meta.get("reconciliation_run_id"),
+        "identity_mapping_revision": overlay_meta.get("identity_mapping_revision"),
+        "current_reconciliation_run_id": current_rec_run,
+        "current_identity_mapping_revision": current_rev,
+        "verified_tracklets_count": overlay_meta.get("verified_tracklets_count", 0),
+        "verified_players_count": overlay_meta.get("verified_players_count", 0),
+        "current_verified_tracklets_count": current_verified_trks,
+        "current_verified_players_count": current_verified_plrs,
+        "is_outdated": is_outdated,
+        "outdated_reason": outdated_reason,
+    }
+
+
 @router.get("/matches/{match_id}/jobs/{job_id}/manifest")
 def get_job_manifest_and_metrics(match_id: str, job_id: str):
     store = get_local_store()
@@ -877,15 +1123,155 @@ def get_job_manifest_and_metrics(match_id: str, job_id: str):
         job = store.get_job(job_id, match_id=match_id)
         manifest = store.get_job_output_manifest(match_id, job_id)
         metrics = store.get_job_tracking_metrics(match_id, job_id)
+        out_dir = store.get_job_output_dir(match_id, job_id)
         return {
             "match_id": match_id,
             "job_id": job_id,
             "job": job,
             "manifest": manifest,
             "tracking_metrics": metrics,
+            "annotated_video": _build_annotated_video_info(match_id, job_id, out_dir),
         }
     except StorageError as exc:
         raise _handle_storage_error(exc)
+
+
+@router.post("/matches/{match_id}/jobs/{job_id}/annotated-video")
+def generate_job_annotated_video(
+    match_id: str,
+    job_id: str,
+    payload: Optional[AnnotatedVideoRenderRequest] = None,
+):
+    from src.exp_det_track.render_overlay import render as render_annotated_overlay
+    from src.identity import resolve_overlay_identity_map
+    from src.pipeline.model_registry import compute_sha256
+    from src.storage.local_store import _utc_now
+
+    req = payload or AnnotatedVideoRenderRequest()
+    store = get_local_store()
+    try:
+        store.get_match(match_id)
+        store.get_job(job_id, match_id=match_id)
+        out_dir = store.get_job_output_dir(match_id, job_id)
+        video_abs = store.get_match_video_abs_path(match_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+    parquet_candidates = [out_dir / "pipeline" / "stage_9_final.parquet", out_dir / "stage_9_final.parquet"]
+    if not any(p.is_file() for p in parquet_candidates):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Job {job_id} does not have stage_9_final.parquet yet. Run CV processing first.",
+        )
+
+    if video_abs is None or not video_abs.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail=f"Source video file for match {match_id} is not available on disk.",
+        )
+
+    overlay_path = out_dir / "annotated_overlay.mp4"
+    with _annotated_video_lock:
+        pre_info = _build_annotated_video_info(match_id, job_id, out_dir)
+        if pre_info["available"] and not req.force and not pre_info.get("is_outdated"):
+            return {
+                "ok": True,
+                "generated": False,
+                "match_id": match_id,
+                "job_id": job_id,
+                "message": "Annotated overlay video is already up to date with current canonical identity mappings.",
+                "annotated_video": pre_info,
+            }
+
+        try:
+            overlay_identity = resolve_overlay_identity_map(match_id, job_id, store=store)
+            render_annotated_overlay(
+                exp_id=str(out_dir),
+                video_path=str(video_abs),
+                out_path=str(overlay_path),
+                scale=req.scale,
+                identity_overlay=overlay_identity,
+            )
+            meta_payload = {
+                "schema_version": "1.0.0",
+                "match_id": match_id,
+                "job_id": job_id,
+                "source_video_sha256": overlay_identity.get("source_video_sha256"),
+                "reconciliation_run_id": overlay_identity.get("reconciliation_run_id"),
+                "identity_mapping_revision": overlay_identity.get("identity_mapping_revision"),
+                "verified_tracklets_count": overlay_identity.get("verified_tracklets_count", 0),
+                "verified_players_count": overlay_identity.get("verified_players_count", 0),
+                "generated_at": _utc_now(),
+            }
+            (out_dir / "annotated_overlay_meta.json").write_text(
+                json.dumps(meta_payload, indent=2),
+                encoding="utf-8",
+            )
+        except Exception as exc:
+            logger.exception("Failed rendering annotated overlay video for %s/%s", match_id, job_id)
+            raise HTTPException(
+                status_code=500,
+                detail=f"Failed rendering annotated overlay video: {exc}",
+            )
+
+        manifest_path = out_dir / "pipeline_manifest.json"
+        if manifest_path.is_file() and overlay_path.is_file():
+            try:
+                manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+                arts = [
+                    a
+                    for a in manifest_data.get("artifacts", [])
+                    if a.get("relative_path") != "annotated_overlay.mp4"
+                ]
+                arts.append(
+                    {
+                        "artifact_type": "annotated_video",
+                        "stage": "render_overlay",
+                        "relative_path": "annotated_overlay.mp4",
+                        "size_bytes": int(overlay_path.stat().st_size),
+                        "sha256": compute_sha256(overlay_path),
+                        "row_count": None,
+                        "columns": None,
+                        "schema_valid": True,
+                        "schema_error": None,
+                    }
+                )
+                manifest_data["artifacts"] = arts
+                manifest_path.write_text(json.dumps(manifest_data, indent=2), encoding="utf-8")
+            except Exception as exc:
+                logger.warning("Failed updating pipeline_manifest.json with annotated_overlay.mp4: %s", exc)
+
+    return {
+        "ok": True,
+        "generated": True,
+        "match_id": match_id,
+        "job_id": job_id,
+        "message": "Generated annotated_overlay.mp4 with canonical identity mappings.",
+        "annotated_video": _build_annotated_video_info(match_id, job_id, out_dir),
+    }
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/annotated-video/download")
+def download_job_annotated_video(match_id: str, job_id: str):
+    store = get_local_store()
+    try:
+        store.get_match(match_id)
+        store.get_job(job_id, match_id=match_id)
+        out_dir = store.get_job_output_dir(match_id, job_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+    overlay_path = out_dir / "annotated_overlay.mp4"
+    if not overlay_path.is_file() or overlay_path.stat().st_size == 0:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Annotated overlay video has not been generated for job {job_id}.",
+        )
+    return FileResponse(
+        str(overlay_path),
+        media_type="video/mp4",
+        filename=f"{match_id}_{job_id}_annotated_overlay.mp4",
+    )
 
 
 @router.get("/matches/{match_id}/outputs")
@@ -899,6 +1285,8 @@ def list_match_outputs(match_id: str):
             j_id = j["job_id"]
             manifest = store.get_job_output_manifest(match_id, j_id)
             metrics = store.get_job_tracking_metrics(match_id, j_id)
+            out_dir = store.get_job_output_dir(match_id, j_id)
+            video_info = _build_annotated_video_info(match_id, j_id, out_dir)
             items.append(
                 {
                     "job_id": j_id,
@@ -909,6 +1297,8 @@ def list_match_outputs(match_id: str):
                     "completed_at": j.get("completed_at"),
                     "has_manifest": manifest is not None,
                     "has_tracking_metrics": metrics is not None,
+                    "has_annotated_video": video_info["available"],
+                    "annotated_video": video_info,
                     "artifact_count": len((manifest or {}).get("artifacts", [])),
                     "summary": (metrics or {}).get("summary"),
                     "execution": (metrics or {}).get("execution"),
@@ -1060,7 +1450,7 @@ def _locate_match_outputs(match_id: str) -> tuple[Optional[Path], Optional[Path]
 
 
 @router.get("/matches/{match_id}/analysis")
-def get_match_analysis(match_id: str):
+def get_match_analysis(match_id: str, job_id: Optional[str] = Query(None)):
     store = get_local_store()
     try:
         match_data = store.get_match_enriched(match_id)
@@ -1069,14 +1459,26 @@ def get_match_analysis(match_id: str):
     except StorageError as exc:
         raise _handle_storage_error(exc)
 
-    completed_job = next(
-        (
-            j
-            for j in jobs
-            if j.get("status") == "completed" and j.get("pipeline_id") != "input_analysis"
-        ),
-        None,
-    )
+    completed_job = None
+    if job_id:
+        completed_job = next(
+            (j for j in jobs if j.get("job_id") == job_id),
+            None,
+        )
+        if completed_job is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Job {job_id} not found for match {match_id}.",
+            )
+    else:
+        completed_job = next(
+            (
+                j
+                for j in jobs
+                if j.get("status") == "completed" and j.get("pipeline_id") != "input_analysis"
+            ),
+            None,
+        )
     tracks_jsonl, players_parquet = _locate_match_outputs(match_id)
     if completed_job:
         j_out = store.get_job_output_dir(match_id, completed_job["job_id"])
@@ -1138,10 +1540,83 @@ def get_match_analysis(match_id: str):
         else (round(valid_embeddings / max(total_detections, 1) * 100, 2) if total_detections > 0 else 0.0)
     )
 
+    completed_job_out_dir = (
+        store.get_job_output_dir(match_id, completed_job["job_id"])
+        if completed_job
+        else None
+    )
+    identity_initialized = bool(
+        completed_job_out_dir is not None
+        and (completed_job_out_dir / "identity" / "tracklets_index.json").is_file()
+    )
+    lineage_available = False
+    if completed_job_out_dir is not None:
+        from src.exp_det_track.postprocess.lineage import load_job_lineage
+        lineage_available = bool(load_job_lineage(completed_job_out_dir).get("lineage_available", False))
+
+    canonical_summary: Dict[str, Any] = {
+        "total_tracklets": persistent_tracks,
+        "eligible_tracklets": persistent_tracks,
+        "verified_mapped_tracklets": 0,
+        "unassigned_tracklets": persistent_tracks,
+        "pending_identity_review_tracklets": persistent_tracks,
+        "candidate_available_tracklets": 0,
+        "rejected_tracklets": 0,
+        "deferred_tracklets": 0,
+        "unknown_tracklets": 0,
+        "reassigned_tracklets": 0,
+        "unresolved_tracklets": persistent_tracks,
+        "unique_verified_canonical_players": 0,
+        "verified_tracklet_coverage": 0.0,
+        "verified_tracklet_coverage_pct": 0.0,
+        "tracklets_per_canonical_player": 0.0,
+    }
+    if completed_job and identity_initialized:
+        from src.identity import build_canonical_player_mapping_workspace, get_job_decision_state_map
+
+        canonical_ws = build_canonical_player_mapping_workspace(
+            match_id, completed_job["job_id"], store=store
+        )
+        canonical_summary = canonical_ws["summary"]
+        confirmed_count = int(canonical_summary.get("verified_mapped_tracklets") or 0)
+        dec_map = get_job_decision_state_map(match_id, completed_job["job_id"], store=store)
+        lifecycle_completed_count = sum(
+            1
+            for d in dec_map.values()
+            if d.get("lifecycle_state") in {"CONFIRMED", "MANUALLY_ASSIGNED", "UNKNOWN", "REJECTED"}
+        )
+    else:
+        lifecycle_completed_count = confirmed_count
+
+    runtime_checkpoints: Optional[Dict[str, Any]] = None
+    if completed_job_out_dir is not None:
+        eff_cfg_path = completed_job_out_dir / "effective_config.json"
+        eff_cfg_data: Dict[str, Any] = {}
+        if eff_cfg_path.is_file():
+            try:
+                eff_cfg_data = json.loads(eff_cfg_path.read_text(encoding="utf-8"))
+            except Exception:
+                eff_cfg_data = {}
+        src_meta = eff_cfg_data if eff_cfg_data else (manifest or {})
+        if src_meta:
+            runtime_checkpoints = {
+                "detector_backend": eff_cfg_data.get("detector_backend"),
+                "detector_model_path": src_meta.get("detector_model_path"),
+                "detector_sha256": src_meta.get("detector_sha256"),
+                "reid_backend": src_meta.get("reid_backend"),
+                "reid_model_path": src_meta.get("reid_model_path"),
+                "reid_sha256": src_meta.get("reid_sha256"),
+                "tracker_backend": src_meta.get("tracker_backend"),
+                "hardware_profile": src_meta.get("hardware_profile"),
+            }
+
     return {
         "match_id": match_id,
         "job_id": completed_job["job_id"] if completed_job else None,
         "pipeline_used": completed_job["pipeline_name"] if completed_job else "SportsAlgo CV Pipeline",
+        "identity_initialized": identity_initialized,
+        "lineage_available": lineage_available,
+        "runtime_checkpoints": runtime_checkpoints,
         "total_detections": total_detections,
         "total_frames": match_data.get("video_frames") or 0,
         "fps": fps_val,
@@ -1157,9 +1632,16 @@ def get_match_analysis(match_id: str):
         "reviews": {
             "confirmed": confirmed_count,
             "pending": max(0, persistent_tracks - confirmed_count),
+            "lifecycle_completed": lifecycle_completed_count,
         },
+        "canonical_summary": canonical_summary,
         "tracking_metrics": tracking_metrics,
         "manifest": manifest,
+        "annotated_video": _build_annotated_video_info(
+            match_id,
+            completed_job["job_id"] if completed_job else None,
+            completed_job_out_dir,
+        ),
         "scientific_integrity": {
             "ground_truth_labels_available": False,
             "accuracy_metrics": "NOT_COMPUTED (BLOCKED_NO_VERIFIED_GROUND_TRUTH)",
@@ -1174,9 +1656,11 @@ def list_match_tracklets(
     match_id: str,
     job_id: Optional[str] = Query(None),
     team: Optional[str] = Query(None),
+    lifecycle_state: Optional[str] = Query(None),
     review_status: Optional[str] = Query(None),
-    limit: int = 50,
-    offset: int = 0,
+    assigned_status: Optional[str] = Query(None),
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
 ):
     from src.identity import list_enriched_tracklets_for_job, resolve_latest_cv_job
 
@@ -1193,32 +1677,76 @@ def list_match_tracklets(
         target_job_id = latest_cv["job_id"] if latest_cv else None
 
     if target_job_id:
+        try:
+            store.get_job(target_job_id, match_id=match_id)
+        except StorageError as exc:
+            raise _handle_storage_error(exc)
         enriched = list_enriched_tracklets_for_job(match_id, target_job_id, store=store)
         if enriched.get("initialized"):
             items = enriched.get("tracklets", [])
             filtered = []
             for t in items:
                 t_team = t.get("confirmed_team_name") or t.get("candidate_team")
-                if team and team not in {"ALL", "All"} and t_team != team:
+                if team and team not in {"ALL", "All", "all"} and t_team != team:
                     continue
-                if (
-                    review_status
-                    and review_status not in {"ALL", "All", "all"}
-                    and t.get("lifecycle_state") != review_status
-                    and t.get("human_review_status") != review_status
-                ):
-                    continue
+                if lifecycle_state and lifecycle_state not in {"ALL", "All", "all"}:
+                    if t.get("lifecycle_state") != lifecycle_state:
+                        continue
+                if review_status and review_status not in {"ALL", "All", "all"}:
+                    hr = t.get("human_review_status")
+                    lc = t.get("lifecycle_state")
+                    # Support exact action match, lifecycle fallback, or mark_unknown<->unresolved alias
+                    alias_ok = (
+                        (review_status in {"mark_unknown", "unresolved"} and hr in {"mark_unknown", "unresolved"})
+                        or (hr == review_status)
+                        or (lc == review_status)
+                    )
+                    if not alias_ok:
+                        continue
+                if assigned_status and assigned_status not in {"ALL", "All", "all"}:
+                    is_assigned = t.get("lifecycle_state") in {"CONFIRMED", "MANUALLY_ASSIGNED"} and bool(
+                        t.get("assigned_player_id") or t.get("canonical_player_id")
+                    )
+                    if assigned_status == "unassigned" and is_assigned:
+                        continue
+                    if assigned_status == "assigned" and not is_assigned:
+                        continue
                 filtered.append(t)
             return {
                 "match_id": match_id,
                 "job_id": target_job_id,
                 "initialized": True,
+                "lineage_available": bool(enriched.get("lineage_available", False)),
+                "evidence_available": bool(enriched.get("evidence_available", False)),
+                "evidence_status": enriched.get("evidence_status", "NOT_INITIALIZED"),
+                "evidence_error": enriched.get("evidence_error"),
+                "identity_manifest_available": bool(enriched.get("identity_manifest_available", False)),
                 "staleness": enriched.get("staleness"),
                 "manifest": enriched.get("manifest"),
                 "audit_history": enriched.get("audit_history", []),
                 "total": len(filtered),
+                "limit": limit,
+                "offset": offset,
                 "tracklets": filtered[offset : offset + limit],
             }
+        # CV job exists cleanly, but identity artifacts have not been generated yet
+        return {
+            "match_id": match_id,
+            "job_id": target_job_id,
+            "initialized": False,
+            "lineage_available": bool(enriched.get("lineage_available", False)),
+            "evidence_available": False,
+            "evidence_status": enriched.get("evidence_status", "NOT_INITIALIZED"),
+            "evidence_error": enriched.get("evidence_error"),
+            "identity_manifest_available": False,
+            "staleness": None,
+            "manifest": None,
+            "audit_history": [],
+            "total": 0,
+            "limit": limit,
+            "offset": offset,
+            "tracklets": [],
+        }
 
     reviews_map = {r["track_id"]: r for r in reviews}
     tracks_jsonl, _ = _locate_match_outputs(match_id)
@@ -1243,7 +1771,7 @@ def list_match_tracklets(
 
     filtered = []
     for t in tracklets:
-        if team and team not in {"ALL", "All"} and t.get("candidate_team") != team and t.get("team_candidate") != team:
+        if team and team not in {"ALL", "All", "all"} and t.get("candidate_team") != team and t.get("team_candidate") != team:
             continue
         if review_status and review_status not in {"ALL", "All", "all"} and t.get("review_status") != review_status:
             continue
@@ -1253,13 +1781,47 @@ def list_match_tracklets(
         "match_id": match_id,
         "job_id": target_job_id,
         "initialized": False,
+        "lineage_available": False,
+        "staleness": None,
+        "manifest": None,
+        "audit_history": [],
         "total": len(filtered),
+        "limit": limit,
+        "offset": offset,
         "tracklets": filtered[offset : offset + limit],
     }
 
 
 @router.get("/matches/{match_id}/tracklets/{track_id}")
 def get_tracklet_detail(match_id: str, track_id: int, job_id: Optional[str] = Query(None)):
+    from src.identity import list_enriched_tracklets_for_job, resolve_latest_cv_job
+
+    store = get_local_store()
+    try:
+        store.get_match(match_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+    target_job_id = job_id
+    if not target_job_id:
+        latest_cv = resolve_latest_cv_job(match_id, store=store)
+        target_job_id = latest_cv["job_id"] if latest_cv else None
+
+    if target_job_id:
+        try:
+            store.get_job(target_job_id, match_id=match_id)
+        except StorageError as exc:
+            raise _handle_storage_error(exc)
+        enriched = list_enriched_tracklets_for_job(match_id, target_job_id, store=store)
+        if enriched.get("initialized"):
+            item = next((t for t in enriched.get("tracklets", []) if t.get("track_id") == track_id), None)
+            if not item:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Tracklet #{track_id} not found in match {match_id} job {target_job_id}",
+                )
+            return item
+
     tracks_resp = list_match_tracklets(match_id, job_id=job_id, limit=500)
     item = next((t for t in tracks_resp["tracklets"] if t.get("track_id") == track_id), None)
     if not item:
@@ -1268,6 +1830,23 @@ def get_tracklet_detail(match_id: str, track_id: int, job_id: Optional[str] = Qu
             detail=f"Tracklet #{track_id} not found in match {match_id}",
         )
     return item
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/lineage")
+def get_job_lineage(match_id: str, job_id: str):
+    from src.exp_det_track.postprocess.lineage import load_job_lineage
+
+    store = get_local_store()
+    try:
+        store.get_job(job_id, match_id=match_id)
+        out_dir = store.get_job_output_dir(match_id, job_id)
+        return {
+            "match_id": match_id,
+            "job_id": job_id,
+            **load_job_lineage(out_dir),
+        }
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
 
 
 # ---------------------------------------------------------------------------
@@ -1423,14 +2002,19 @@ def generate_match_identity(match_id: str, payload: Optional[IdentityGenerateReq
                     detail="No completed CV job with stage_9_final.parquet found for this match. Run CV processing first.",
                 )
             target_job_id = latest["job_id"]
-        return run_identity_generation(
-            match_id,
-            target_job_id,
-            store=store,
-            extract_crops=req.extract_crops,
-            max_crops_per_track=req.max_crops_per_track,
-            min_appearance_similarity=req.min_appearance_similarity,
-        )
+        if not _identity_generation_lock.acquire(blocking=False):
+            raise HTTPException(status_code=409, detail="Identity generation is already running.")
+        try:
+            return run_identity_generation(
+                match_id,
+                target_job_id,
+                store=store,
+                extract_crops=req.extract_crops,
+                max_crops_per_track=req.max_crops_per_track,
+                min_appearance_similarity=req.min_appearance_similarity,
+            )
+        finally:
+            _identity_generation_lock.release()
     except StorageError as exc:
         raise _handle_storage_error(exc)
     except ValueError as exc:
@@ -1457,14 +2041,528 @@ def get_job_identity_overview(match_id: str, job_id: str):
         raise _handle_storage_error(exc)
 
 
+@router.get("/matches/{match_id}/jobs/{job_id}/context-snapshots")
+def get_context_snapshots(match_id: str, job_id: str):
+    from src.identity.evidence_access import load_evidence
+
+    try:
+        manifest, stale = load_evidence(get_local_store(), match_id, job_id, "context")
+        response = {"match_id": match_id, "job_id": job_id, "initialized": manifest is not None, "is_stale": stale}
+        if manifest is None:
+            return {**response, "total": 0, "snapshots": []}
+        data = manifest.model_dump(mode="json")
+        for item in data["snapshots"]:
+            path = item["relative_path"]
+            item["url"] = f"/api/media/matches/{match_id}/outputs/{job_id}/{path}" if path and not stale else None
+        return {**response, **data, "total": manifest.successful_snapshots}
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+def _paged_evidence(match_id, job_id, kind, offset, limit, tracklet_id: Optional[str] = None):
+    from src.identity.evidence_access import load_evidence
+
+    store = get_local_store()
+    track_filter = tracklet_id if isinstance(tracklet_id, str) and tracklet_id else None
+    try:
+        if track_filter:
+            store.validate_identifier(track_filter, "tracklet_id")
+        manifest, stale = load_evidence(store, match_id, job_id, kind)
+        response = {"match_id": match_id, "job_id": job_id, "initialized": manifest is not None,
+                    "is_stale": stale, "offset": offset, "limit": limit}
+        key = "tracklets" if kind == "samples" else "pages"
+        if manifest is None:
+            return {**response, "total": 0, key: []}
+        items = getattr(manifest, key)
+        if track_filter and kind == "samples":
+            items = [entry for entry in items if entry.tracklet_id == track_filter]
+        result = []
+        for entry in items[offset:offset + limit]:
+            item = entry.model_dump(mode="json")
+            prefix = f"/api/matches/{match_id}/jobs/{job_id}/identity/crop/"
+            if kind == "samples":
+                for sample in item["samples"]:
+                    sample["url"] = prefix + sample["crop_relative_path"] if not stale else None
+            else:
+                item["url"] = prefix + item["relative_path"] if not stale else None
+            result.append(item)
+        return {**response, **manifest.model_dump(mode="json", exclude={key}), "total": len(items), key: result}
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/identity/evidence-samples")
+def get_evidence_samples(
+    match_id: str,
+    job_id: str,
+    offset: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    tracklet_id: Optional[str] = Query(None),
+):
+    return _paged_evidence(match_id, job_id, "samples", offset, limit, tracklet_id=tracklet_id)
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/identity/evidence-contact-sheets")
+def get_evidence_contact_sheets(match_id: str, job_id: str, offset: int = Query(0, ge=0),
+                                limit: int = Query(20, ge=1, le=100)):
+    return _paged_evidence(match_id, job_id, "contacts", offset, limit)
+
+
 @router.get("/matches/{match_id}/jobs/{job_id}/identity/crop/{crop_rel_path:path}")
 def serve_tracklet_crop(match_id: str, job_id: str, crop_rel_path: str):
+    from src.identity.evidence_access import managed_image, managed_image_kind, validate_image_path
+
     store = get_local_store()
     try:
-        resolved = store.resolve_job_output_artifact(match_id, job_id, f"identity/{crop_rel_path}")
-        if resolved.suffix.lower() not in {".jpg", ".jpeg", ".png"}:
-            raise HTTPException(status_code=403, detail="Only image crops may be retrieved here.")
-        return FileResponse(str(resolved), media_type="image/jpeg")
+        store.get_job(job_id, match_id=match_id)
+        validate_image_path(crop_rel_path)
+        relative = f"identity/{crop_rel_path}"
+        kind = managed_image_kind(relative)
+        if kind:
+            resolved = managed_image(store, match_id, job_id, kind, relative)
+        else:
+            resolved = store.resolve_job_output_artifact(match_id, job_id, relative)
+            if not resolved.is_relative_to(store.get_job_output_dir(match_id, job_id).resolve() / "identity"):
+                raise StorageValidationError("Crop escapes the identity output directory.")
+        return FileResponse(str(resolved))
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/identity-memory")
+def get_identity_memory(match_id: str):
+    from src.identity.player_memory import PlayerIdentityMemory
+
+    try:
+        return PlayerIdentityMemory(match_id, store=get_local_store()).get_memory_summary()
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/identity-memory/players/{player_id}")
+def get_player_identity_memory(match_id: str, player_id: str):
+    from src.identity.player_memory import PlayerIdentityMemory
+
+    try:
+        return PlayerIdentityMemory(match_id, store=get_local_store()).get_memory_summary(player_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.post("/matches/{match_id}/jobs/{job_id}/identity/reconciliation")
+def run_job_shadow_reconciliation(
+    match_id: str,
+    job_id: str,
+    payload: Optional[ReconciliationRunRequest] = None,
+):
+    from src.identity.reconciliation import ReconciliationConfig, ShadowReconciliationService
+
+    req = payload or ReconciliationRunRequest()
+    if req.reconciliation_mode not in {"CAUSAL", "RETROSPECTIVE"}:
+        raise HTTPException(
+            status_code=400,
+            detail="reconciliation_mode must be 'CAUSAL' or 'RETROSPECTIVE'. Automatic reconciliation cannot be enabled via API.",
+        )
+
+    store = get_local_store()
+    try:
+        target_ids = None
+        if req.tracklet_id:
+            store.validate_identifier(req.tracklet_id, "tracklet_id")
+            target_ids = [req.tracklet_id]
+        cfg = ReconciliationConfig(
+            reconciliation_mode=req.reconciliation_mode,  # type: ignore[arg-type]
+            as_of_timestamp=req.as_of_timestamp,
+            max_short_window_seconds=req.max_short_window_seconds,
+            top_k=req.top_k,
+            target_tracklet_ids=target_ids,
+            force_rebuild=req.force_rebuild,
+        )
+        res = ShadowReconciliationService(match_id, store=store).generate_tracklet_candidates(job_id, config=cfg)
+        return {
+            "ok": True,
+            "idempotent_reuse": res["idempotent_reuse"],
+            "manifest": res["manifest"],
+            "run_metrics": res["run_metrics"],
+        }
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/identity/reconciliation/status")
+def get_job_reconciliation_status(
+    match_id: str,
+    job_id: str,
+    run_id: Optional[str] = Query(None),
+):
+    from src.identity.reconciliation import ShadowReconciliationService
+
+    try:
+        return ShadowReconciliationService(match_id, store=get_local_store()).get_reconciliation_status(
+            job_id, run_id=run_id
+        )
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/identity/reconciliation/candidates")
+def list_job_reconciliation_candidates(
+    match_id: str,
+    job_id: str,
+    run_id: Optional[str] = Query(None),
+    tracklet_id: Optional[str] = Query(None),
+    candidate_type: Optional[str] = Query(None),
+    review_status: Optional[str] = Query(None),
+    eligible_only: Optional[bool] = Query(None),
+    has_conflict: Optional[bool] = Query(None),
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+):
+    from src.identity.reconciliation import ShadowReconciliationService
+
+    store = get_local_store()
+    try:
+        if tracklet_id:
+            store.validate_identifier(tracklet_id, "tracklet_id")
+        return ShadowReconciliationService(match_id, store=store).get_reconciliation_candidates(
+            job_id,
+            run_id=run_id,
+            tracklet_id=tracklet_id,
+            candidate_type=candidate_type,
+            review_status=review_status,
+            eligible_only=eligible_only,
+            has_conflict=has_conflict,
+            limit=limit,
+            offset=offset,
+        )
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/identity/reconciliation/candidates/{candidate_id}")
+def get_job_reconciliation_candidate_detail(
+    match_id: str,
+    job_id: str,
+    candidate_id: str,
+    run_id: Optional[str] = Query(None),
+):
+    from src.identity.reconciliation import ShadowReconciliationService
+
+    try:
+        return ShadowReconciliationService(match_id, store=get_local_store()).get_reconciliation_candidate_detail(
+            job_id, candidate_id, run_id=run_id
+        )
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/identity/reconciliation/runs")
+def list_job_reconciliation_runs(match_id: str, job_id: str):
+    from src.identity.reconciliation import ShadowReconciliationService
+
+    store = get_local_store()
+    try:
+        store.get_job(job_id, match_id=match_id)
+        svc = ShadowReconciliationService(match_id, store=store)
+        runs_dir = svc.root / "runs"
+        runs: List[Dict[str, Any]] = []
+        if runs_dir.is_dir():
+            for entry in sorted(runs_dir.iterdir(), key=lambda p: p.name, reverse=True):
+                if not entry.is_dir():
+                    continue
+                man_path = entry / "manifest.json"
+                if not man_path.is_file():
+                    continue
+                try:
+                    man = json.loads(man_path.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if man.get("job_id") != job_id:
+                    continue
+                try:
+                    st = svc.get_reconciliation_status(job_id, run_id=man["reconciliation_run_id"])
+                    runs.append(st)
+                except StorageError:
+                    runs.append(man)
+        return {"match_id": match_id, "job_id": job_id, "runs": runs}
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+# ---------------------------------------------------------------------------
+# Prompt 07: Independent Blind Ground-Truth Annotation Endpoints
+# (Strictly isolated from Prompt 05/06 candidate predictions)
+# ---------------------------------------------------------------------------
+
+
+@router.post("/matches/{match_id}/jobs/{job_id}/ground-truth/datasets")
+def create_ground_truth_dataset(match_id: str, job_id: str, req: GroundTruthDatasetCreateRequest):
+    from src.identity.ground_truth import GroundTruthAnnotationService
+
+    try:
+        return GroundTruthAnnotationService(match_id, store=get_local_store()).create_dataset(
+            job_id,
+            annotator_id=req.annotator_id,
+            dataset_split=req.dataset_split,
+            double_annotation_enabled=req.double_annotation_enabled,
+            notes=req.notes,
+        )
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/ground-truth/datasets")
+def list_ground_truth_datasets(match_id: str, job_id: Optional[str] = Query(None)):
+    from src.identity.ground_truth import GroundTruthAnnotationService
+
+    clean_job = job_id if isinstance(job_id, str) and job_id.strip() else None
+    try:
+        datasets = GroundTruthAnnotationService(match_id, store=get_local_store()).list_datasets(job_id=clean_job)
+        return {"match_id": match_id, "job_id": clean_job, "datasets": datasets}
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/ground-truth/datasets/{dataset_id}")
+def get_ground_truth_dataset(match_id: str, dataset_id: str):
+    from src.identity.ground_truth import GroundTruthAnnotationService
+
+    try:
+        return GroundTruthAnnotationService(match_id, store=get_local_store()).get_dataset(dataset_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.post("/matches/{match_id}/ground-truth/datasets/{dataset_id}/identities")
+def create_ground_truth_identity(match_id: str, dataset_id: str, req: GroundTruthIdentityCreateRequest):
+    from src.identity.ground_truth import GroundTruthAnnotationService
+
+    try:
+        return GroundTruthAnnotationService(match_id, store=get_local_store()).create_identity(
+            dataset_id,
+            annotator_id=req.annotator_id,
+            gt_identity_key=req.gt_identity_key,
+            roster_player_id=req.roster_player_id,
+            display_label=req.display_label,
+            jersey_number=req.jersey_number,
+            team_id=req.team_id,
+            supporting_reference_info=req.supporting_reference_info,
+            annotation_notes=req.annotation_notes,
+        )
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/ground-truth/datasets/{dataset_id}/tracklets")
+def list_ground_truth_tracklets(
+    match_id: str,
+    dataset_id: str,
+    annotation_status: Optional[str] = Query(None),
+    gt_identity_key: Optional[str] = Query(None),
+    adjudication_status: Optional[str] = Query(None),
+    tracklet_id: Optional[str] = Query(None),
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+):
+    from src.identity.ground_truth import GroundTruthAnnotationService
+
+    clean_ann = annotation_status if isinstance(annotation_status, str) and annotation_status.strip() else None
+    clean_gt = gt_identity_key if isinstance(gt_identity_key, str) and gt_identity_key.strip() else None
+    clean_adj = adjudication_status if isinstance(adjudication_status, str) and adjudication_status.strip() else None
+    clean_trk = tracklet_id if isinstance(tracklet_id, str) and tracklet_id.strip() else None
+    try:
+        return GroundTruthAnnotationService(match_id, store=get_local_store()).get_annotation_queue(
+            dataset_id,
+            annotation_status=clean_ann,
+            gt_identity_key=clean_gt,
+            adjudication_status=clean_adj,
+            tracklet_id=clean_trk,
+            limit=limit,
+            offset=offset,
+        )
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/ground-truth/datasets/{dataset_id}/tracklets/{tracklet_id}")
+def get_ground_truth_tracklet_detail(match_id: str, dataset_id: str, tracklet_id: str):
+    from src.identity.ground_truth import GroundTruthAnnotationService
+
+    try:
+        return GroundTruthAnnotationService(match_id, store=get_local_store()).get_tracklet_detail_blind(
+            dataset_id, tracklet_id
+        )
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.post("/matches/{match_id}/ground-truth/datasets/{dataset_id}/tracklets/{tracklet_id}/annotate")
+def annotate_ground_truth_tracklet(
+    match_id: str, dataset_id: str, tracklet_id: str, req: GroundTruthAnnotateRequest
+):
+    from src.identity.ground_truth import GroundTruthAnnotationService
+
+    try:
+        return GroundTruthAnnotationService(match_id, store=get_local_store()).annotate_tracklet(
+            dataset_id,
+            tracklet_id,
+            annotator_id=req.annotator_id,
+            label_status=req.label_status,
+            gt_identity_key=req.gt_identity_key,
+            roster_player_id=req.roster_player_id,
+            annotation_confidence=req.annotation_confidence,
+            annotation_note=req.annotation_note,
+            condition_tags=req.condition_tags,
+            evidence_refs=req.evidence_refs,
+            change_reason=req.change_reason,
+            adjudicate=req.adjudicate,
+        )
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/ground-truth/datasets/{dataset_id}/events")
+def list_ground_truth_events(match_id: str, dataset_id: str):
+    from src.identity.ground_truth import GroundTruthAnnotationService
+
+    try:
+        events = GroundTruthAnnotationService(match_id, store=get_local_store()).get_annotation_events(dataset_id)
+        return {"match_id": match_id, "dataset_id": dataset_id, "events": events}
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/ground-truth/datasets/{dataset_id}/completeness")
+def get_ground_truth_completeness(match_id: str, dataset_id: str):
+    from src.identity.ground_truth import GroundTruthAnnotationService
+
+    try:
+        return GroundTruthAnnotationService(match_id, store=get_local_store()).get_completeness_summary(dataset_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.post("/matches/{match_id}/ground-truth/datasets/{dataset_id}/freeze")
+def freeze_ground_truth_dataset(match_id: str, dataset_id: str, req: GroundTruthFreezeRequest):
+    from src.identity.ground_truth import GroundTruthAnnotationService
+
+    try:
+        return GroundTruthAnnotationService(match_id, store=get_local_store()).freeze_dataset(
+            dataset_id,
+            annotator_id=req.annotator_id,
+            freeze_note=req.freeze_note,
+        )
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.post("/matches/{match_id}/ground-truth/datasets/{dataset_id}/new-revision")
+def create_ground_truth_revision(match_id: str, dataset_id: str, req: GroundTruthNewRevisionRequest):
+    from src.identity.ground_truth import GroundTruthAnnotationService
+
+    try:
+        return GroundTruthAnnotationService(match_id, store=get_local_store()).create_new_revision(
+            dataset_id,
+            annotator_id=req.annotator_id,
+            reason=req.reason,
+        )
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+# ---------------------------------------------------------------------------
+# Prompt 07: Quantitative Player Re-ID Evaluation Endpoints
+# ---------------------------------------------------------------------------
+
+
+@router.post("/matches/{match_id}/evaluation/runs")
+def run_reid_evaluation(match_id: str, req: ReIDEvaluationRunRequest):
+    from src.identity.evaluation import ReIDEvaluationService
+
+    try:
+        return ReIDEvaluationService(match_id, store=get_local_store()).run_evaluation(
+            dataset_id=req.dataset_id,
+            reconciliation_run_id=req.reconciliation_run_id,
+            job_id=req.job_id,
+            force_rebuild=req.force_rebuild,
+            notes=req.notes,
+        )
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/evaluation/runs")
+def list_reid_evaluations(match_id: str, job_id: Optional[str] = Query(None)):
+    from src.identity.evaluation import ReIDEvaluationService
+
+    clean_job = job_id if isinstance(job_id, str) and job_id.strip() else None
+    try:
+        runs = ReIDEvaluationService(match_id, store=get_local_store()).list_evaluations(job_id=clean_job)
+        return {"match_id": match_id, "job_id": clean_job, "runs": runs}
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/evaluation/runs/{eval_run_id}")
+def get_reid_evaluation(match_id: str, eval_run_id: str):
+    from src.identity.evaluation import ReIDEvaluationService
+
+    try:
+        return ReIDEvaluationService(match_id, store=get_local_store()).get_evaluation(eval_run_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/evaluation/runs/{eval_run_id}/queries")
+def list_reid_evaluation_queries(
+    match_id: str,
+    eval_run_id: str,
+    gap_bucket: Optional[str] = Query(None),
+    verdict: Optional[str] = Query(None),
+    tracklet_id: Optional[str] = Query(None),
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+):
+    from src.identity.evaluation import ReIDEvaluationService
+
+    clean_bucket = gap_bucket if isinstance(gap_bucket, str) and gap_bucket.strip() else None
+    clean_verdict = verdict if isinstance(verdict, str) and verdict.strip() else None
+    clean_trk = tracklet_id if isinstance(tracklet_id, str) and tracklet_id.strip() else None
+    try:
+        return ReIDEvaluationService(match_id, store=get_local_store()).get_evaluation_queries(
+            eval_run_id,
+            gap_bucket=clean_bucket,
+            verdict=clean_verdict,
+            tracklet_id=clean_trk,
+            limit=limit,
+            offset=offset,
+        )
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/evaluation/runs/{eval_run_id}/export")
+def export_reid_evaluation_report(
+    match_id: str,
+    eval_run_id: str,
+    format: str = Query("json"),
+):
+    from src.identity.evaluation import ReIDEvaluationService
+
+    clean_fmt = format if isinstance(format, str) and format.strip() else "json"
+    try:
+        res = ReIDEvaluationService(match_id, store=get_local_store()).export_evaluation_report(
+            eval_run_id, export_format=clean_fmt
+        )
+        if res["format"] == "json":
+            return res["data"]
+        return Response(
+            content=res["content"],
+            media_type=res["content_type"],
+            headers={"Content-Disposition": f'attachment; filename="{res["filename"]}"'},
+        )
     except StorageError as exc:
         raise _handle_storage_error(exc)
 
@@ -1481,6 +2579,132 @@ def get_review_audit_history(
         return list_review_audit_history(
             match_id, job_id=job_id, track_id=track_id, store=get_local_store()
         )
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/identity/summary")
+def get_match_identity_summary(match_id: str, job_id: Optional[str] = Query(None)):
+    from src.identity import build_identity_workspace_summary
+
+    try:
+        return build_identity_workspace_summary(match_id, job_id=job_id, store=get_local_store())
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/canonical-players")
+def get_match_canonical_players(match_id: str, job_id: Optional[str] = Query(None)):
+    from src.identity import build_canonical_player_mapping_workspace, resolve_latest_cv_job
+
+    store = get_local_store()
+    try:
+        store.get_match(match_id)
+        target_job_id = job_id
+        if not target_job_id:
+            latest = resolve_latest_cv_job(match_id, store=store)
+            target_job_id = latest["job_id"] if latest else None
+        return build_canonical_player_mapping_workspace(match_id, target_job_id, store=store)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/identity/canonical-players")
+def get_job_canonical_players(match_id: str, job_id: str):
+    from src.identity import build_canonical_player_mapping_workspace
+
+    try:
+        return build_canonical_player_mapping_workspace(match_id, job_id, store=get_local_store())
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/identity/tracklet-associations")
+def list_job_tracklet_associations(match_id: str, job_id: str):
+    from src.identity import list_tracklet_associations_for_job
+
+    try:
+        return list_tracklet_associations_for_job(match_id, job_id, store=get_local_store())
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/identity/unassigned-tracklets")
+def list_job_unassigned_tracklets(
+    match_id: str,
+    job_id: str,
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+):
+    return list_match_tracklets(
+        match_id,
+        assigned_status="unassigned",
+        job_id=job_id,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.post("/matches/{match_id}/jobs/{job_id}/identity/reconciliation/run")
+def run_job_shadow_reconciliation_alias(
+    match_id: str,
+    job_id: str,
+    payload: Optional[ReconciliationRunRequest] = None,
+):
+    return run_job_shadow_reconciliation(match_id, job_id, payload=payload)
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/identity/reconciliation/runs/{run_id}")
+def get_job_reconciliation_run_detail(match_id: str, job_id: str, run_id: str):
+    from src.identity.reconciliation import ShadowReconciliationService
+
+    try:
+        svc = ShadowReconciliationService(match_id, store=get_local_store())
+        status_doc = svc.get_reconciliation_status(job_id, run_id=run_id)
+        cands_doc = svc.get_reconciliation_candidates(job_id, run_id=run_id, limit=200, offset=0)
+        return {
+            **status_doc,
+            "candidates_total": cands_doc.get("total", 0),
+            "exclusions_total": len(cands_doc.get("exclusions") or []),
+            "candidates_preview": cands_doc.get("candidates", [])[:25],
+        }
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/identity/player/{player_id}")
+def get_job_canonical_player_detail(match_id: str, job_id: str, player_id: str):
+    from src.identity import get_canonical_player_detail
+
+    try:
+        return get_canonical_player_detail(match_id, job_id, player_id, store=get_local_store())
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/identity/player/{player_id}/reappearances")
+def get_job_canonical_player_reappearances(match_id: str, job_id: str, player_id: str):
+    from src.identity import get_canonical_player_detail
+
+    try:
+        detail = get_canonical_player_detail(match_id, job_id, player_id, store=get_local_store())
+        card = detail["player"]
+        reapps = detail["reappearances"]
+        gaps_15_20s = [
+            g
+            for g in reapps
+            if not g.get("overlaps") and g.get("gap_seconds") is not None and 15.0 <= float(g["gap_seconds"]) <= 20.0
+        ]
+        return {
+            "match_id": match_id,
+            "job_id": job_id,
+            "player_id": player_id,
+            "player_name": card["player_name"],
+            "associated_tracklets": card["associated_tracklets"],
+            "reappearances": reapps,
+            "gaps_15_20s": gaps_15_20s,
+            "reconciliation_run_id": (detail.get("reconciliation_summary") or {}).get("reconciliation_run_id"),
+        }
     except StorageError as exc:
         raise _handle_storage_error(exc)
 
@@ -1566,6 +2790,7 @@ def record_human_review(match_id: str, payload: HumanReviewRequest):
                 reviewer=payload.reviewer,
                 notes=payload.notes,
                 acknowledge_overlap=payload.acknowledge_overlap,
+                idempotency_key=payload.idempotency_key,
                 store=store,
             )
             return {
@@ -1579,6 +2804,7 @@ def record_human_review(match_id: str, payload: HumanReviewRequest):
                 "decision": decision["lifecycle_state"],
                 "assigned_player_id": decision.get("assigned_player_id"),
                 "assigned_player": decision.get("assigned_player_name"),
+                "identity_memory": decision.get("identity_memory"),
                 "previous_decision_id": decision.get("previous_decision_id"),
                 "message": f"Recorded {decision['lifecycle_state']} for {decision['tracklet_id']}.",
             }
@@ -1622,9 +2848,19 @@ def get_verified_references(match_id: str):
 
 @router.get("/media/{file_path:path}")
 def serve_media_file(file_path: str):
+    from src.identity.evidence_access import managed_image, managed_image_kind
+
     store = get_local_store()
     try:
         resolved = store.safe_resolve(file_path)
+        canonical = resolved.relative_to(store.root.resolve()).parts
+        for parts in (tuple(file_path.replace("\\", "/").split("/")), canonical):
+            if len(parts) >= 6 and parts[0] == "matches" and parts[2] == "outputs":
+                relative = "/".join(parts[4:])
+                kind = managed_image_kind(relative)
+                if kind:
+                    resolved = managed_image(store, parts[1], parts[3], kind, relative)
+                    break
     except StorageError as exc:
         raise _handle_storage_error(exc)
 

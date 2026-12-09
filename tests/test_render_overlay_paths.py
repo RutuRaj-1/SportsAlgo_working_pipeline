@@ -12,10 +12,13 @@ Covers:
 """
 from __future__ import annotations
 
+import cv2
+import numpy as np
+import pandas as pd
 import pytest
 from pathlib import Path
 
-from src.exp_det_track.render_overlay import _resolve_parquet
+from src.exp_det_track.render_overlay import _resolve_parquet, render
 
 
 def _make_parquet(directory: Path, name: str = "stage_9_final.parquet") -> Path:
@@ -84,3 +87,50 @@ def test_absolute_path_root_level(tmp_path):
     p = _make_parquet(exp_dir)
     result = _resolve_parquet(str(exp_dir.resolve()))
     assert result == p.resolve()
+
+
+def test_atomic_render_creates_mp4_without_temp_leftovers(tmp_path):
+    exp_dir = tmp_path / "render_job"
+    exp_dir.mkdir()
+    df = pd.DataFrame(
+        [
+            {
+                "frame_id": 0,
+                "track_id": 7,
+                "x1": 20.0,
+                "y1": 30.0,
+                "x2": 60.0,
+                "y2": 130.0,
+                "conf": 0.9,
+                "track_confidence": 0.95,
+                "is_synthetic": False,
+                "box_source": "real",
+            },
+            {
+                "frame_id": 1,
+                "track_id": 7,
+                "x1": 24.0,
+                "y1": 30.0,
+                "x2": 64.0,
+                "y2": 130.0,
+                "conf": 0.9,
+                "track_confidence": 0.95,
+                "is_synthetic": False,
+                "box_source": "real",
+            },
+        ]
+    )
+    df.to_parquet(exp_dir / "stage_9_final.parquet", index=False)
+
+    vid_path = tmp_path / "src.mp4"
+    writer = cv2.VideoWriter(str(vid_path), cv2.VideoWriter_fourcc(*"mp4v"), 25.0, (160, 160))
+    for _ in range(4):
+        writer.write(np.zeros((160, 160, 3), dtype=np.uint8))
+    writer.release()
+
+    out_mp4 = exp_dir / "annotated_overlay.mp4"
+    render(exp_id=str(exp_dir), video_path=str(vid_path), out_path=str(out_mp4))
+    assert out_mp4.is_file()
+    assert out_mp4.stat().st_size > 0
+    leftovers = list(exp_dir.glob(".*.tmp*"))
+    assert leftovers == []

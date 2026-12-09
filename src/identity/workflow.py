@@ -6,9 +6,12 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from src.pipeline.model_registry import compute_sha256
-from src.storage.local_store import LocalStorageService, StorageNotFoundError, _utc_now, get_local_store
+from src.exp_det_track.postprocess.lineage import load_job_lineage
+from src.storage.local_store import LocalStorageService, StorageConflictError, StorageError, _utc_now, get_local_store
+from .evidence_access import load_evidence
+from .evidence_provenance import artifact_hash, read_job_sources
 from .candidate_ranker import generate_candidates_for_job, inspect_calibrator_safety
+from .contracts import build_tracklet_contract
 from .human_review import (
     IdentityDecisionState,
     get_job_decision_state_map,
@@ -18,7 +21,7 @@ from .human_review import (
 from .player_analytics import compute_player_analytics
 from .reference_index import FeatureExtractorFn, build_reference_embedding_index
 from .roster_manager import RosterManager
-from .tracklet_crops import extract_tracklet_crops
+from .tracklet_crops import extract_tracklet_crops, update_tracklet_crop_metadata
 from .tracklet_layer import build_tracklet_representations
 
 IDENTITY_MANIFEST_SCHEMA_VERSION = "1.0.0"
@@ -64,14 +67,15 @@ def check_identity_staleness(
     reasons: List[str] = []
 
     video_meta = st.get_video_metadata(match_id)
-    cur_vid_sha = video_meta.sha256 if video_meta else None
-    if man.get("source_video_sha256") and cur_vid_sha and man["source_video_sha256"] != cur_vid_sha:
+    video_path = st.get_match_video_abs_path(match_id)
+    cur_vid_sha = artifact_hash(video_path) if video_meta and video_path else None
+    if man.get("source_video_sha256") and man["source_video_sha256"] != cur_vid_sha:
         reasons.append("Match source video changed after identity artifacts were generated.")
 
-    s9_path = out_dir / "stage_9_final.parquet"
-    if s9_path.is_file() and man.get("stage_9_sha256"):
-        if compute_sha256(s9_path) != man["stage_9_sha256"]:
-            reasons.append("Tracking Parquet stage_9_final.parquet changed after identity generation.")
+    for key, filename in (("stage_9_sha256", "stage_9_final.parquet"),
+                          ("stage_2b_sha256", "stage_2b_embeddings.parquet")):
+        if man.get(key) != artifact_hash(out_dir / filename):
+            reasons.append(f"Tracking Parquet {filename} changed after identity generation.")
 
     cur_refs = _compute_ref_checksums(st, match_id)
     if cur_refs != (man.get("reference_checksums") or {}):
@@ -96,7 +100,7 @@ def run_identity_generation(
     store: Optional[LocalStorageService] = None,
     feature_extractor: Optional[FeatureExtractorFn] = None,
     extract_crops: bool = True,
-    max_crops_per_track: int = 3,
+    max_crops_per_track: int = 5,
     min_appearance_similarity: float = -1.0,
 ) -> Dict[str, Any]:
     """
@@ -109,6 +113,9 @@ def run_identity_generation(
     if job.get("pipeline_id") == "input_analysis":
         raise ValueError(f"Job '{job_id}' is input_analysis; provide a completed CV job_id.")
 
+    if job.get("status") != "completed":
+        raise StorageConflictError("Identity generation requires a completed CV job.")
+    sources = read_job_sources(st, match_id, job_id, allow_missing_legacy_video=not extract_crops)
     out_dir = st.get_job_output_dir(match_id, job_id)
     tracklets_idx = build_tracklet_representations(match_id, job_id, store=st)
 
@@ -122,6 +129,11 @@ def run_identity_generation(
         )
         # Reload enriched index containing extracted crops provenance
         tracklets_idx = json.loads((out_dir / "identity" / "tracklets_index.json").read_text(encoding="utf-8"))
+    else:
+        evidence, stale = load_evidence(st, match_id, job_id, "samples")
+        if evidence and not stale:
+            update_tracklet_crop_metadata(out_dir, evidence)
+            tracklets_idx = json.loads((out_dir / "identity" / "tracklets_index.json").read_text(encoding="utf-8"))
 
     ref_manifest = build_reference_embedding_index(
         match_id,
@@ -143,6 +155,8 @@ def run_identity_generation(
     roster = RosterManager(st).get_roster(match_id)
     video_meta = st.get_video_metadata(match_id)
     job_manifest = st.get_job_output_manifest(match_id, job_id) or {}
+    if read_job_sources(st, match_id, job_id, allow_missing_legacy_video=not extract_crops) != sources:
+        raise StorageConflictError("Identity sources changed during generation.")
 
     identity_manifest = {
         "schema_version": IDENTITY_MANIFEST_SCHEMA_VERSION,
@@ -168,18 +182,22 @@ def run_identity_generation(
             "ambiguous_tracklets": cand_summary["ambiguous_tracklets"],
             "verified_players": analytics["summary"]["verified_players_count"],
         },
+        "evidence_sampling": crop_stats,
         "is_stale": False,
         "stale_reasons": [],
     }
     (out_dir / "identity" / "identity_manifest.json").write_text(
         json.dumps(identity_manifest, indent=2), encoding="utf-8"
     )
+    from .player_memory import refresh_player_memory
+    memory_summary = refresh_player_memory(st, match_id, job_id)
     return {
         "manifest": identity_manifest,
         "tracklets_index": tracklets_idx,
         "reference_index": ref_manifest,
         "candidates_summary": cand_summary,
         "analytics": analytics,
+        "identity_memory": memory_summary,
     }
 
 
@@ -193,8 +211,23 @@ def list_enriched_tracklets_for_job(
     out_dir = st.get_job_output_dir(match_id, job_id)
     identity_dir = out_dir / "identity"
     idx_path = identity_dir / "tracklets_index.json"
+    lineage_bundle = load_job_lineage(out_dir)
+    lineage_available = bool(lineage_bundle.get("lineage_available", False))
+    lineage_tracks = lineage_bundle.get("tracks", {}) if lineage_available else {}
+
     if not idx_path.is_file():
-        return {"match_id": match_id, "job_id": job_id, "initialized": False, "tracklets": [], "total": 0}
+        return {
+            "match_id": match_id,
+            "job_id": job_id,
+            "initialized": False,
+            "lineage_available": lineage_available,
+            "evidence_available": False,
+            "evidence_status": "NOT_INITIALIZED",
+            "evidence_error": None,
+            "identity_manifest_available": False,
+            "tracklets": [],
+            "total": 0,
+        }
 
     idx_data = json.loads(idx_path.read_text(encoding="utf-8"))
     dec_by_trk = get_job_decision_state_map(match_id, job_id, store=st)
@@ -202,6 +235,23 @@ def list_enriched_tracklets_for_job(
     teams_by_id = {t.team_id: t for t in roster.teams}
     players_by_id = {p.player_id: p for p in roster.players}
     staleness = check_identity_staleness(match_id, job_id, store=st)
+    evidence_available = False
+    evidence_stale = False
+    evidence_status = "NOT_INITIALIZED"
+    evidence_error: Optional[str] = None
+    try:
+        ev_samples, evidence_stale = load_evidence(st, match_id, job_id, "samples")
+        if ev_samples is not None:
+            evidence_available = True
+            evidence_status = "STALE" if evidence_stale else "READY"
+    except StorageError as exc:
+        evidence_status = "CORRUPT"
+        evidence_error = str(exc)
+        staleness["is_stale"] = True
+        staleness["stale_reasons"].append(f"Tracklet evidence manifest error: {exc}")
+    if evidence_stale:
+        staleness["is_stale"] = True
+        staleness["stale_reasons"].append("Tracklet evidence source artifacts changed.")
     refs_list = {r["image_id"]: r for r in st.list_reference_images(match_id)}
 
     enriched: List[Dict[str, Any]] = []
@@ -222,7 +272,7 @@ def list_enriched_tracklets_for_job(
 
         # Build API-safe crop list with retrieval URL
         crops_api = []
-        for c in trk.get("crops", []):
+        for c in (trk.get("crops", []) if not evidence_stale else []):
             rel = c.get("relative_path")
             crops_api.append(
                 {
@@ -275,14 +325,37 @@ def list_enriched_tracklets_for_job(
             else "none"
         )
 
-        # Compatibility fields for existing frontend components + rich Prompt 06 fields
+        orig_tid_int = int(trk["original_track_id"])
+        lin_info = lineage_tracks.get(orig_tid_int) if lineage_available else None
+        contract = build_tracklet_contract(
+            match_id=match_id,
+            job_id=job_id,
+            tracklet_id=trk_id,
+            original_track_id=orig_tid_int,
+            lifecycle_state=lifecycle_state,
+            assigned_player_id=assigned_pid,
+            assigned_team_id=assigned_team.team_id if assigned_team else (assigned_plr.team_id if assigned_plr else None),
+            human_review_action=(dec or {}).get("action"),
+            rejected_candidate_ids=list(rejected_cids),
+            lineage_info=lin_info,
+            decision_id=(dec or {}).get("decision_id"),
+            reviewed_at=(dec or {}).get("timestamp"),
+            genuine_detection_count=int(trk.get("genuine_observation_count", 0)),
+            sample_detection_refs=trk.get("sample_detection_refs"),
+        )
+
+        # Compatibility fields for existing frontend components + rich Prompt 02/06 contracts
         enriched.append(
             {
                 "tracklet_id": trk_id,
-                "track_id": trk["original_track_id"],
-                "original_track_id": trk["original_track_id"],
+                "track_id": orig_tid_int,
+                "original_track_id": orig_tid_int,
                 "match_id": match_id,
                 "job_id": job_id,
+                "tracklet_ref": contract.tracklet_ref.model_dump(mode="json"),
+                "canonical_player_id": contract.canonical_player_id,
+                "identity_contract": contract.model_dump(mode="json"),
+                "lineage": contract.tracklet_ref.lineage.model_dump(mode="json"),
                 "start_frame": trk["first_frame"],
                 "end_frame": trk["last_frame"],
                 "first_timestamp_s": trk["first_timestamp_s"],
@@ -328,6 +401,11 @@ def list_enriched_tracklets_for_job(
         "match_id": match_id,
         "job_id": job_id,
         "initialized": True,
+        "lineage_available": lineage_available,
+        "evidence_available": evidence_available,
+        "evidence_status": evidence_status,
+        "evidence_error": evidence_error,
+        "identity_manifest_available": man_path.is_file(),
         "staleness": staleness,
         "manifest": man,
         "total": len(enriched),

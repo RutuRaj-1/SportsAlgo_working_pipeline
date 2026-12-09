@@ -5,7 +5,7 @@ from __future__ import annotations
 import sys
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
@@ -73,6 +73,18 @@ from src.exp_det_track.utils import (
 from src.exp_det_track.postprocess.aflink import run_aflink, run_aflink_appearance_lead
 from src.exp_det_track.postprocess.multicut import run_multicut_merge
 from src.exp_det_track.postprocess.swin6_relink import swin6_offline_relink
+from src.exp_det_track.postprocess.lineage import (
+    LINEAGE_SCHEMA_VERSION,
+    LineageArtifactRef,
+    STAGE_6_LINEAGE_FILENAME,
+    Stage6ComponentRecord,
+    Stage6EdgeRecord,
+    Stage6LineageManifest,
+    assert_unique_track_frame,
+    atomic_write_json,
+    compute_file_sha256,
+    resolve_job_id_from_dir,
+)
 from src.exp_det_track.postprocess.reid_appearance import (
     build_track_appearance,
     load_embeddings,
@@ -178,8 +190,19 @@ def run(
 
     # --- Load stage 5 output ---
     in_df = pd.read_parquet(in_path)
+    assert_unique_track_frame(in_df, "Stage 6 Input (Stage 5)")
 
     n_input_tracks = in_df["track_id"].nunique()
+    in_track_ids = sorted(int(t) for t in in_df["track_id"].unique().tolist())
+    composed_id_map: Dict[int, int] = {tid: tid for tid in in_track_ids}
+    methods_applied: List[str] = []
+    edges_accepted_raw: List[Dict[str, Any]] = []
+    edges_rejected_raw: List[Dict[str, Any]] = []
+    _app_enabled = False
+    _app_lead_enabled = False
+    _multicut_enabled = False
+    _part_vis_all_zero_warning = False
+
     _log.info(
         "[Stage 6] Loaded stage 5: %d rows, %d unique tracks",
         len(in_df), n_input_tracks,
@@ -193,6 +216,17 @@ def run(
         if emb_path.exists():
             emb_df = pd.read_parquet(emb_path)
             emb_by_key = load_embeddings(emb_df)
+            if "part_visibility" in emb_df.columns and "embed_valid" in emb_df.columns:
+                valid_pv = emb_df.loc[emb_df["embed_valid"].astype(bool), "part_visibility"]
+                if len(valid_pv) > 0:
+                    _part_vis_all_zero_warning = bool(
+                        all(float(np.asarray(v, dtype=np.float32).sum()) <= 0.0 for v in valid_pv.iloc[: min(100, len(valid_pv))])
+                    )
+                    if _part_vis_all_zero_warning:
+                        _log.warning(
+                            "[Stage 6][APP] Swin6 part_visibility vectors are all zeros on sampled valid rows; "
+                            "visibility masks cannot weight body parts (unmasked fallback behavior applies if enabled)."
+                        )
             if REID_CROP_GATE_ENABLED:
                 crop_gate_by_key = load_crop_gate(emb_df)
             _log.info("[Stage 6][SWIN6-RELINK] Loaded %d embeddings from %s", len(emb_by_key), emb_path.name)
@@ -224,12 +258,22 @@ def run(
             diagnostics_out=diagnostics_out,
             log=_log,
         )
+        methods_applied.append("swin6_offline_relink")
+        if len(out_df) == len(in_df):
+            # Reconstruct exact Stage 5 -> Stage 6 relabel via composite key mapping
+            key_to_out = {
+                (int(f), int(d)): int(t)
+                for f, d, t in zip(out_df["frame_id"], out_df["src_det_idx"], out_df["track_id"])
+            }
+            for old_t, f, d in zip(in_df["track_id"], in_df["frame_id"], in_df["src_det_idx"]):
+                composed_id_map[int(old_t)] = key_to_out.get((int(f), int(d)), int(old_t))
     elif not _enabled:
         _log.warning(
             "[WARNING] AFLINK_ENABLED=false and SWIN6_RELINK_ENABLED=false — stitching skipped. "
             "Copying stage 5 output unchanged to stage 6 path."
         )
         out_df = in_df.copy()
+        methods_applied.append("passthrough_disabled")
         stats = {
             "n_tracks_before": n_input_tracks,
             "n_candidates"   : 0,
@@ -308,6 +352,17 @@ def run(
                 )
             emb_df = pd.read_parquet(emb_path)
             emb_by_key = load_embeddings(emb_df)
+            if "part_visibility" in emb_df.columns and "embed_valid" in emb_df.columns:
+                valid_pv = emb_df.loc[emb_df["embed_valid"].astype(bool), "part_visibility"]
+                if len(valid_pv) > 0:
+                    _part_vis_all_zero_warning = bool(
+                        all(float(np.asarray(v, dtype=np.float32).sum()) <= 0.0 for v in valid_pv.iloc[: min(100, len(valid_pv))])
+                    )
+                    if _part_vis_all_zero_warning:
+                        _log.warning(
+                            "[Stage 6][APP] Swin6 part_visibility vectors are all zeros on sampled valid rows; "
+                            "visibility masks cannot weight body parts (unmasked fallback behavior applies if enabled)."
+                        )
 
             # --- G1 crop-quality gate (Stage-6 half): drop low-quality crops per track under the X3
             #     min-kept floor. Active only when REID_CROP_GATE_ENABLED and the Stage-2b parquet
@@ -360,6 +415,12 @@ def run(
             unmasked_floor        = REID_APP_UNMASKED_FLOOR,
             geom_require_app      = _app_enabled and AFLINK_GEOM_REQUIRE_APP,
         )
+        methods_applied.append("aflink_appearance_veto" if _app_enabled else "aflink_geometric")
+        geom_map = stats.get("aflink_id_map") or {}
+        if geom_map:
+            composed_id_map = {k: int(geom_map.get(v, v)) for k, v in composed_id_map.items()}
+        edges_accepted_raw.extend(stats.get("aflink_accepted_details", []))
+        edges_rejected_raw.extend(stats.get("aflink_rejected_details", []))
 
         # --- G1 / arm-4b appearance-LED proposer (additive, runs AFTER the geometric stitch) ---
         # Appearance PROPOSES tracklet stitches ranked by arm-E cosine >= REID_APP_SIM_FLOOR; geometry
@@ -420,6 +481,12 @@ def run(
             # Reported SEPARATELY from the V1 veto's n_app_vetoed so the two effects are not conflated.
             stats.update(lead_stats)
             stats["n_tracks_after"] = lead_stats["n_app_lead_after"]
+            methods_applied.append("aflink_app_lead")
+            lead_map = lead_stats.get("app_lead_id_map") or {}
+            if lead_map:
+                composed_id_map = {k: int(lead_map.get(v, v)) for k, v in composed_id_map.items()}
+            edges_accepted_raw.extend(lead_stats.get("app_lead_accepted_details", []))
+            edges_rejected_raw.extend(lead_stats.get("app_lead_rejected_details", []))
             _log.info(
                 "[Stage 6][APP-LEAD] geometric-after=%d -> appearance-led-after=%d (proposer merged %d) "
                 "| eligible=%d accepted=%d floor_rej=%d gate_rej=%d abstain=%d",
@@ -458,6 +525,12 @@ def run(
             )
             stats.update(mc_stats)
             stats["n_tracks_after"] = mc_stats["n_multicut_after"]
+            methods_applied.append("gaec_multicut")
+            mc_map = mc_stats.get("multicut_id_map") or {}
+            if mc_map:
+                composed_id_map = {k: int(mc_map.get(v, v)) for k, v in composed_id_map.items()}
+            edges_accepted_raw.extend(mc_stats.get("multicut_accepted_details", []))
+            edges_rejected_raw.extend(mc_stats.get("multicut_rejected_details", []))
             _log.info(
                 "[Stage 6][MULTICUT] connector-after=%d -> multicut-after=%d (merged %d clusters via "
                 "%d contracted edges; co-present cannot-link=%d, 0 violations by construction).",
@@ -613,6 +686,14 @@ def run(
         )
     _log.info("[Stage 6] Gate 5 PASSED: row_count unchanged (%d rows)", len(out_df))
 
+    # Gate 6 (Prompt 02 Mandatory Integrity Invariant): UNIQUE(track_id, frame_id)
+    integrity_diag = assert_unique_track_frame(out_df, "Stage 6")
+    _log.info(
+        "[Stage 6] Gate 6 PASSED: duplicate_track_frame_groups=%d  duplicate_track_frame_excess_rows=%d",
+        integrity_diag["duplicate_track_frame_groups"],
+        integrity_diag["duplicate_track_frame_excess_rows"],
+    )
+
     # --- Schema validation ---
     validate_schema(out_df, "stage_6")
 
@@ -649,6 +730,66 @@ def run(
         "[Stage 6] Written: %s  (%d rows, %d tracks, %.2f MB)",
         out_path, len(out_df), n_out_tracks, out_path.stat().st_size / 1e6,
     )
+
+    # --- Write structured Stage 6 lineage sidecar (stage_6_lineage.json) ---
+    comp_members: Dict[int, List[int]] = {}
+    for s5_tid, s6_tid in composed_id_map.items():
+        comp_members.setdefault(int(s6_tid), []).append(int(s5_tid))
+
+    method_label = "+".join(methods_applied) if methods_applied else "aflink_geometric"
+    component_records = [
+        Stage6ComponentRecord(
+            output_track_id=int(s6_tid),
+            source_stage_5_track_ids=sorted(members),
+            method=method_label if len(members) > 1 else "singleton",
+            is_merged=len(members) > 1,
+        )
+        for s6_tid, members in sorted(comp_members.items())
+    ]
+
+    lineage_manifest = Stage6LineageManifest(
+        schema_version=LINEAGE_SCHEMA_VERSION,
+        job_id=resolve_job_id_from_dir(ckpt_dir, fallback_exp_id=exp_id),
+        inputs={
+            "stage_5": LineageArtifactRef(
+                relative_path=STAGE_INPUT_FILENAME,
+                sha256=compute_file_sha256(in_path),
+                row_count=int(len(in_df)),
+                unique_track_count=int(n_input_tracks),
+            )
+        },
+        output=LineageArtifactRef(
+            relative_path=STAGE_OUTPUT_FILENAME,
+            sha256=compute_file_sha256(out_path),
+            row_count=int(len(out_df)),
+            unique_track_count=int(n_out_tracks),
+        ),
+        methods_applied=methods_applied,
+        appearance_policy={
+            "jersey_mode": bool(JERSEY_MODE),
+            "reid_app_consumer_enabled": bool(_app_enabled),
+            "aflink_app_lead_enabled": bool(_app_lead_enabled),
+            "stage6_multicut_enabled": bool(_multicut_enabled),
+            "swin6_relink_enabled": bool(_swin6_relink),
+            "part_visibility_all_zero_warning": bool(_part_vis_all_zero_warning),
+        },
+        edges_accepted=[Stage6EdgeRecord(**e) for e in edges_accepted_raw],
+        edges_rejected=[Stage6EdgeRecord(**e) for e in edges_rejected_raw],
+        components=component_records,
+        source_to_output_map={str(k): int(v) for k, v in sorted(composed_id_map.items())},
+        integrity=integrity_diag,
+        counts={
+            "stage_5_input_tracks": int(n_input_tracks),
+            "stage_6_output_tracks": int(n_out_tracks),
+            "edges_accepted": int(len(edges_accepted_raw)),
+            "edges_rejected": int(len(edges_rejected_raw)),
+            "duplicate_track_frame_groups": int(integrity_diag["duplicate_track_frame_groups"]),
+            "duplicate_track_frame_excess_rows": int(integrity_diag["duplicate_track_frame_excess_rows"]),
+        },
+    )
+    lineage_path = ckpt_dir / STAGE_6_LINEAGE_FILENAME
+    atomic_write_json(lineage_path, lineage_manifest.model_dump(mode="json"))
+    _log.info("[Stage 6] Lineage sidecar written -> %s (%d components)", lineage_path, len(component_records))
 
     return out_path
 

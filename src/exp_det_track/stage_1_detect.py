@@ -46,6 +46,7 @@ def run(
     video_path: str,
     exp_id: Optional[str] = None,
     force_rerun: Optional[bool] = None,
+    on_frame=None,
 ) -> Path:
 
     video_path_obj = Path(video_path)
@@ -94,6 +95,7 @@ def run(
         iou=PLAYER_IOU,        # YOLO's internal NMS threshold (stage_2 does a second-pass NMS)
         imgsz=IMG_SIZE,
         classes=[0],           # person class only
+        on_frame=on_frame,
     ):
         frame_count += 1
         n_det = len(detections)

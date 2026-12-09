@@ -111,10 +111,13 @@ export interface VerifiedCheckpoint {
   relative_path: string
   size_bytes?: number
   size_mb: number
+  sha256?: string | null
   exists?: boolean
   valid_nonzero?: boolean
   integrity_match?: boolean
   recommended?: boolean
+  status_label?: string | null
+  selection_note?: string | null
 }
 
 export interface PipelineDefinition {
@@ -156,7 +159,12 @@ export interface SystemCapabilities {
     vram_total_gb: number
     configured_vram_cap_gb: number
     configured_vram_safety_margin_gb: number
+    effective_vram_cap_gb?: number
+    effective_vram_safety_margin_gb?: number
+    profile_name?: string
+    profile_label?: string
     vram_warning: boolean
+    vram_warning_message?: string | null
   }
   configured_defaults: {
     detector_backend: string
@@ -166,11 +174,42 @@ export interface SystemCapabilities {
     reid_backend: string
     reid_model_path: string
     reid_model_exists: boolean
+    reid_checkpoint_exists?: boolean
+    active_for_web_jobs?: boolean
+    note?: string
     img_size: number
     player_conf: number
     nms_iou_thresh: number
     nms_conf_thresh: number
   }
+  effective_runtime?: {
+    detector_backend?: string | null
+    detector_model_path?: string | null
+    detector_sha256?: string | null
+    detector_selection_note?: string | null
+    reid_backend?: string | null
+    reid_model_path?: string | null
+    reid_sha256?: string | null
+    reid_backbone?: string | null
+    reid_selection_note?: string | null
+    hardware_profile_label?: string | null
+    effective_vram_cap_gb?: number | null
+    effective_vram_safety_margin_gb?: number | null
+    detect_batch_size?: number | null
+    reid_batch_size?: number | null
+    reid_use_fp16?: boolean
+    concurrent_tracker_passes?: boolean
+    legacy_cli_40gb_cap_active_in_web?: boolean
+  }
+  pipeline_selections?: Array<{
+    pipeline_id: string
+    detector_model_path?: string | null
+    detector_sha256?: string | null
+    reid_backend?: string | null
+    reid_model_path?: string | null
+    reid_sha256?: string | null
+    runtime_ready?: boolean
+  }>
   verified_detectors?: VerifiedCheckpoint[]
   verified_reid?: VerifiedCheckpoint[]
   hardware_profile?: Record<string, any>
@@ -209,12 +248,36 @@ export interface JobEventRecord {
   details?: Record<string, any> | null
 }
 
+export interface AnnotatedVideoInfo {
+  available: boolean
+  job_id?: string | null
+  filename: string
+  relative_path?: string | null
+  size_bytes: number
+  codec: string
+  stream_url?: string | null
+  download_url?: string | null
+  generated_at?: string | null
+  source_video_sha256?: string | null
+  reconciliation_run_id?: string | null
+  identity_mapping_revision?: string | null
+  current_reconciliation_run_id?: string | null
+  current_identity_mapping_revision?: string | null
+  verified_tracklets_count?: number
+  verified_players_count?: number
+  current_verified_tracklets_count?: number
+  current_verified_players_count?: number
+  is_outdated?: boolean
+  outdated_reason?: string | null
+}
+
 export interface JobManifestResponse {
   match_id: string
   job_id: string
   job: ProcessingJob
   manifest?: Record<string, any> | null
   tracking_metrics?: Record<string, any> | null
+  annotated_video?: AnnotatedVideoInfo | null
 }
 
 export interface ActivityEvent {
@@ -307,12 +370,32 @@ export interface HumanReviewSubmitPayload {
   acknowledge_overlap?: boolean
 }
 
+export interface TrackletLineageSummary {
+  lineage_available: boolean
+  stage_6_method?: string | null
+  stage_5_track_ids: number[]
+  stage_3_forward_ids: number[]
+  stage_4_backward_ids: number[]
+  stage_5_methods: string[]
+}
+
+export interface TrackletRef {
+  job_id: string
+  tracklet_id: string
+  source_stage: string
+  source_track_id: number
+  lineage?: TrackletLineageSummary
+}
+
 export interface Tracklet {
   tracklet_id?: string
   track_id: number
   original_track_id?: number
   match_id: string
   job_id?: string
+  tracklet_ref?: TrackletRef
+  canonical_player_id?: string | null
+  lineage?: TrackletLineageSummary
   start_frame: number
   end_frame: number
   first_timestamp_s?: number | null
@@ -353,6 +436,8 @@ export interface AnalysisSummary {
   match_id: string
   job_id?: string | null
   pipeline_used: string
+  identity_initialized?: boolean
+  lineage_available?: boolean
   total_detections: number
   total_frames: number
   video_resolution?: string
@@ -369,9 +454,22 @@ export interface AnalysisSummary {
   reviews: {
     confirmed: number
     pending: number
+    lifecycle_completed?: number
   }
+  canonical_summary?: CanonicalMappingSummary | null
+  runtime_checkpoints?: {
+    detector_backend?: string | null
+    detector_model_path?: string | null
+    detector_sha256?: string | null
+    reid_backend?: string | null
+    reid_model_path?: string | null
+    reid_sha256?: string | null
+    tracker_backend?: string | null
+    hardware_profile?: string | { profile_label?: string; vram_cap_gb?: number } | null
+  } | null
   tracking_metrics?: Record<string, any> | null
   manifest?: Record<string, any> | null
+  annotated_video?: AnnotatedVideoInfo | null
   scientific_integrity?: {
     ground_truth_labels_available: boolean
     accuracy_metrics: string
@@ -721,6 +819,10 @@ export interface PerPlayerAnalytics {
   roster_status: string
   associated_tracklets_count: number
   associated_tracklet_ids: string[]
+  associated_original_track_ids?: number[]
+  associated_tracklets?: CanonicalTrackletSegment[]
+  observed_segment_gaps?: ObservedSegmentGap[]
+  summary_line?: string
   total_unique_observed_frames: number
   raw_sum_frames_before_dedup: number
   overlapping_tracklet_pairs: Array<{
@@ -764,14 +866,24 @@ export interface MatchPlayerAnalytics {
   fps_available: boolean
   summary: {
     total_tracklets: number
+    eligible_tracklets?: number
     verified_tracklets: number
+    verified_mapped_tracklets?: number
+    unassigned_tracklets?: number
+    pending_identity_review_tracklets?: number
+    candidate_available_tracklets?: number
     rejected_tracklets: number
     unknown_tracklets: number
     deferred_tracklets: number
+    reassigned_tracklets?: number
     unreviewed_tracklets: number
     unresolved_tracklets: number
     review_completion_pct: number
     verified_players_count: number
+    unique_verified_canonical_players?: number
+    verified_tracklet_coverage?: number
+    verified_tracklet_coverage_pct?: number
+    tracklets_per_canonical_player?: number
     overall_embedding_coverage_pct: number
   }
   per_player: PerPlayerAnalytics[]
@@ -798,4 +910,804 @@ export interface MatchPlayerAnalytics {
     unsupported_metrics: string[]
     note: string
   }
+}
+
+// ---------------------------------------------------------------------------
+// Prompt 03–06: Evidence Sampling, Memory Diagnostics & Shadow Reconciliation
+// ---------------------------------------------------------------------------
+
+export type ReconciliationModeType = 'CAUSAL' | 'RETROSPECTIVE'
+
+export type ReconciliationCandidateCategory =
+  | 'PLAYER_REAPPEARANCE_CANDIDATE'
+  | 'TRACKLET_REAPPEARANCE_CANDIDATE'
+  | 'HUMAN_CONFIRMED_ASSOCIATION'
+  | 'UNRESOLVED_IDENTITY'
+  | 'REJECTED_ASSOCIATION'
+  | 'INELIGIBLE_EVIDENCE'
+
+export interface IdentityMemorySummary {
+  initialized: boolean
+  memory_scope_id?: string | null
+  memory_health: 'UNINITIALIZED' | 'READY' | 'NEEDS_REBUILD' | 'STALE' | 'CORRUPT' | string
+  staleness_status?: string
+  memory_warnings?: string[]
+  memory_revision?: string | null
+  last_updated?: string | null
+  short_term_window_seconds?: number
+  short_term_entry_count?: number
+  short_term_bytes?: number
+  confirmed_player_count?: number
+  confirmed_prototype_count?: number
+  static_reference_count?: number
+  quarantined_count?: number
+  cannot_link_count?: number
+  visibility_mask_status?: string[]
+  statistics?: Record<string, any>
+}
+
+export interface EvidenceSampleRecord {
+  sample_id: string
+  tracklet_id: string
+  frame_id: number
+  timestamp_seconds?: number | null
+  timestamp_source?: 'decoder_pts' | 'nominal_fps_estimate' | string | null
+  bbox: [number, number, number, number]
+  src_det_idx: number
+  source_track_id: number
+  crop_relative_path: string
+  crop_sha256: string
+  file_size_bytes: number
+  crop_width: number
+  crop_height: number
+  stored_width: number
+  stored_height: number
+  detector_confidence: number
+  bbox_height: number
+  sharpness_measure: number
+  embedding_valid: boolean
+  visibility_mask_status: 'AVAILABLE' | 'ALL_ZERO_UNAVAILABLE' | 'INVALID_UNAVAILABLE' | string
+  slot: string
+  selection_reason: string
+  url?: string | null
+}
+
+export interface TrackletEvidenceRecord {
+  tracklet_id: string
+  source_track_id: number
+  evidence_status: 'READY' | 'NO_GENUINE_OBSERVATIONS' | 'NO_ELIGIBLE_OBSERVATIONS' | string
+  crop_count: number
+  samples: EvidenceSampleRecord[]
+  rejected_observation_counts: Record<string, number>
+}
+
+export interface EvidenceSamplesResponse {
+  match_id: string
+  job_id: string
+  initialized: boolean
+  is_stale: boolean
+  offset: number
+  limit: number
+  total: number
+  tracklets: TrackletEvidenceRecord[]
+}
+
+export interface ContactSheetPageRecord {
+  page_number: number
+  relative_path: string
+  sha256: string
+  file_size_bytes: number
+  tracklet_ids: string[]
+  missing_sample_ids: string[]
+  url?: string | null
+}
+
+export interface EvidenceContactSheetsResponse {
+  match_id: string
+  job_id: string
+  initialized: boolean
+  is_stale: boolean
+  offset: number
+  limit: number
+  total: number
+  pages: ContactSheetPageRecord[]
+}
+
+export interface ContextSnapshotRecord {
+  frame_id: number
+  timestamp_seconds: number
+  timestamp_source: string
+  capture_status: string
+  relative_path?: string | null
+  thumbnail_width?: number | null
+  thumbnail_height?: number | null
+  url?: string | null
+}
+
+export interface ContextSnapshotsResponse {
+  match_id: string
+  job_id: string
+  initialized: boolean
+  is_stale: boolean
+  total: number
+  snapshots: ContextSnapshotRecord[]
+}
+
+export interface ReconciliationRunRequest {
+  reconciliation_mode: ReconciliationModeType
+  as_of_timestamp?: number | null
+  max_short_window_seconds?: number | null
+  top_k?: number
+  tracklet_id?: string | null
+  force_rebuild?: boolean
+}
+
+export interface ReconciliationStatusResponse {
+  initialized: boolean
+  match_id: string
+  job_id: string
+  reconciliation_run_id?: string | null
+  memory_initialized?: boolean
+  memory_health?: string
+  memory_scope_id?: string | null
+  memory_revision?: string | null
+  reconciliation_mode?: ReconciliationModeType | string | null
+  as_of_timestamp?: number | null
+  max_short_window_seconds?: number | null
+  calibration_status: string
+  shadow_mode: boolean
+  candidate_count: number
+  conflict_count: number
+  excluded_candidate_count: number
+  run_health: string
+  staleness_status?: string
+  last_updated?: string | null
+  run_metrics?: {
+    source_tracklets_inspected?: number
+    eligible_source_tracklets?: number
+    recent_tracklets_examined?: number
+    persistent_player_profiles_examined?: number
+    prototype_comparisons_attempted?: number
+    prototype_comparisons_rejected?: number
+    valid_candidates_generated?: number
+    player_candidates_generated?: number
+    tracklet_candidates_generated?: number
+    conflict_exclusions?: number
+    candidate_generation_seconds?: number
+    persistence_seconds?: number
+    persisted_bytes?: number
+    outcome_counts?: Record<string, number>
+  }
+  warnings?: string[]
+}
+
+export interface PrototypeComparisonRecord {
+  collection: 'CONFIRMED_TRACKLET' | 'STATIC_REFERENCE' | 'RECENT_TRACKLET' | string
+  prototype_ref_id: string
+  source_tracklet_id?: string | null
+  frame_id?: number | null
+  similarity: number
+  comparison_mode: string
+  visibility_mask_status?: string | null
+  prototype_selection?: string | null
+  suitability?: string | null
+}
+
+export interface ReconciliationCandidate {
+  candidate_id: string
+  reconciliation_run_id: string
+  match_id: string
+  source_job_id: string
+  source_tracklet_id: string
+  source_track_id: number
+  candidate_type: 'PLAYER_REAPPEARANCE_CANDIDATE' | 'TRACKLET_REAPPEARANCE_CANDIDATE' | string
+  decision_state: string
+  target_player_id?: string | null
+  target_player_name?: string | null
+  target_team_id?: string | null
+  target_team_name?: string | null
+  target_tracklet_id?: string | null
+  target_tracklet_source_id?: number | null
+  target_tracklet_review_state?: string | null
+  canonical_player_id?: string | null
+  source_gallery_type: 'CONFIRMED_TRACKLET' | 'STATIC_REFERENCE' | 'HYBRID_CONFIRMED_AND_STATIC' | 'RECENT_ROLLING_MEMORY' | string
+  temporal_gap_seconds?: number | null
+  retrieved_after_short_window_expiry?: boolean
+  appearance_similarity: number
+  best_exemplar_similarity?: number | null
+  median_pair_similarity?: number | null
+  medoid_similarity?: number | null
+  confirmed_prototype_similarity?: number | null
+  static_reference_similarity?: number | null
+  comparison_method: string
+  comparison_modes: string[]
+  valid_comparison_count: number
+  valid_sample_count: number
+  prototype_count: number
+  confirmed_prototype_count: number
+  static_reference_count: number
+  evidence_quality_status: string
+  visibility_mask_status: string
+  used_unmasked_fallback: boolean
+  model_provenance?: {
+    backend?: string
+    checkpoint_sha256?: string
+    evidence_manifest_sha256?: string
+  }
+  evidence_sample_refs: Array<{
+    sample_id: string
+    frame_id: number
+    src_det_idx: number
+    crop_sha256: string
+    timestamp_seconds?: number | null
+  }>
+  prototype_comparisons: PrototypeComparisonRecord[]
+  conflict_flags: string[]
+  cannot_link_blocked: boolean
+  eligible: boolean
+  ambiguity_flag: boolean
+  calibration_status: string
+  shadow_mode: boolean
+  human_review_required: boolean
+  reconciliation_mode: string
+  review_status: string
+  human_review_event_id?: string | null
+  inclusion_reasons: string[]
+  warnings: string[]
+  canonical_resolution?: CandidateCanonicalResolution | null
+  candidate_rank: number
+  created_at: string
+}
+
+export interface CandidateCanonicalResolution {
+  eligible_for_canonical_assignment: boolean
+  resolution_status: string
+  blocked_reasons: string[]
+  required_action?: 'confirm' | 'manual_assign' | null
+  resolved_player_id?: string | null
+  resolved_player_name?: string | null
+  resolved_jersey_number?: string | null
+  resolved_team_id?: string | null
+  resolved_team_name?: string | null
+  anchor_tracklet_id?: string | null
+  anchor_track_id?: number | null
+  anchor_review_id?: string | null
+  anchor_lifecycle_state?: string | null
+  anchor_action?: string | null
+  anchor_verified_at?: string | null
+  overlapping_tracklets: Array<{
+    tracklet_id: string
+    track_id?: number | null
+    overlap_frames: number
+  }>
+}
+
+export interface ObservedSegmentGap {
+  from_tracklet_id?: string | null
+  from_track_id?: number | null
+  to_tracklet_id?: string | null
+  to_track_id?: number | null
+  from_end_frame: number
+  to_start_frame: number
+  from_end_s?: number | null
+  to_start_s?: number | null
+  gap_frames: number
+  gap_seconds?: number | null
+  overlaps: boolean
+  timestamp_source: string
+  gap_label: 'OBSERVED_SEGMENT_GAP' | 'TEMPORAL_OVERLAP' | string
+  note?: string
+}
+
+export interface CanonicalTrackletSegment {
+  tracklet_id: string
+  original_track_id: number
+  first_frame: number
+  last_frame: number
+  first_timestamp_s?: number | null
+  last_timestamp_s?: number | null
+  first_observed_s?: number | null
+  last_observed_s?: number | null
+  observed_duration_s?: number | null
+  genuine_observation_count: number
+  unique_observed_frames: number
+  appearance_status: string
+  evidence_warnings: string[]
+  lifecycle_state: string
+  action?: string | null
+  canonical_source?: string | null
+  review_id?: string | null
+  reviewer?: string | null
+  timestamp?: string | null
+  notes?: string | null
+  crops?: TrackletCrop[]
+}
+
+export interface CanonicalPlayerCard {
+  player_id: string
+  player_name: string
+  jersey_number?: string | null
+  position?: string | null
+  team_id: string
+  team_name: string
+  reference_asset_ids: string[]
+  reference_photo_count: number
+  eligible_reference_count: number
+  reference_available: boolean
+  identity_mapping_status: 'VERIFIED_MAPPED' | 'UNMAPPED' | string
+  associated_tracklets_count: number
+  associated_tracklet_ids: string[]
+  associated_original_track_ids: number[]
+  total_unique_observed_frames: number
+  observed_player_duration_s?: number | null
+  overlapping_tracklet_pairs: Array<Record<string, any>>
+  associated_tracklets: CanonicalTrackletSegment[]
+  observed_segment_gaps: ObservedSegmentGap[]
+  summary_line: string
+}
+
+export interface CanonicalTeamSection {
+  team_id: string
+  team_name: string
+  side?: string | null
+  kit_info?: string | null
+  players: CanonicalPlayerCard[]
+}
+
+export interface CanonicalMappingSummary {
+  total_tracklets: number
+  eligible_tracklets: number
+  verified_mapped_tracklets: number
+  unassigned_tracklets: number
+  pending_identity_review_tracklets: number
+  candidate_available_tracklets: number
+  rejected_tracklets: number
+  deferred_tracklets: number
+  unknown_tracklets: number
+  reassigned_tracklets: number
+  unresolved_tracklets: number
+  unique_verified_canonical_players: number
+  active_roster_players?: number
+  verified_tracklet_coverage: number
+  verified_tracklet_coverage_pct: number
+  tracklets_per_canonical_player: number
+  multi_tracklet_players_count?: number
+  reappearance_associations_count?: number
+  reappearance_gaps_count?: number
+  reappearance_15_20s_gaps_count?: number
+  reconciliation_candidate_count?: number
+}
+
+export interface ReconciliationSummaryBrief {
+  reconciliation_status: string
+  reconciliation_run_id?: string | null
+  reconciliation_mode?: string | null
+  last_reconciliation_at?: string | null
+  candidate_count: number
+  player_candidate_count: number
+  tracklet_candidate_count: number
+  exclusion_count: number
+}
+
+export interface IdentityWorkspaceSummary {
+  schema_version: string
+  match_id: string
+  job_id?: string | null
+  source_video_sha256?: string | null
+  canonical_state: string
+  initialized: boolean
+  evidence_available: boolean
+  evidence_status: string
+  total_stage9_tracklets: number
+  total_canonical_players: number
+  human_verified_canonical_identities: number
+  verified_mapped_tracklets: number
+  unassigned_tracklets: number
+  candidate_associations_awaiting_review: number
+  multi_tracklet_players_count: number
+  reappearance_associations_count: number
+  reappearance_gaps_count: number
+  reappearance_15_20s_gaps_count: number
+  rejected_associations_count: number
+  memory_health: string
+  memory_revision?: string | null
+  reconciliation_status: string
+  reconciliation_run_id?: string | null
+  reconciliation_mode?: string | null
+  last_reconciliation_at?: string | null
+  last_updated?: string | null
+}
+
+export interface CanonicalPlayerDetailResponse {
+  schema_version: string
+  match_id: string
+  job_id: string
+  canonical_state: string
+  player: CanonicalPlayerCard
+  reappearances: ObservedSegmentGap[]
+  review_history: ReviewAuditEvent[]
+  reconciliation_summary?: ReconciliationSummaryBrief | null
+  last_updated?: string | null
+}
+
+export interface CanonicalPlayerMappingResponse {
+  schema_version: string
+  match_id: string
+  job_id?: string | null
+  source_video_sha256?: string | null
+  match_exists?: boolean
+  job_exists?: boolean
+  initialized: boolean
+  canonical_state?:
+    | 'STAGE_9_MISSING'
+    | 'TRACKLET_INDEX_UNINITIALIZED'
+    | 'EVIDENCE_UNAVAILABLE'
+    | 'ROSTER_EMPTY'
+    | 'NO_CANONICAL_ASSIGNMENTS'
+    | 'READY'
+    | string
+  stage_9_available?: boolean
+  tracklets_index_available?: boolean
+  identity_manifest_available?: boolean
+  evidence_available?: boolean
+  evidence_status?: string
+  evidence_stale?: boolean
+  evidence_error?: string | null
+  roster_empty?: boolean
+  fps?: number | null
+  last_updated?: string | null
+  reconciliation_summary?: ReconciliationSummaryBrief | null
+  teams: CanonicalTeamSection[]
+  players: CanonicalPlayerCard[]
+  jersey_conflicts: JerseyConflict[]
+  summary: CanonicalMappingSummary
+  identity_memory: IdentityMemorySummary
+}
+
+export interface ReconciliationExclusion {
+  source_tracklet_id?: string | null
+  target_type?: string | null
+  target_id?: string | null
+  exclusion_reason: string
+  decision_state?: string | null
+  suppressed_similarity?: number | null
+  conflicts?: Array<Record<string, any>>
+  temporal_check?: Record<string, any>
+}
+
+export interface ReconciliationCandidatesResponse extends ReconciliationStatusResponse {
+  total: number
+  limit: number
+  offset: number
+  candidates: ReconciliationCandidate[]
+  exclusions: ReconciliationExclusion[]
+}
+
+export interface ReconciliationCandidateDetailResponse {
+  match_id: string
+  job_id: string
+  reconciliation_run_id: string
+  candidate: ReconciliationCandidate
+  comparisons: Array<Record<string, any>>
+  related_exclusions: ReconciliationExclusion[]
+}
+
+export interface ReconciliationRunResponse {
+  ok: boolean
+  idempotent_reuse: boolean
+  manifest: Record<string, any>
+  run_metrics: Record<string, any>
+}
+
+// ---------------------------------------------------------------------------
+// Prompt 07: Ground-Truth Annotation & Quantitative Re-ID Evaluation Types
+// ---------------------------------------------------------------------------
+
+export type GroundTruthDatasetStatus = 'DRAFT' | 'FROZEN'
+export type GroundTruthDatasetSplit = 'PILOT' | 'DEVELOPMENT' | 'HOLDOUT'
+export type GroundTruthLabelStatus =
+  | 'IDENTIFIED'
+  | 'UNKNOWN'
+  | 'AMBIGUOUS'
+  | 'INSUFFICIENT_VISUAL_EVIDENCE'
+  | 'CONTAMINATED_TRACKLET'
+  | 'NOT_EVALUABLE'
+export type GroundTruthAnnotationConfidence = 'HIGH' | 'MEDIUM' | 'LOW'
+export type GroundTruthAdjudicationStatus =
+  | 'SINGLE_ANNOTATOR'
+  | 'AGREED'
+  | 'DISAGREEMENT'
+  | 'ADJUDICATED'
+
+export interface GroundTruthCompletenessCounts {
+  total_source_tracklets: number
+  annotated_count: number
+  unannotated_count: number
+  identified_count: number
+  unknown_count: number
+  ambiguous_count: number
+  insufficient_visual_evidence_count: number
+  contaminated_tracklet_count: number
+  not_evaluable_count: number
+  distinct_gt_identities: number
+  disagreement_count: number
+  adjudicated_count: number
+  agreed_count: number
+  evaluable_count: number
+  completeness_pct: number
+}
+
+export interface GroundTruthIdentity {
+  schema_version: string
+  gt_identity_key: string
+  roster_player_id?: string | null
+  roster_display_label?: string | null
+  jersey_number?: string | null
+  team_id?: string | null
+  team_name?: string | null
+  identity_verification_status: string
+  supporting_reference_info?: string | null
+  annotation_notes: string
+  created_by: string
+  created_at: string
+  updated_at: string
+}
+
+export interface GroundTruthDatasetManifest {
+  schema_version: string
+  dataset_id: string
+  dataset_family_id: string
+  parent_dataset_id?: string | null
+  match_id: string
+  job_id: string
+  source_video_sha256: string
+  created_at: string
+  updated_at: string
+  annotator_id: string
+  annotation_policy_version: string
+  dataset_status: GroundTruthDatasetStatus
+  dataset_revision: number
+  evidence_revision: string
+  evidence_available: boolean
+  evidence_stale: boolean
+  tracker_run_reference: string
+  model_provenance: Record<string, any>
+  embedding_space_reference: Record<string, any>
+  fps: number
+  frame_count: number
+  duration_seconds: number
+  dataset_split: GroundTruthDatasetSplit
+  split_scope: string
+  double_annotation_enabled: boolean
+  annotation_completeness: GroundTruthCompletenessCounts
+  frozen_at?: string | null
+  notes: string
+  integrity_status?: string
+  integrity_error?: string
+  blind_mode?: boolean
+  predictions_withheld?: boolean
+}
+
+export interface GroundTruthTrackletQueueItem {
+  tracklet_id: string
+  source_track_id: number
+  match_id: string
+  job_id: string
+  first_frame: number
+  last_frame: number
+  first_seen_timestamp: number
+  last_seen_timestamp: number
+  timestamp_source: string
+  duration_seconds: number
+  observation_count: number
+  genuine_count: number
+  synthetic_count: number
+  evidence_status: string
+  visibility_mask_status: string
+  evidence_sample_count: number
+  eligible_sample_count: number
+  mean_crop_quality?: number | null
+  preview_crop_url?: string | null
+  annotation_status: string
+  gt_identity_key?: string | null
+  gt_identity_label?: string | null
+  roster_player_id?: string | null
+  annotation_confidence?: GroundTruthAnnotationConfidence | null
+  adjudication_status?: GroundTruthAdjudicationStatus | null
+  condition_tags: string[]
+  annotation_revision: number
+  annotated_at?: string | null
+  annotator_id?: string | null
+  annotation_note: string
+}
+
+export interface GroundTruthTrackletsResponse {
+  dataset_id: string
+  dataset_revision: number
+  dataset_status: GroundTruthDatasetStatus
+  dataset_split: GroundTruthDatasetSplit
+  match_id: string
+  job_id: string
+  integrity_status: string
+  blind_mode: boolean
+  predictions_withheld: boolean
+  evidence_available: boolean
+  evidence_stale: boolean
+  total: number
+  limit: number
+  offset: number
+  tracklets: GroundTruthTrackletQueueItem[]
+  completeness: GroundTruthCompletenessCounts
+}
+
+export interface GroundTruthTrackletDetailResponse {
+  dataset_id: string
+  dataset_revision: number
+  dataset_status: GroundTruthDatasetStatus
+  match_id: string
+  job_id: string
+  integrity_status: string
+  blind_mode: boolean
+  predictions_withheld: boolean
+  tracklet: Record<string, any>
+  annotation?: Record<string, any> | null
+  annotation_history: Array<Record<string, any>>
+  identities: GroundTruthIdentity[]
+  static_reference_assets: Array<{
+    asset_id: string
+    category?: string | null
+    team_side?: string | null
+    player_id?: string | null
+    filename?: string | null
+    url: string
+    source_label: string
+  }>
+}
+
+export interface ReIDMetricSummary {
+  metric_status: 'EVALUATED' | 'INSUFFICIENT_EVALUATION_DATA'
+  evaluable_query_count: number
+  queries_with_any_candidate: number
+  queries_with_correct_top_1: number
+  queries_with_correct_top_5: number
+  queries_with_correct_any: number
+  queries_with_wrong_top_1: number
+  known_gt_candidates_total: number
+  wrong_identity_candidates_total: number
+  unresolved_target_candidates_total: number
+  recall_at_1: number | null
+  recall_at_5: number | null
+  precision_at_1: number | null
+  precision_at_5: number | null
+  top_1_accuracy: number | null
+  mrr: number | null
+  candidate_coverage: number | null
+  wrong_identity_candidate_rate: number | null
+  mean_gap_seconds: number | null
+  median_gap_seconds: number | null
+}
+
+export interface ReIDGapBucketRow {
+  bucket_id: string
+  label: string
+  min_seconds_inclusive: number
+  max_seconds_exclusive: number | null
+  is_primary_target: boolean
+  overall: ReIDMetricSummary
+  tracklet_reappearance: ReIDMetricSummary
+  player_reappearance: ReIDMetricSummary
+}
+
+export interface ReIDEvaluationManifest {
+  schema_version: string
+  evaluation_run_id: string
+  match_id: string
+  job_id: string
+  dataset_id: string
+  dataset_revision: number
+  dataset_split: GroundTruthDatasetSplit
+  split_scope: string
+  reconciliation_run_id: string
+  reconciliation_mode: string
+  source_video_sha256: string
+  model_provenance: Record<string, any>
+  embedding_space_reference: Record<string, any>
+  evaluation_status: 'EVALUATED' | 'INSUFFICIENT_GROUND_TRUTH'
+  real_match_reid_accuracy_status: string
+  frame_level_tracking_metrics_status: string
+  calibration_status: string
+  shadow_mode: boolean
+  auto_confirm_enabled: boolean
+  input_signature: string
+  total_gt_tracklets: number
+  total_identified_tracklets: number
+  evaluable_query_count: number
+  tracklet_reappearance_query_count: number
+  player_reappearance_query_count: number
+  integrity_status: string
+  integrity_error?: string
+  notes: string
+  created_at: string
+}
+
+export interface ReIDEvaluationDetailResponse extends ReIDEvaluationManifest {
+  metrics: {
+    schema_version: string
+    evaluation_status: 'EVALUATED' | 'INSUFFICIENT_GROUND_TRUTH'
+    real_match_reid_accuracy_status: string
+    frame_level_tracking_metrics: { status: string; reason: string }
+    calibration_status: string
+    shadow_mode: boolean
+    auto_confirm_enabled: boolean
+    reconciliation_mode: string
+    evaluation_scope: string
+    dataset_split: string
+    overall: ReIDMetricSummary
+    by_candidate_type: Record<string, ReIDMetricSummary>
+    by_gap_bucket: ReIDGapBucketRow[]
+    quality_strata: {
+      by_visibility_mask_status: Record<string, ReIDMetricSummary>
+      by_evidence_status: Record<string, ReIDMetricSummary>
+      by_condition_tag: Record<string, ReIDMetricSummary>
+    }
+    exclusion_counts: Record<string, number>
+    gt_dataset_completeness: GroundTruthCompletenessCounts
+    warnings: string[]
+  }
+  exclusions_summary: {
+    schema_version: string
+    counts: Record<string, number>
+    items: Array<Record<string, any>>
+  }
+  idempotent_reuse?: boolean
+}
+
+export interface ReIDEvaluationQueryRecord {
+  tracklet_id: string
+  source_track_id: number
+  gt_identity_key: string
+  roster_player_id?: string | null
+  first_frame: number
+  last_frame: number
+  first_seen_timestamp: number
+  last_seen_timestamp: number
+  duration_seconds: number
+  has_prior_gt_tracklet: boolean
+  latest_prior_gt_tracklet_id?: string | null
+  expected_gap_seconds?: number | null
+  gap_bucket?: string | null
+  evidence_status: string
+  visibility_mask_status: string
+  condition_tags: string[]
+  reconciliation_mode: string
+  reconciliation_outcome?: string | null
+  reconciliation_exclusion_reasons: string[]
+  candidate_count: number
+  top_1_verdict: string
+  evaluated_candidates: Array<{
+    candidate_id: string
+    candidate_rank?: number | null
+    candidate_type: string
+    source_gallery_type?: string | null
+    target_player_id?: string | null
+    target_player_name?: string | null
+    target_tracklet_id?: string | null
+    appearance_similarity?: number | null
+    best_exemplar_similarity?: number | null
+    temporal_gap_seconds?: number | null
+    retrieved_after_short_window_expiry?: boolean
+    ambiguity_flag?: boolean
+    verdict: 'CORRECT' | 'WRONG_IDENTITY' | 'UNRESOLVED_TARGET'
+    target_gt_identity_key?: string | null
+    resolution_note?: string | null
+  }>
+}
+
+export interface ReIDEvaluationQueriesResponse {
+  evaluation_run_id: string
+  match_id: string
+  total: number
+  limit: number
+  offset: number
+  queries: ReIDEvaluationQueryRecord[]
 }

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import math
 import os
 import sys
 import time
@@ -107,6 +108,7 @@ def main() -> int:
     # Apply per-job environment BEFORE importing src.config / stage modules!
     for k, v in env_overrides.items():
         os.environ[str(k)] = str(v)
+    os.environ["SPORTSALGO_JOB_ID"] = str(job_id)
 
     import cv2
     import pandas as pd  # noqa: F401
@@ -124,11 +126,16 @@ def main() -> int:
         stage_9_emit,
     )
     from src.pipeline.evaluator import evaluate_tracking_outputs
+    from src.pipeline.context_snapshots import ContextSampler
+    from src.pipeline.model_registry import compute_sha256
 
     # Preflight video & detector verification
     v_path = Path(video_path)
     if not v_path.is_file() or v_path.stat().st_size == 0:
         raise FileNotFoundError(f"Match video file missing or empty: {video_path}")
+    source_sha = effective_cfg.get("source_video_sha256")
+    if source_sha and compute_sha256(v_path) != source_sha:
+        raise RuntimeError("The source video changed after the job was submitted.")
 
     cap = cv2.VideoCapture(str(v_path))
     if not cap.isOpened():
@@ -202,6 +209,12 @@ def main() -> int:
         return out_path
 
     # Stage 1: Detection
+    sampler = None
+    if math.isfinite(fps) and fps > 0 and source_sha:
+        sampler = ContextSampler(output_dir, match_id, job_id, source_sha,
+                                 fps, frame_count, effective_cfg.get("context_snapshot_interval_seconds", 20))
+    else:
+        emit_event("context_snapshots_warning", message="Snapshots require source FPS and a video checksum.")
     emit_event(
         "model_loading_started",
         stage="stage_1",
@@ -210,9 +223,21 @@ def main() -> int:
     run_stage(
         "stage_1",
         "Stage 1: Detection",
-        lambda: stage_1_detect.run(video_path=str(v_path), exp_id=exp_id, force_rerun=True),
+        lambda: stage_1_detect.run(video_path=str(v_path), exp_id=exp_id, force_rerun=True, on_frame=sampler),
         gpu_heavy=True,
     )
+
+    if sampler is not None:
+        try:
+            snapshots = sampler.finish()
+        except OSError:
+            emit_event("context_snapshots_warning", message="Context snapshot manifest could not be written.")
+        else:
+            emit_event(
+                "context_snapshots_warning" if snapshots.failed_snapshots else "context_snapshots_completed",
+                message=f"Saved {snapshots.successful_snapshots} context thumbnails; {snapshots.failed_snapshots} failed.",
+                details=snapshots.model_dump(exclude={"snapshots"}),
+            )
 
     # Stage 2: NMS
     run_stage(
@@ -306,9 +331,68 @@ def main() -> int:
         lambda: stage_9_emit.run(exp_id=exp_id, force_rerun=True),
     )
 
+    extra_rels = ["effective_config.json"]
+    if str(env_overrides.get("RENDER_ANNOTATED_VIDEO", "1")) == "1":
+        overlay_out = output_dir / "annotated_overlay.mp4"
+        emit_event(
+            "stage_started",
+            stage="render_overlay",
+            label="Render Annotated Video",
+            message="Rendering annotated_overlay.mp4 from stage_9_final.parquet...",
+        )
+        t_overlay = time.perf_counter()
+        try:
+            from src.exp_det_track.render_overlay import render as render_annotated_overlay
+            from src.identity import resolve_overlay_identity_map
+
+            overlay_identity = resolve_overlay_identity_map(match_id, job_id, store=store)
+            render_annotated_overlay(
+                exp_id=str(output_dir),
+                video_path=str(v_path),
+                out_path=str(overlay_out),
+                identity_overlay=overlay_identity,
+            )
+            if overlay_out.is_file():
+                meta_payload = {
+                    "schema_version": "1.0.0",
+                    "match_id": match_id,
+                    "job_id": job_id,
+                    "source_video_sha256": overlay_identity.get("source_video_sha256") or effective_cfg.source_video_sha256,
+                    "reconciliation_run_id": overlay_identity.get("reconciliation_run_id"),
+                    "identity_mapping_revision": overlay_identity.get("identity_mapping_revision"),
+                    "verified_tracklets_count": overlay_identity.get("verified_tracklets_count", 0),
+                    "verified_players_count": overlay_identity.get("verified_players_count", 0),
+                    "generated_at": _utc_now(),
+                }
+                (output_dir / "annotated_overlay_meta.json").write_text(
+                    json.dumps(meta_payload, indent=2),
+                    encoding="utf-8",
+                )
+                extra_rels.extend(["annotated_overlay.mp4", "annotated_overlay_meta.json"])
+            dt_overlay = round(time.perf_counter() - t_overlay, 3)
+            timings["render_overlay"] = dt_overlay
+            if overlay_out.is_file():
+                emit_event(
+                    "stage_completed",
+                    stage="render_overlay",
+                    label="Render Annotated Video",
+                    elapsed_sec=dt_overlay,
+                    message=f"Render Annotated Video completed in {dt_overlay:.2f}s (annotated_overlay.mp4).",
+                )
+        except Exception as overlay_exc:
+            dt_overlay = round(time.perf_counter() - t_overlay, 3)
+            timings["render_overlay"] = dt_overlay
+            emit_event(
+                "stage_completed",
+                stage="render_overlay",
+                label="Render Annotated Video",
+                elapsed_sec=dt_overlay,
+                warning=_sanitize_paths(f"Annotated overlay export skipped/failed: {overlay_exc}"),
+                message=_sanitize_paths(f"Render Annotated Video skipped after tracking completed: {overlay_exc}"),
+            )
+
     # Evaluation & Artifact Manifest
     emit_event("stage_started", stage="evaluation", label="Diagnostics & Manifest", message="Computing Parquet diagnostics and manifest...")
-    extra_rels = ["effective_config.json"]
     if (output_dir / "logs" / "pipeline.log").is_file():
         extra_rels.append("logs/pipeline.log")
 

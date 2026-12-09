@@ -5,6 +5,8 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   ClipboardCheck,
   Clock,
   HelpCircle,
@@ -18,6 +20,7 @@ import {
 } from 'lucide-react'
 import {
   fetchMatch,
+  fetchMatchJobs,
   fetchRoster,
   fetchTracklets,
   fetchVerifiedReferences,
@@ -26,27 +29,27 @@ import {
 } from '../services/api'
 import { useMatchStore } from '../store/useMatchStore'
 import { StatusBadge } from '../components/ui/StatusBadge'
+import { ReconciliationWorkspaceSection } from '../components/identity/ReconciliationWorkspaceSection'
+import { CanonicalPlayerMappingSection } from '../components/identity/CanonicalPlayerMappingSection'
+import { GroundTruthAnnotationSection } from '../components/identity/GroundTruthAnnotationSection'
+import { EvaluationDashboardSection } from '../components/identity/EvaluationDashboardSection'
 import { cn, formatIsoTimestamp } from '../lib/utils'
 import type {
   CandidateIdentity,
   HumanReviewAction,
   IdentityReviewRecord,
   Match,
+  ProcessingJob,
   ReviewAuditEvent,
   RosterManifest,
   Tracklet,
 } from '../types'
 
-const STATE_FILTER_OPTIONS = [
-  { value: 'all', label: 'All Tracklets' },
-  { value: 'CANDIDATE_AVAILABLE', label: 'Candidate Proposed' },
-  { value: 'UNREVIEWED', label: 'Unreviewed' },
-  { value: 'CONFIRMED', label: 'Confirmed' },
-  { value: 'MANUALLY_ASSIGNED', label: 'Manual Assigned' },
-  { value: 'REJECTED', label: 'Rejected' },
-  { value: 'UNKNOWN', label: 'Unknown' },
-  { value: 'DEFERRED', label: 'Deferred' },
-]
+import {
+  computePagination,
+  DEFAULT_TRACKLET_PAGE_SIZE,
+  LIFECYCLE_STATE_OPTIONS,
+} from '../lib/trackletState'
 
 export const HumanReviewPage: React.FC = () => {
   const { matchId: routeMatchId } = useParams<{ matchId: string }>()
@@ -55,7 +58,14 @@ export const HumanReviewPage: React.FC = () => {
 
   const [match, setMatch] = useState<Match | null>(null)
   const [roster, setRoster] = useState<RosterManifest | null>(null)
+  const [completedJobs, setCompletedJobs] = useState<ProcessingJob[]>([])
+  const [workspaceTab, setWorkspaceTab] = useState<
+    'canonical' | 'reconciliation' | 'ground_truth' | 'evaluation' | 'tracklets'
+  >('canonical')
   const [tracklets, setTracklets] = useState<Tracklet[]>([])
+  const [totalTracklets, setTotalTracklets] = useState(0)
+  const [offset, setOffset] = useState(0)
+  const [pageSize] = useState(DEFAULT_TRACKLET_PAGE_SIZE)
   const [initialized, setInitialized] = useState(false)
   const [jobId, setJobId] = useState<string | null>(null)
   const [staleness, setStaleness] = useState<{ exists: boolean; is_stale: boolean; stale_reasons: string[] } | null>(null)
@@ -68,6 +78,7 @@ export const HumanReviewPage: React.FC = () => {
   const [generating, setGenerating] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [trackletsError, setTrackletsError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
 
   const [reviewerName, setReviewerName] = useState('Analyst')
@@ -79,53 +90,81 @@ export const HumanReviewPage: React.FC = () => {
   const [manualActionType, setManualActionType] = useState<'manual_assign' | 'reassign'>('manual_assign')
   const [manualPlayerId, setManualPlayerId] = useState('')
 
-  const loadData = async () => {
+  const loadData = async (nextOffset = offset, nextFilter = stateFilter, targetJobOverride?: string | null) => {
     if (!matchId) {
       setLoading(false)
       return
     }
+    const activeJobArg = targetJobOverride !== undefined ? targetJobOverride : jobId
     try {
       setLoading(true)
       setError(null)
-      const [matchRes, rosterRes, trackletsRes, refsRes] = await Promise.all([
+      setTrackletsError(null)
+      const [matchResult, jobsResult, rosterResult, trackletsResult, refsResult] = await Promise.allSettled([
         fetchMatch(matchId),
-        fetchRoster(matchId).catch(() => null),
-        fetchTracklets(matchId).catch(() => ({
-          tracklets: [],
-          total: 0,
-          initialized: false,
-          job_id: null,
-          staleness: undefined,
-          audit_history: [],
-        })),
-        fetchVerifiedReferences(matchId).catch(() => []),
+        fetchMatchJobs(matchId),
+        fetchRoster(matchId),
+        fetchTracklets(matchId, {
+          job_id: activeJobArg || undefined,
+          lifecycle_state: nextFilter !== 'all' ? nextFilter : undefined,
+          limit: pageSize,
+          offset: nextOffset,
+        }),
+        fetchVerifiedReferences(matchId),
       ])
-      setMatch(matchRes)
-      setActiveMatch(matchRes)
-      setRoster(rosterRes)
-      const list = trackletsRes.tracklets || []
-      setTracklets(list)
-      setInitialized(Boolean(trackletsRes.initialized))
-      setJobId(trackletsRes.job_id ?? null)
-      setStaleness(trackletsRes.staleness ?? null)
-      setAuditHistory(trackletsRes.audit_history || [])
-      setReviewLog(refsRes || [])
 
-      const activePlrs = (rosterRes?.players || []).filter((p) => p.status === 'active')
-      if (activePlrs.length > 0 && !manualPlayerId) {
-        setManualPlayerId(activePlrs[0].player_id)
+      if (matchResult.status === 'fulfilled') {
+        setMatch(matchResult.value)
+        setActiveMatch(matchResult.value)
+      }
+      let resolvedCvJobs: ProcessingJob[] = []
+      if (jobsResult.status === 'fulfilled') {
+        resolvedCvJobs = (jobsResult.value || []).filter(
+          (j) => j.status === 'completed' && j.pipeline_id !== 'input_analysis'
+        )
+        setCompletedJobs(resolvedCvJobs)
+      }
+      if (rosterResult.status === 'fulfilled') {
+        setRoster(rosterResult.value)
+        const activePlrs = (rosterResult.value?.players || []).filter((p) => p.status === 'active')
+        if (activePlrs.length > 0 && !manualPlayerId) {
+          setManualPlayerId(activePlrs[0].player_id)
+        }
+      }
+      if (refsResult.status === 'fulfilled') {
+        setReviewLog(refsResult.value || [])
       }
 
-      setSelectedTrackId((prev) => {
-        if (prev && list.some((t) => t.track_id === prev)) return prev
-        const firstPending = list.find(
-          (t) =>
-            t.lifecycle_state === 'CANDIDATE_AVAILABLE' ||
-            t.lifecycle_state === 'UNREVIEWED' ||
-            t.human_review_status === 'pending'
-        )
-        return firstPending?.track_id ?? list[0]?.track_id ?? null
-      })
+      if (trackletsResult.status === 'fulfilled') {
+        const res = trackletsResult.value
+        const list = res.tracklets || []
+        setTracklets(list)
+        setTotalTracklets(res.total ?? list.length)
+        setInitialized(Boolean(res.initialized))
+        setJobId(activeJobArg || res.job_id || resolvedCvJobs[0]?.job_id || null)
+        setStaleness(res.staleness ?? null)
+        setAuditHistory(res.audit_history || [])
+
+        setSelectedTrackId((prev) => {
+          if (prev && list.some((t) => t.track_id === prev)) return prev
+          const firstPending = list.find(
+            (t) =>
+              t.lifecycle_state === 'CANDIDATE_AVAILABLE' ||
+              t.lifecycle_state === 'UNREVIEWED' ||
+              t.human_review_status === 'pending'
+          )
+          return firstPending?.track_id ?? list[0]?.track_id ?? null
+        })
+      } else {
+        setTrackletsError(trackletsResult.reason?.message || 'Failed to load tracklets from backend.')
+        if (!activeJobArg && resolvedCvJobs[0]?.job_id) {
+          setJobId(resolvedCvJobs[0].job_id)
+        }
+      }
+
+      if (matchResult.status === 'rejected') {
+        setError(matchResult.reason?.message || 'Failed to load match details.')
+      }
     } catch (err: any) {
       setError(err?.message || 'Failed to load human verification workspace.')
     } finally {
@@ -134,13 +173,18 @@ export const HumanReviewPage: React.FC = () => {
   }
 
   useEffect(() => {
-    loadData()
+    setOffset(0)
   }, [matchId])
 
-  const filteredTracklets = useMemo(() => {
-    if (stateFilter === 'all') return tracklets
-    return tracklets.filter((t) => (t.lifecycle_state || t.human_review_status) === stateFilter)
-  }, [tracklets, stateFilter])
+  useEffect(() => {
+    loadData(offset, stateFilter)
+  }, [matchId, offset, stateFilter])
+
+  const filteredTracklets = tracklets
+  const pagination = useMemo(
+    () => computePagination(totalTracklets, pageSize, offset),
+    [totalTracklets, pageSize, offset]
+  )
 
   const selectedTrack = useMemo(
     () => tracklets.find((t) => t.track_id === selectedTrackId) || null,
@@ -310,16 +354,155 @@ export const HumanReviewPage: React.FC = () => {
         </div>
       )}
 
-      {tracklets.length === 0 ? (
+      {/* Workspace Mode Tabs */}
+      <div className="flex flex-wrap items-center gap-2 border-b border-slate-800 pb-3" role="tablist" aria-label="Identity review views">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={workspaceTab === 'canonical'}
+          onClick={() => setWorkspaceTab('canonical')}
+          className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors ${
+            workspaceTab === 'canonical'
+              ? 'bg-emerald-500 text-slate-950'
+              : 'bg-slate-900 border border-slate-800 text-slate-300 hover:text-white'
+          }`}
+        >
+          Canonical Player Mapping
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={workspaceTab === 'reconciliation'}
+          onClick={() => setWorkspaceTab('reconciliation')}
+          className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors ${
+            workspaceTab === 'reconciliation'
+              ? 'bg-emerald-500 text-slate-950'
+              : 'bg-slate-900 border border-slate-800 text-slate-300 hover:text-white'
+          }`}
+        >
+          Reappearance Reconciliation Workspace
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={workspaceTab === 'ground_truth'}
+          onClick={() => setWorkspaceTab('ground_truth')}
+          className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors ${
+            workspaceTab === 'ground_truth'
+              ? 'bg-emerald-500 text-slate-950'
+              : 'bg-slate-900 border border-slate-800 text-slate-300 hover:text-white'
+          }`}
+        >
+          Ground Truth (Blind)
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={workspaceTab === 'evaluation'}
+          onClick={() => setWorkspaceTab('evaluation')}
+          className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors ${
+            workspaceTab === 'evaluation'
+              ? 'bg-emerald-500 text-slate-950'
+              : 'bg-slate-900 border border-slate-800 text-slate-300 hover:text-white'
+          }`}
+        >
+          Re-ID Evaluation
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={workspaceTab === 'tracklets'}
+          onClick={() => setWorkspaceTab('tracklets')}
+          className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors ${
+            workspaceTab === 'tracklets'
+              ? 'bg-emerald-500 text-slate-950'
+              : 'bg-slate-900 border border-slate-800 text-slate-300 hover:text-white'
+          }`}
+        >
+          Tracklet Queue ({totalTracklets})
+        </button>
+      </div>
+
+      {workspaceTab === 'canonical' ? (
+        <CanonicalPlayerMappingSection
+          matchId={matchId}
+          matchName={match?.name || 'Match'}
+          jobId={jobId}
+          completedJobs={completedJobs}
+          roster={roster}
+          reviewerName={reviewerName}
+          onSelectJob={(nextJobId) => {
+            setJobId(nextJobId)
+            setOffset(0)
+            loadData(0, stateFilter, nextJobId)
+          }}
+          onReviewCommitted={() => loadData(offset, stateFilter)}
+        />
+      ) : workspaceTab === 'reconciliation' ? (
+        <ReconciliationWorkspaceSection
+          matchId={matchId}
+          matchName={match?.name || 'Match'}
+          jobId={jobId}
+          completedJobs={completedJobs}
+          roster={roster}
+          reviewerName={reviewerName}
+          onSelectJob={(nextJobId) => {
+            setJobId(nextJobId)
+            setOffset(0)
+            loadData(0, stateFilter, nextJobId)
+          }}
+          onReviewCommitted={() => loadData(offset, stateFilter)}
+        />
+      ) : workspaceTab === 'ground_truth' ? (
+        <GroundTruthAnnotationSection
+          matchId={matchId}
+          matchName={match?.name || 'Match'}
+          jobId={jobId}
+          completedJobs={completedJobs}
+          roster={roster}
+          annotatorId={reviewerName}
+          onSelectJob={(nextJobId) => {
+            setJobId(nextJobId)
+            setOffset(0)
+            loadData(0, stateFilter, nextJobId)
+          }}
+        />
+      ) : workspaceTab === 'evaluation' ? (
+        <EvaluationDashboardSection
+          matchId={matchId}
+          matchName={match?.name || 'Match'}
+          jobId={jobId}
+          completedJobs={completedJobs}
+          onSelectJob={(nextJobId) => {
+            setJobId(nextJobId)
+            setOffset(0)
+            loadData(0, stateFilter, nextJobId)
+          }}
+        />
+      ) : trackletsError ? (
+        <div className="bg-rose-500/10 border border-rose-500/30 rounded-xl p-6 flex items-center justify-between gap-4">
+          <div className="space-y-1">
+            <div className="text-sm font-semibold text-rose-300">Failed to Load Identity Review Tracklets</div>
+            <p className="text-xs text-rose-200/80">{trackletsError}</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => loadData(offset, stateFilter)}
+            className="px-3.5 py-2 rounded-lg bg-rose-500 hover:bg-rose-600 text-slate-950 font-semibold text-xs shrink-0"
+          >
+            Retry
+          </button>
+        </div>
+      ) : !initialized ? (
         <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-8 space-y-4">
           <div className="flex items-start gap-3">
             <Info className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
             <div className="space-y-1.5">
               <h2 className="text-base font-semibold text-white">
-                No Identity-Indexed Tracklets Ready Yet
+                Identity Evidence Not Yet Generated
               </h2>
               <p className="text-sm text-slate-300 leading-relaxed max-w-3xl">
-                Ensure a CV tracking pipeline job has completed (`stage_9_final.parquet`), register roster players, and click{' '}
+                Ensure a CV tracking pipeline job has completed (<code className="text-slate-200">stage_9_final.parquet</code>), register roster players, and click{' '}
                 <strong>Extract Crops & Candidates</strong> above to inspect tracklet crops and reference similarities.
               </p>
               <p className="text-xs text-slate-400">
@@ -328,7 +511,15 @@ export const HumanReviewPage: React.FC = () => {
             </div>
           </div>
           <div className="flex gap-3 pt-1">
-            <Link to={`/matches/${matchId}/processing`} className="px-4 py-2 rounded-lg bg-emerald-500 text-slate-950 font-semibold text-xs">
+            <button
+              type="button"
+              disabled={generating}
+              onClick={handleGenerateIdentity}
+              className="px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-semibold text-xs disabled:opacity-50"
+            >
+              {generating ? 'Extracting Crops & Candidates...' : 'Generate Tracklet Crops & Candidates'}
+            </button>
+            <Link to={`/matches/${matchId}/processing`} className="px-4 py-2 rounded-lg border border-slate-700 text-slate-200 text-xs font-medium">
               Go to CV Processing
             </Link>
             <Link to={`/matches/${matchId}/roster`} className="px-4 py-2 rounded-lg border border-slate-700 text-slate-200 text-xs font-medium">
@@ -341,60 +532,132 @@ export const HumanReviewPage: React.FC = () => {
           {/* Left Queue */}
           <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-4 space-y-3">
             <div className="flex items-center justify-between gap-2">
-              <h2 className="text-sm font-semibold text-white">Tracklets ({filteredTracklets.length})</h2>
+              <div>
+                <h2 className="text-sm font-semibold text-white">Tracklets ({totalTracklets})</h2>
+                {totalTracklets > 0 && (
+                  <p className="text-[11px] text-slate-400 tabular-nums">
+                    Showing {pagination.startRecord}–{pagination.endRecord} of {pagination.total}
+                  </p>
+                )}
+              </div>
               <select
                 value={stateFilter}
-                onChange={(e) => setStateFilter(e.target.value)}
+                onChange={(e) => {
+                  setOffset(0)
+                  setStateFilter(e.target.value)
+                }}
                 className="px-2 py-1 bg-slate-950 border border-slate-800 rounded text-[11px] text-slate-200"
               >
-                {STATE_FILTER_OPTIONS.map((opt) => (
+                {LIFECYCLE_STATE_OPTIONS.map((opt) => (
                   <option key={opt.value} value={opt.value}>{opt.label}</option>
                 ))}
               </select>
             </div>
 
             <div className="space-y-2 max-h-[600px] overflow-y-auto pr-1">
-              {filteredTracklets.map((t) => {
-                const state = t.lifecycle_state || t.human_review_status
-                return (
-                  <button
-                    key={t.track_id}
-                    type="button"
-                    onClick={() => {
-                      setSelectedTrackId(t.track_id)
-                      setError(null)
-                    }}
-                    className={cn(
-                      'w-full text-left p-3 rounded-lg border transition-colors space-y-1',
-                      selectedTrackId === t.track_id
-                        ? 'bg-emerald-500/10 border-emerald-500/40'
-                        : 'bg-slate-950/60 border-slate-800 hover:border-slate-700'
-                    )}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-sm font-semibold text-white tabular-nums">
-                        {t.tracklet_id || `Track #${t.track_id}`}
-                      </span>
-                      <StatusBadge status={state} />
-                    </div>
-                    <div className="text-xs text-slate-400 tabular-nums">
-                      Track #{t.track_id} • Frames {t.start_frame}–{t.end_frame} ({t.duration_seconds.toFixed(1)}s)
-                    </div>
-                    <div className="text-xs truncate">
-                      {t.confirmed_player_name ? (
-                        <span className="text-emerald-300 font-medium">Verified: {t.confirmed_player_name}</span>
-                      ) : t.candidates[0] ? (
-                        <span className="text-sky-300">
-                          Top Proposal: {t.candidates[0].name} (sim {t.candidates[0].similarity_score?.toFixed(3) ?? 'n/a'})
-                        </span>
-                      ) : (
-                        <span className="text-slate-400">{t.embedding_quality || 'No candidate proposed'}</span>
+              {filteredTracklets.length === 0 ? (
+                <div className="bg-slate-950/60 border border-slate-800 rounded-lg p-5 text-center space-y-2">
+                  <p className="text-xs text-slate-300">No tracklets match the selected lifecycle filter.</p>
+                  {stateFilter !== 'all' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOffset(0)
+                        setStateFilter('all')
+                      }}
+                      className="px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 font-medium"
+                    >
+                      Show All Tracklets
+                    </button>
+                  )}
+                </div>
+              ) : (
+                filteredTracklets.map((t) => {
+                  const state = t.lifecycle_state || t.human_review_status
+                  return (
+                    <button
+                      key={t.track_id}
+                      type="button"
+                      onClick={() => {
+                        setSelectedTrackId(t.track_id)
+                        setError(null)
+                      }}
+                      className={cn(
+                        'w-full text-left p-3 rounded-lg border transition-colors space-y-1',
+                        selectedTrackId === t.track_id
+                          ? 'bg-emerald-500/10 border-emerald-500/40'
+                          : 'bg-slate-950/60 border-slate-800 hover:border-slate-700'
                       )}
-                    </div>
-                  </button>
-                )
-              })}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-semibold text-white tabular-nums">
+                          {t.tracklet_id || `Track #${t.track_id}`}
+                        </span>
+                        <StatusBadge status={state} />
+                      </div>
+                      <div className="text-xs text-slate-400 tabular-nums">
+                        Track #{t.track_id} • Frames {t.start_frame}–{t.end_frame} ({t.duration_seconds.toFixed(1)}s)
+                      </div>
+                      <div className="text-xs truncate">
+                        {t.confirmed_player_name ? (
+                          <span className="text-emerald-300 font-medium">Verified: {t.confirmed_player_name}</span>
+                        ) : t.candidates[0] ? (
+                          <span className="text-sky-300">
+                            Top Proposal: {t.candidates[0].name} (sim {t.candidates[0].similarity_score?.toFixed(3) ?? 'n/a'})
+                          </span>
+                        ) : (
+                          <span className="text-slate-400">{t.embedding_quality || 'No candidate proposed'}</span>
+                        )}
+                      </div>
+                    </button>
+                  )
+                })
+              )}
             </div>
+
+            {pagination.totalPages > 1 && (
+              <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-800 text-[11px] text-slate-300">
+                <span className="tabular-nums">
+                  Page {pagination.currentPage} / {pagination.totalPages}
+                </span>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    disabled={!pagination.hasPrev}
+                    onClick={() => setOffset(0)}
+                    className="px-2 py-1 rounded border border-slate-800 bg-slate-950 hover:border-slate-700 disabled:opacity-40"
+                  >
+                    First
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!pagination.hasPrev}
+                    onClick={() => setOffset(pagination.prevOffset)}
+                    className="px-2 py-1 rounded border border-slate-800 bg-slate-950 hover:border-slate-700 disabled:opacity-40 inline-flex items-center gap-0.5"
+                  >
+                    <ChevronLeft className="w-3 h-3" />
+                    Prev
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!pagination.hasNext}
+                    onClick={() => setOffset(pagination.nextOffset)}
+                    className="px-2 py-1 rounded border border-slate-800 bg-slate-950 hover:border-slate-700 disabled:opacity-40 inline-flex items-center gap-0.5"
+                  >
+                    Next
+                    <ChevronRight className="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!pagination.hasNext}
+                    onClick={() => setOffset(pagination.lastPageOffset)}
+                    className="px-2 py-1 rounded border border-slate-800 bg-slate-950 hover:border-slate-700 disabled:opacity-40"
+                  >
+                    Last
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Right Evidence & Decision Workspace */}
@@ -459,6 +722,7 @@ export const HumanReviewPage: React.FC = () => {
                             <img
                               src={crp.url}
                               alt={`${crp.slot} frame ${crp.frame_id}`}
+                              loading="lazy"
                               className="w-full h-32 object-contain bg-slate-900 rounded"
                             />
                           ) : (

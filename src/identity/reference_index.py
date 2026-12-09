@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import threading
 import uuid
@@ -14,6 +15,9 @@ import numpy as np
 from src import config as cv_cfg
 from src.exp_det_track.stage_2b_embed import _extract_parts_and_visibility, _load_prtreid_model, _preprocess_crop
 from src.pipeline.model_registry import compute_sha256, resolve_verified_reid
+from src.pipeline.feature_space import swin6_preprocessing
+from src.pipeline.image_artifacts import atomic_write
+from .evidence_provenance import artifact_hash
 from src.storage.local_store import (
     LocalStorageService,
     StorageValidationError,
@@ -212,6 +216,7 @@ def build_reference_embedding_index(
     records_out: List[Dict[str, Any]] = []
     valid_count = 0
     invalidated_count = 0
+    preprocessing = swin6_preprocessing(cv_cfg.REID_INPUT_H, cv_cfg.REID_INPUT_W, cv_cfg.REID_RESIZE_ASPECT_PRESERVE)
 
     for ref in refs:
         aid = ref["image_id"]
@@ -251,6 +256,8 @@ def build_reference_embedding_index(
             and prev.get("team_id") == (linked_player.team_id if linked_player else None)
             and (not expected_ckpt or prev.get("checkpoint_sha256") == expected_ckpt)
             and npz_path.is_file()
+            and prev.get("preprocessing") == preprocessing
+            and prev.get("feature_sha256") == artifact_hash(npz_path)
         ):
             cache_usable = True
         elif prev and prev.get("embed_valid") and npz_path.is_file():
@@ -282,12 +289,7 @@ def build_reference_embedding_index(
             "image_metrics": img_metrics,
             "model_backend": None,
             "checkpoint_sha256": expected_ckpt,
-            "preprocessing": {
-                "input_h": int(cv_cfg.REID_INPUT_H),
-                "input_w": int(cv_cfg.REID_INPUT_W),
-                "aspect_preserve": bool(cv_cfg.REID_RESIZE_ASPECT_PRESERVE),
-                "imagenet_normalized": True,
-            },
+            "preprocessing": preprocessing,
             "num_parts": 0,
             "embedding_dim": 0,
             "part_visibility": None,
@@ -334,7 +336,9 @@ def build_reference_embedding_index(
             if not np.all(np.isfinite(emb)) or np.any(np.linalg.norm(emb, axis=1) < 1e-6):
                 raise ValueError("extracted_zero_or_nonfinite_descriptor")
 
-            np.savez_compressed(npz_path, embedding=emb, part_visibility=vis)
+            buffer = io.BytesIO()
+            np.savez_compressed(buffer, embedding=emb, part_visibility=vis)
+            atomic_write(npz_path, buffer.getvalue())
             base_rec.update(
                 {
                     "model_backend": backend,
@@ -345,6 +349,7 @@ def build_reference_embedding_index(
                     "embed_valid": True,
                     "skip_reason": None,
                     "feature_relative_path": f"reference_index/player_features/{aid}.npz",
+                    "feature_sha256": artifact_hash(npz_path),
                 }
             )
             valid_count += 1
@@ -365,7 +370,7 @@ def build_reference_embedding_index(
         "invalidated_stale_count": invalidated_count,
         "records": records_out,
     }
-    manifest_path.write_text(json.dumps(manifest_out, indent=2), encoding="utf-8")
+    atomic_write(manifest_path, json.dumps(manifest_out, indent=2).encode())
     return manifest_out
 
 

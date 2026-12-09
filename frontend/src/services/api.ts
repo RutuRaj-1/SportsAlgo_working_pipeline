@@ -1,9 +1,13 @@
 // frontend/src/services/api.ts
 import type {
+  AnnotatedVideoInfo,
   AnalysisSummary,
+  CanonicalPlayerDetailResponse,
+  CanonicalPlayerMappingResponse,
   DashboardStats,
   HumanReviewSubmitPayload,
   IdentityReviewRecord,
+  IdentityWorkspaceSummary,
   Match,
   PipelineDefinition,
   ProcessingJob,
@@ -21,19 +25,32 @@ import type {
   TeamRecord,
   ReviewAuditEvent,
   MatchPlayerAnalytics,
+  IdentityMemorySummary,
+  ReconciliationRunRequest,
+  ReconciliationRunResponse,
+  ReconciliationStatusResponse,
+  ReconciliationCandidatesResponse,
+  ReconciliationCandidateDetailResponse,
+  EvidenceSamplesResponse,
+  EvidenceContactSheetsResponse,
+  ContextSnapshotsResponse,
 } from '@/types'
 
-const BASE_URL = import.meta.env.VITE_API_URL || '/api'
+const BASE_URL = import.meta.env?.VITE_API_URL || '/api'
 
 export class ApiError extends Error {
   status: number
   detail: string
+  url?: string
+  endpoint?: string
 
-  constructor(status: number, detail: string) {
+  constructor(status: number, detail: string, url?: string, endpoint?: string) {
     super(detail)
     this.name = 'ApiError'
     this.status = status
     this.detail = detail
+    this.url = url
+    this.endpoint = endpoint
   }
 }
 
@@ -62,7 +79,12 @@ async function request<T>(endpoint: string, options?: RequestInit): Promise<T> {
     } catch {
       // ignore non-json error bodies
     }
-    throw new ApiError(response.status, errorDetail || `Request failed with status ${response.status}`)
+    throw new ApiError(
+      response.status,
+      errorDetail || `Request failed with status ${response.status}`,
+      url,
+      endpoint
+    )
   }
 
   return response.json()
@@ -101,6 +123,7 @@ const PARAMETER_UI_META: Record<
   aflink_gap: { name: 'AFLink Max Frame Gap', min: 10, max: 120, step: 5 },
   gsi_tau: { name: 'GSI Smoothing Tau (frames)', min: 2, max: 30, step: 1 },
   smoothing_method: { name: 'Smoothing Method', options: ['gsi'] },
+  render_annotated_video: { name: 'Auto-Render Annotated Overlay MP4' },
   max_age: { name: 'Tracklet Max Age (frames)', min: 5, max: 120, step: 5 },
   min_det_score: { name: 'Face Detection Threshold', min: 0.1, max: 0.95, step: 0.05 },
   min_face_size: { name: 'Minimum Face Size (px)', min: 20, max: 200, step: 10 },
@@ -395,9 +418,10 @@ export async function deleteReferenceImage(imageId: string): Promise<{ ok: boole
 // 6. Analysis Workspace & Tracklets
 // ---------------------------------------------------------------------------
 
-export async function fetchAnalysisSummary(matchId: string): Promise<AnalysisSummary | null> {
+export async function fetchAnalysisSummary(matchId: string, jobId?: string | null): Promise<AnalysisSummary | null> {
   try {
-    return await request<AnalysisSummary>(`/matches/${matchId}/analysis`)
+    const qs = jobId ? `?job_id=${encodeURIComponent(jobId)}` : ''
+    return await request<AnalysisSummary>(`/matches/${matchId}/analysis${qs}`)
   } catch (err) {
     if (err instanceof ApiError && err.status === 404) {
       return null
@@ -451,11 +475,26 @@ function normalizeTracklet(t: any, matchId: string): Tracklet {
 
 export async function fetchTracklets(
   matchId: string,
-  filters?: { review_status?: string; team?: string; job_id?: string }
+  filters?: {
+    lifecycle_state?: string
+    review_status?: string
+    assigned_status?: 'all' | 'assigned' | 'unassigned' | string
+    team?: string
+    job_id?: string
+    limit?: number
+    offset?: number
+  }
 ): Promise<{
   tracklets: Tracklet[]
   total: number
-  initialized?: boolean
+  limit: number
+  offset: number
+  initialized: boolean
+  lineage_available?: boolean
+  identity_manifest_available?: boolean
+  evidence_available?: boolean
+  evidence_status?: string
+  evidence_error?: string | null
   job_id?: string | null
   staleness?: { exists: boolean; is_stale: boolean; stale_reasons: string[] }
   audit_history?: ReviewAuditEvent[]
@@ -464,11 +503,23 @@ export async function fetchTracklets(
   if (filters?.job_id) {
     params.append('job_id', filters.job_id)
   }
-  if (filters?.review_status && filters.review_status !== 'All' && filters.review_status !== 'ALL') {
+  if (filters?.lifecycle_state && filters.lifecycle_state !== 'all' && filters.lifecycle_state !== 'All' && filters.lifecycle_state !== 'ALL') {
+    params.append('lifecycle_state', filters.lifecycle_state)
+  }
+  if (filters?.review_status && filters.review_status !== 'all' && filters.review_status !== 'All' && filters.review_status !== 'ALL') {
     params.append('review_status', filters.review_status)
   }
-  if (filters?.team && filters.team !== 'All' && filters.team !== 'ALL') {
+  if (filters?.assigned_status && filters.assigned_status !== 'all' && filters.assigned_status !== 'All' && filters.assigned_status !== 'ALL') {
+    params.append('assigned_status', filters.assigned_status)
+  }
+  if (filters?.team && filters.team !== 'all' && filters.team !== 'All' && filters.team !== 'ALL') {
     params.append('team', filters.team)
+  }
+  if (typeof filters?.limit === 'number') {
+    params.append('limit', String(filters.limit))
+  }
+  if (typeof filters?.offset === 'number') {
+    params.append('offset', String(filters.offset))
   }
 
   const qs = params.toString() ? `?${params.toString()}` : ''
@@ -478,7 +529,16 @@ export async function fetchTracklets(
   return {
     tracklets,
     total: typeof data?.total === 'number' ? data.total : tracklets.length,
+    limit: typeof data?.limit === 'number' ? data.limit : (filters?.limit ?? 50),
+    offset: typeof data?.offset === 'number' ? data.offset : (filters?.offset ?? 0),
     initialized: Boolean(data?.initialized),
+    lineage_available: Boolean(data?.lineage_available),
+    identity_manifest_available:
+      typeof data?.identity_manifest_available === 'boolean' ? data.identity_manifest_available : undefined,
+    evidence_available:
+      typeof data?.evidence_available === 'boolean' ? data.evidence_available : undefined,
+    evidence_status: typeof data?.evidence_status === 'string' ? data.evidence_status : undefined,
+    evidence_error: typeof data?.evidence_error === 'string' ? data.evidence_error : null,
     job_id: data?.job_id ?? null,
     staleness: data?.staleness,
     audit_history: Array.isArray(data?.audit_history) ? data.audit_history : [],
@@ -488,6 +548,248 @@ export async function fetchTracklets(
 // ---------------------------------------------------------------------------
 // 7. Human Identity Review
 // ---------------------------------------------------------------------------
+
+export async function fetchReconciliationRuns(
+  matchId: string,
+  jobId: string
+): Promise<{ match_id: string; job_id: string; runs: ReconciliationStatusResponse[] }> {
+  return request<{ match_id: string; job_id: string; runs: ReconciliationStatusResponse[] }>(
+    `/matches/${matchId}/jobs/${jobId}/identity/reconciliation/runs`
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Prompt 07: Blind Ground-Truth Annotation & Quantitative Evaluation API
+// ---------------------------------------------------------------------------
+
+export async function createGroundTruthDataset(
+  matchId: string,
+  jobId: string,
+  payload: {
+    annotator_id: string
+    dataset_split?: string
+    double_annotation_enabled?: boolean
+    notes?: string
+  }
+) {
+  return request<import('../types').GroundTruthDatasetManifest>(
+    `/matches/${matchId}/jobs/${jobId}/ground-truth/datasets`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  )
+}
+
+export async function fetchGroundTruthDatasets(matchId: string, jobId?: string) {
+  const qs = jobId ? `?job_id=${encodeURIComponent(jobId)}` : ''
+  return request<{
+    match_id: string
+    job_id?: string | null
+    datasets: import('../types').GroundTruthDatasetManifest[]
+  }>(`/matches/${matchId}/ground-truth/datasets${qs}`)
+}
+
+export async function fetchGroundTruthDataset(matchId: string, datasetId: string) {
+  return request<
+    import('../types').GroundTruthDatasetManifest & {
+      identities: import('../types').GroundTruthIdentity[]
+      annotations: Array<Record<string, any>>
+    }
+  >(`/matches/${matchId}/ground-truth/datasets/${datasetId}`)
+}
+
+export async function createGroundTruthIdentity(
+  matchId: string,
+  datasetId: string,
+  payload: {
+    annotator_id: string
+    gt_identity_key?: string
+    roster_player_id?: string
+    display_label?: string
+    jersey_number?: string
+    team_id?: string
+    supporting_reference_info?: string
+    annotation_notes?: string
+  }
+) {
+  return request<import('../types').GroundTruthIdentity>(
+    `/matches/${matchId}/ground-truth/datasets/${datasetId}/identities`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  )
+}
+
+export async function fetchGroundTruthTracklets(
+  matchId: string,
+  datasetId: string,
+  params?: {
+    annotation_status?: string
+    gt_identity_key?: string
+    adjudication_status?: string
+    tracklet_id?: string
+    limit?: number
+    offset?: number
+  }
+) {
+  const search = new URLSearchParams()
+  if (params?.annotation_status && params.annotation_status !== 'all') {
+    search.set('annotation_status', params.annotation_status)
+  }
+  if (params?.gt_identity_key && params.gt_identity_key !== 'all') {
+    search.set('gt_identity_key', params.gt_identity_key)
+  }
+  if (params?.adjudication_status && params.adjudication_status !== 'all') {
+    search.set('adjudication_status', params.adjudication_status)
+  }
+  if (params?.tracklet_id) {
+    search.set('tracklet_id', params.tracklet_id)
+  }
+  if (typeof params?.limit === 'number') search.set('limit', String(params.limit))
+  if (typeof params?.offset === 'number') search.set('offset', String(params.offset))
+  const qs = search.toString() ? `?${search.toString()}` : ''
+  return request<import('../types').GroundTruthTrackletsResponse>(
+    `/matches/${matchId}/ground-truth/datasets/${datasetId}/tracklets${qs}`
+  )
+}
+
+export async function fetchGroundTruthTrackletDetail(
+  matchId: string,
+  datasetId: string,
+  trackletId: string
+) {
+  return request<import('../types').GroundTruthTrackletDetailResponse>(
+    `/matches/${matchId}/ground-truth/datasets/${datasetId}/tracklets/${encodeURIComponent(trackletId)}`
+  )
+}
+
+export async function annotateGroundTruthTracklet(
+  matchId: string,
+  datasetId: string,
+  trackletId: string,
+  payload: {
+    annotator_id: string
+    label_status: string
+    gt_identity_key?: string
+    roster_player_id?: string
+    annotation_confidence?: string
+    annotation_note?: string
+    condition_tags?: string[]
+    evidence_refs?: Array<Record<string, any>>
+    change_reason?: string
+    adjudicate?: boolean
+  }
+) {
+  return request<{
+    annotation: Record<string, any>
+    event: Record<string, any>
+    completeness: import('../types').GroundTruthCompletenessCounts
+  }>(`/matches/${matchId}/ground-truth/datasets/${datasetId}/tracklets/${encodeURIComponent(trackletId)}/annotate`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function fetchGroundTruthEvents(matchId: string, datasetId: string) {
+  return request<{ match_id: string; dataset_id: string; events: Array<Record<string, any>> }>(
+    `/matches/${matchId}/ground-truth/datasets/${datasetId}/events`
+  )
+}
+
+export async function freezeGroundTruthDataset(
+  matchId: string,
+  datasetId: string,
+  payload: { annotator_id: string; freeze_note?: string }
+) {
+  return request<import('../types').GroundTruthDatasetManifest>(
+    `/matches/${matchId}/ground-truth/datasets/${datasetId}/freeze`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  )
+}
+
+export async function createGroundTruthRevision(
+  matchId: string,
+  datasetId: string,
+  payload: { annotator_id: string; reason?: string }
+) {
+  return request<import('../types').GroundTruthDatasetManifest>(
+    `/matches/${matchId}/ground-truth/datasets/${datasetId}/new-revision`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  )
+}
+
+export async function runReIDEvaluation(
+  matchId: string,
+  payload: {
+    dataset_id: string
+    reconciliation_run_id: string
+    job_id?: string
+    force_rebuild?: boolean
+    notes?: string
+  }
+) {
+  return request<import('../types').ReIDEvaluationDetailResponse>(
+    `/matches/${matchId}/evaluation/runs`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  )
+}
+
+export async function fetchReIDEvaluations(matchId: string, jobId?: string) {
+  const qs = jobId ? `?job_id=${encodeURIComponent(jobId)}` : ''
+  return request<{
+    match_id: string
+    job_id?: string | null
+    runs: import('../types').ReIDEvaluationManifest[]
+  }>(`/matches/${matchId}/evaluation/runs${qs}`)
+}
+
+export async function fetchReIDEvaluation(matchId: string, evalRunId: string) {
+  return request<import('../types').ReIDEvaluationDetailResponse>(
+    `/matches/${matchId}/evaluation/runs/${evalRunId}`
+  )
+}
+
+export async function fetchReIDEvaluationQueries(
+  matchId: string,
+  evalRunId: string,
+  params?: {
+    gap_bucket?: string
+    verdict?: string
+    tracklet_id?: string
+    limit?: number
+    offset?: number
+  }
+) {
+  const search = new URLSearchParams()
+  if (params?.gap_bucket && params.gap_bucket !== 'all') search.set('gap_bucket', params.gap_bucket)
+  if (params?.verdict && params.verdict !== 'all') search.set('verdict', params.verdict)
+  if (params?.tracklet_id) search.set('tracklet_id', params.tracklet_id)
+  if (typeof params?.limit === 'number') search.set('limit', String(params.limit))
+  if (typeof params?.offset === 'number') search.set('offset', String(params.offset))
+  const qs = search.toString() ? `?${search.toString()}` : ''
+  return request<import('../types').ReIDEvaluationQueriesResponse>(
+    `/matches/${matchId}/evaluation/runs/${evalRunId}/queries${qs}`
+  )
+}
+
+export function getReIDEvaluationExportUrl(
+  matchId: string,
+  evalRunId: string,
+  format: 'json' | 'csv' | 'markdown'
+): string {
+  return `${BASE_URL}/matches/${matchId}/evaluation/runs/${evalRunId}/export?format=${format}`
+}
 
 export async function fetchMatchReviews(matchId: string): Promise<IdentityReviewRecord[]> {
   const data = await request<any>(`/matches/${matchId}/reviews`)
@@ -500,9 +802,13 @@ export async function submitIdentityReview(
 ): Promise<{
   ok: boolean
   review_id: string
+  job_id?: string
   track_id: number
+  tracklet_id?: string
   action: string
+  lifecycle_state?: string
   assigned_player?: string | null
+  identity_memory?: IdentityMemorySummary
   message: string
 }> {
   return request(`/matches/${matchId}/reviews`, {
@@ -510,11 +816,14 @@ export async function submitIdentityReview(
     body: JSON.stringify({
       track_id: payload.track_id,
       action: payload.action,
+      job_id: payload.job_id,
       candidate_id: payload.candidate_id,
+      assigned_player_id: payload.assigned_player_id,
       assigned_player_name: payload.assigned_player_name,
       confidence: payload.confidence ?? 1.0,
       notes: payload.notes,
       reviewer: payload.reviewer || 'Analyst',
+      acknowledge_overlap: Boolean(payload.acknowledge_overlap),
     }),
   })
 }
@@ -653,12 +962,183 @@ export async function archivePlayer(matchId: string, playerId: string) {
 
 export async function generateMatchIdentity(
   matchId: string,
-  payload?: { job_id?: string; extract_crops?: boolean; max_crops_per_track?: number }
+  payload?: {
+    job_id?: string
+    extract_crops?: boolean
+    max_crops_per_track?: number
+    min_appearance_similarity?: number
+  }
 ): Promise<any> {
   return request(`/matches/${matchId}/identity/generate`, {
     method: 'POST',
     body: JSON.stringify(payload || {}),
   })
+}
+
+export async function fetchJobLineage(matchId: string, jobId: string): Promise<any> {
+  return request<any>(`/matches/${matchId}/jobs/${jobId}/lineage`)
+}
+
+export async function fetchCanonicalPlayerMapping(
+  matchId: string,
+  jobId?: string | null
+): Promise<CanonicalPlayerMappingResponse> {
+  const qs = jobId ? `?job_id=${encodeURIComponent(jobId)}` : ''
+  return request<CanonicalPlayerMappingResponse>(`/matches/${matchId}/canonical-players${qs}`)
+}
+
+export async function fetchIdentitySummary(
+  matchId: string,
+  jobId?: string | null
+): Promise<IdentityWorkspaceSummary> {
+  const qs = jobId ? `?job_id=${encodeURIComponent(jobId)}` : ''
+  return request<IdentityWorkspaceSummary>(`/matches/${matchId}/identity/summary${qs}`)
+}
+
+export async function fetchCanonicalPlayerDetail(
+  matchId: string,
+  jobId: string,
+  playerId: string
+): Promise<CanonicalPlayerDetailResponse> {
+  return request<CanonicalPlayerDetailResponse>(
+    `/matches/${matchId}/jobs/${encodeURIComponent(jobId)}/identity/player/${encodeURIComponent(playerId)}`
+  )
+}
+
+export async function generateJobAnnotatedVideo(
+  matchId: string,
+  jobId: string,
+  payload?: { force?: boolean; scale?: number }
+): Promise<{
+  ok: boolean
+  generated: boolean
+  match_id: string
+  job_id: string
+  message: string
+  annotated_video: AnnotatedVideoInfo
+}> {
+  return request(`/matches/${matchId}/jobs/${jobId}/annotated-video`, {
+    method: 'POST',
+    body: JSON.stringify(payload || {}),
+  })
+}
+
+export async function fetchIdentityMemorySummary(matchId: string): Promise<IdentityMemorySummary> {
+  return request<IdentityMemorySummary>(`/matches/${matchId}/identity-memory`)
+}
+
+export async function fetchPlayerIdentityMemorySummary(
+  matchId: string,
+  playerId: string
+): Promise<Record<string, any>> {
+  return request<Record<string, any>>(`/matches/${matchId}/identity-memory/players/${playerId}`)
+}
+
+export async function runJobReconciliation(
+  matchId: string,
+  jobId: string,
+  payload: ReconciliationRunRequest
+): Promise<ReconciliationRunResponse> {
+  return request<ReconciliationRunResponse>(`/matches/${matchId}/jobs/${jobId}/identity/reconciliation`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function fetchReconciliationStatus(
+  matchId: string,
+  jobId: string,
+  runId?: string
+): Promise<ReconciliationStatusResponse> {
+  const qs = runId ? `?run_id=${encodeURIComponent(runId)}` : ''
+  return request<ReconciliationStatusResponse>(
+    `/matches/${matchId}/jobs/${jobId}/identity/reconciliation/status${qs}`
+  )
+}
+
+export async function fetchReconciliationCandidates(
+  matchId: string,
+  jobId: string,
+  params?: {
+    run_id?: string
+    tracklet_id?: string
+    candidate_type?: string
+    review_status?: string
+    eligible_only?: boolean
+    has_conflict?: boolean
+    limit?: number
+    offset?: number
+  }
+): Promise<ReconciliationCandidatesResponse> {
+  const search = new URLSearchParams()
+  if (params?.run_id) search.set('run_id', params.run_id)
+  if (params?.tracklet_id) search.set('tracklet_id', params.tracklet_id)
+  if (params?.candidate_type && params.candidate_type !== 'all') {
+    search.set('candidate_type', params.candidate_type)
+  }
+  if (params?.review_status && params.review_status !== 'all') {
+    search.set('review_status', params.review_status)
+  }
+  if (typeof params?.eligible_only === 'boolean') {
+    search.set('eligible_only', String(params.eligible_only))
+  }
+  if (typeof params?.has_conflict === 'boolean') {
+    search.set('has_conflict', String(params.has_conflict))
+  }
+  if (typeof params?.limit === 'number') search.set('limit', String(params.limit))
+  if (typeof params?.offset === 'number') search.set('offset', String(params.offset))
+  const qs = search.toString() ? `?${search.toString()}` : ''
+  return request<ReconciliationCandidatesResponse>(
+    `/matches/${matchId}/jobs/${jobId}/identity/reconciliation/candidates${qs}`
+  )
+}
+
+export async function fetchReconciliationCandidateDetail(
+  matchId: string,
+  jobId: string,
+  candidateId: string,
+  runId?: string
+): Promise<ReconciliationCandidateDetailResponse> {
+  const qs = runId ? `?run_id=${encodeURIComponent(runId)}` : ''
+  return request<ReconciliationCandidateDetailResponse>(
+    `/matches/${matchId}/jobs/${jobId}/identity/reconciliation/candidates/${encodeURIComponent(candidateId)}${qs}`
+  )
+}
+
+export async function fetchEvidenceSamples(
+  matchId: string,
+  jobId: string,
+  params?: { tracklet_id?: string; offset?: number; limit?: number }
+): Promise<EvidenceSamplesResponse> {
+  const search = new URLSearchParams()
+  if (params?.tracklet_id) search.set('tracklet_id', params.tracklet_id)
+  if (typeof params?.offset === 'number') search.set('offset', String(params.offset))
+  if (typeof params?.limit === 'number') search.set('limit', String(params.limit))
+  const qs = search.toString() ? `?${search.toString()}` : ''
+  return request<EvidenceSamplesResponse>(
+    `/matches/${matchId}/jobs/${jobId}/identity/evidence-samples${qs}`
+  )
+}
+
+export async function fetchEvidenceContactSheets(
+  matchId: string,
+  jobId: string,
+  params?: { offset?: number; limit?: number }
+): Promise<EvidenceContactSheetsResponse> {
+  const search = new URLSearchParams()
+  if (typeof params?.offset === 'number') search.set('offset', String(params.offset))
+  if (typeof params?.limit === 'number') search.set('limit', String(params.limit))
+  const qs = search.toString() ? `?${search.toString()}` : ''
+  return request<EvidenceContactSheetsResponse>(
+    `/matches/${matchId}/jobs/${jobId}/identity/evidence-contact-sheets${qs}`
+  )
+}
+
+export async function fetchContextSnapshots(
+  matchId: string,
+  jobId: string
+): Promise<ContextSnapshotsResponse> {
+  return request<ContextSnapshotsResponse>(`/matches/${matchId}/jobs/${jobId}/context-snapshots`)
 }
 
 export async function fetchReviewHistory(matchId: string, jobId?: string): Promise<ReviewAuditEvent[]> {
@@ -721,4 +1201,6 @@ export const api = {
   submitIdentityReview,
   fetchVerifiedReferences,
   getVerifiedReferences: fetchVerifiedReferences,
+  generateJobAnnotatedVideo,
+  fetchCanonicalPlayerMapping,
 }

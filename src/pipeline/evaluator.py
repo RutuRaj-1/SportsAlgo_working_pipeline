@@ -12,6 +12,12 @@ import numpy as np
 import pandas as pd
 
 from src.exp_det_track.utils import STAGE_SCHEMAS
+from src.exp_det_track.postprocess.lineage import (
+    STAGE_5_LINEAGE_FILENAME,
+    STAGE_6_LINEAGE_FILENAME,
+    check_duplicate_track_frames,
+    load_job_lineage,
+)
 from .model_registry import compute_sha256
 
 EXPECTED_STAGE_FILES: List[Tuple[str, str]] = [
@@ -64,6 +70,9 @@ def _compute_track_metrics(
             "gap_events": 0,
             "gap_frames_total": 0,
             "duplicate_overlap_pairs": 0,
+            "duplicate_track_frame_groups": 0,
+            "duplicate_track_frame_excess_rows": 0,
+            "unique_track_frame_valid": True,
         }
 
     lengths = df.groupby("track_id")["frame_id"].count()
@@ -107,6 +116,8 @@ def _compute_track_metrics(
                 if union > 0.0 and (inter / union) >= overlap_iou_thresh:
                     dup_pairs += 1
 
+    tf_diag = check_duplicate_track_frames(df)
+
     res: Dict[str, Any] = {
         "row_count": int(len(df)),
         "unique_track_count": n_tracks,
@@ -124,6 +135,9 @@ def _compute_track_metrics(
         "gap_events": gap_events,
         "gap_frames_total": gap_frames_total,
         "duplicate_overlap_pairs": dup_pairs,
+        "duplicate_track_frame_groups": int(tf_diag["duplicate_track_frame_groups"]),
+        "duplicate_track_frame_excess_rows": int(tf_diag["duplicate_track_frame_excess_rows"]),
+        "unique_track_frame_valid": bool(tf_diag["unique_track_frame_valid"]),
     }
     if fps_hint and fps_hint > 0:
         res["mean_track_duration_sec"] = round(float(span_len.mean()) / fps_hint, 3)
@@ -177,6 +191,7 @@ def _compute_reid_metrics(df_2b: Optional[pd.DataFrame], df_s9: Optional[pd.Data
         skip_reasons = {k: int(v) for k, v in raw_vc.items()}
 
     mean_vis_parts: Optional[float] = None
+    zero_visibility_rows: int = 0
     if "part_visibility" in df_2b.columns and valid_count > 0:
         try:
             vis_vals = []
@@ -184,7 +199,10 @@ def _compute_reid_metrics(df_2b: Optional[pd.DataFrame], df_s9: Optional[pd.Data
                 if v is not None:
                     arr = np.asarray(v, dtype=np.float32)
                     if arr.size > 0:
-                        vis_vals.append(float(np.sum(arr > 0.0)))
+                        pos = float(np.sum(arr > 0.0))
+                        vis_vals.append(pos)
+                        if pos == 0.0:
+                            zero_visibility_rows += 1
             if vis_vals:
                 mean_vis_parts = round(float(np.mean(vis_vals)), 2)
         except Exception:
@@ -220,6 +238,8 @@ def _compute_reid_metrics(df_2b: Optional[pd.DataFrame], df_s9: Optional[pd.Data
         "coverage_pct": round((valid_count / total) * 100.0, 2) if total else 0.0,
         "skip_reason_counts": skip_reasons,
         "mean_visible_parts_on_valid": mean_vis_parts,
+        "zero_visibility_rows": zero_visibility_rows,
+        "part_visibility_all_zero_warning": bool(valid_count > 0 and zero_visibility_rows == valid_count),
         "appearance_starved_final_tracks": starved_tracks,
         "final_track_count_checked": total_final_tracks,
     }
@@ -275,14 +295,36 @@ def evaluate_tracking_outputs(
             }
         )
 
+    for rel_lin, stg_name in ((STAGE_5_LINEAGE_FILENAME, "stage_5"), (STAGE_6_LINEAGE_FILENAME, "stage_6")):
+        lp = output_dir / rel_lin
+        if lp.is_file():
+            artifacts.append(
+                {
+                    "artifact_type": "lineage_json",
+                    "stage": stg_name,
+                    "relative_path": rel_lin,
+                    "size_bytes": int(lp.stat().st_size),
+                    "sha256": compute_sha256(lp),
+                    "row_count": None,
+                    "columns": None,
+                    "schema_valid": True,
+                    "schema_error": None,
+                }
+            )
+
+    lineage_bundle = load_job_lineage(output_dir)
+    lineage_available = bool(lineage_bundle.get("lineage_available", False))
+
     for rel_extra in extra_artifact_rel_paths or []:
         ep = output_dir / rel_extra
         if ep.is_file():
+            norm_rel = rel_extra.replace("\\", "/")
+            is_overlay_video = norm_rel == "annotated_overlay.mp4"
             artifacts.append(
                 {
-                    "artifact_type": "support_artifact",
-                    "stage": "runtime",
-                    "relative_path": rel_extra.replace("\\", "/"),
+                    "artifact_type": "annotated_video" if is_overlay_video else "support_artifact",
+                    "stage": "render_overlay" if is_overlay_video else "runtime",
+                    "relative_path": norm_rel,
                     "size_bytes": int(ep.stat().st_size),
                     "sha256": compute_sha256(ep),
                     "row_count": None,
@@ -338,6 +380,11 @@ def evaluate_tracking_outputs(
             "final_gap_events": stage_track_metrics.get("stage_9", {}).get("gap_events"),
             "final_synthetic_backfill_pct": stage_track_metrics.get("stage_9", {}).get("synthetic_pct"),
             "final_duplicate_overlap_pairs": stage_track_metrics.get("stage_9", {}).get("duplicate_overlap_pairs"),
+            "stage_6_duplicate_track_frame_groups": stage_track_metrics.get("stage_6", {}).get("duplicate_track_frame_groups"),
+            "stage_6_duplicate_track_frame_excess_rows": stage_track_metrics.get("stage_6", {}).get("duplicate_track_frame_excess_rows"),
+            "final_duplicate_track_frame_groups": stage_track_metrics.get("stage_9", {}).get("duplicate_track_frame_groups"),
+            "final_duplicate_track_frame_excess_rows": stage_track_metrics.get("stage_9", {}).get("duplicate_track_frame_excess_rows"),
+            "lineage_available": lineage_available,
         },
         "execution": {
             "stage_timings_sec": {k: round(float(v), 3) for k, v in (stage_timings_sec or {}).items()},
@@ -373,6 +420,24 @@ def evaluate_tracking_outputs(
         }
     )
 
+    context_manifest = output_dir / "context_snapshots" / "manifest.json"
+    try:
+        if context_manifest.is_file():
+            artifacts.append({
+                "artifact_type": "context_snapshot_manifest",
+                "stage": "stage_1",
+                "relative_path": "context_snapshots/manifest.json",
+                "size_bytes": context_manifest.stat().st_size,
+                "sha256": compute_sha256(context_manifest),
+                "row_count": None,
+                "columns": None,
+                "schema_valid": True,
+                "schema_error": None,
+            })
+    except OSError:
+        # Snapshot generation is optional. The worker reports thumbnail write failures.
+        pass
+
     manifest: Dict[str, Any] = {
         "schema_version": "1.0.0",
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -381,6 +446,7 @@ def evaluate_tracking_outputs(
         "exp_id": exp_id,
         "pipeline_id": (effective_config or {}).get("pipeline_id"),
         "config_version": (effective_config or {}).get("config_version"),
+        "source_video_sha256": (effective_config or {}).get("source_video_sha256"),
         "detector_model_path": (effective_config or {}).get("detector_model_path"),
         "detector_sha256": (effective_config or {}).get("detector_sha256"),
         "reid_backend": (effective_config or {}).get("reid_backend"),

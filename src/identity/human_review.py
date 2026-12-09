@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 import uuid
 from enum import Enum
+from functools import wraps
 from pathlib import Path
+from threading import RLock
 from typing import Any, Dict, List, Optional
 
 from src.storage.local_store import (
@@ -17,8 +20,18 @@ from src.storage.local_store import (
     get_local_store,
 )
 from .roster_manager import RosterManager
+from src.pipeline.image_artifacts import atomic_write
 
 REVIEW_SCHEMA_VERSION = "1.0.0"
+REVIEW_MEMORY_LOCK = RLock()
+
+
+def _serialized_review(func):
+    @wraps(func)
+    def wrapped(*args, **kwargs):
+        with REVIEW_MEMORY_LOCK:
+            return func(*args, **kwargs)
+    return wrapped
 
 
 class IdentityDecisionState(str, Enum):
@@ -55,6 +68,7 @@ def list_review_audit_history(
     *,
     job_id: Optional[str] = None,
     track_id: Optional[int] = None,
+    append_order: bool = False,
     store: Optional[LocalStorageService] = None,
 ) -> List[Dict[str, Any]]:
     st = store or get_local_store()
@@ -72,7 +86,9 @@ def list_review_audit_history(
         if track_id is not None and int(rec.get("track_id", -1)) != int(track_id):
             continue
         events.append(rec)
-    events.sort(key=lambda r: r.get("timestamp") or "", reverse=True)
+    if not append_order:
+        events.reverse()
+        events.sort(key=lambda r: r.get("timestamp") or "", reverse=True)
     return events
 
 
@@ -106,6 +122,10 @@ def get_player_tracklet_associations(
         idx_data = json.loads(idx_path.read_text(encoding="utf-8"))
         trk_lookup = {t["tracklet_id"]: t for t in idx_data.get("tracklets", [])}
 
+    roster = RosterManager(st).get_roster(match_id)
+    teams_by_id = {t.team_id: t.team_name for t in roster.teams}
+    players_by_id = {p.player_id: p for p in roster.players}
+
     grouped: Dict[str, List[Dict[str, Any]]] = {}
     for trk_id, dec in sorted(by_trk.items()):
         if dec.get("lifecycle_state") not in {
@@ -117,21 +137,54 @@ def get_player_tracklet_associations(
         if not pid:
             continue
         t_meta = trk_lookup.get(trk_id, {})
+        emb_prov = t_meta.get("embedding_provenance") or {}
+        plr = players_by_id.get(pid)
+        team_id = plr.team_id if plr else dec.get("assigned_team_id")
+        action = str(dec.get("action") or "").strip().lower()
+        canonical_source = (
+            "HUMAN_CONFIRMED"
+            if action == "confirm"
+            else "HUMAN_REASSIGNED"
+            if action == "reassign"
+            else "MANUALLY_ASSIGNED"
+        )
+        warnings: List[str] = []
+        app_status = str(emb_prov.get("appearance_status") or "UNKNOWN")
+        if app_status not in {"STRONG", "UNKNOWN"}:
+            warnings.append(f"Appearance quality: {app_status}")
+        if emb_prov.get("visibility_mask_all_zero_warning"):
+            warnings.append("ALL_ZERO_UNAVAILABLE")
+
         grouped.setdefault(pid, []).append(
             {
                 "tracklet_id": trk_id,
                 "original_track_id": dec.get("track_id"),
                 "first_frame": t_meta.get("first_frame"),
                 "last_frame": t_meta.get("last_frame"),
+                "first_timestamp_s": t_meta.get("first_timestamp_s"),
+                "last_timestamp_s": t_meta.get("last_timestamp_s"),
+                "observed_duration_s": t_meta.get("observed_duration_s"),
+                "genuine_observation_count": int(t_meta.get("genuine_observation_count") or 0),
+                "appearance_status": app_status,
+                "evidence_warnings": warnings,
                 "lifecycle_state": dec.get("lifecycle_state"),
+                "action": action,
+                "canonical_source": canonical_source,
+                "assigned_player_id": pid,
+                "assigned_player_name": plr.player_name if plr else dec.get("assigned_player_name"),
+                "assigned_team_id": team_id,
+                "team_name": teams_by_id.get(team_id, team_id) if team_id else None,
                 "review_id": dec.get("review_id"),
                 "reviewer": dec.get("reviewer"),
                 "timestamp": dec.get("timestamp"),
             }
         )
+    for items in grouped.values():
+        items.sort(key=lambda it: (int(it.get("first_frame") or 0), int(it.get("original_track_id") or 0), str(it.get("tracklet_id") or "")))
     return grouped
 
 
+@_serialized_review
 def submit_identity_decision(
     match_id: str,
     *,
@@ -143,6 +196,7 @@ def submit_identity_decision(
     reviewer: str = "Analyst",
     notes: Optional[str] = None,
     acknowledge_overlap: bool = False,
+    idempotency_key: Optional[str] = None,
     store: Optional[LocalStorageService] = None,
 ) -> Dict[str, Any]:
     """
@@ -156,6 +210,14 @@ def submit_identity_decision(
     st = store or get_local_store()
     st.get_match(match_id)
     st.get_job(job_id, match_id=match_id)
+    if idempotency_key:
+        request = [job_id, track_id, action.strip().lower(), player_id, candidate_id, reviewer, notes, acknowledge_overlap]
+        for event in list_review_audit_history(match_id, store=st):
+            if event.get("idempotency_key") == idempotency_key:
+                if event.get("idempotency_request") != request:
+                    raise StorageConflictError("Review idempotency key was used for another request.")
+                from .player_memory import refresh_player_memory
+                return {**event, "identity_memory": refresh_player_memory(st, match_id, job_id, review_id=event["review_id"])}
 
     norm_action = action.strip().lower()
     if norm_action not in VALID_REVIEW_ACTIONS:
@@ -203,21 +265,42 @@ def submit_identity_decision(
             f"({prev_dec.get('assigned_player_name')}). Use action='reassign' to change an existing assignment."
         )
 
+    def _resolve_candidate(cid: str) -> Optional[Dict[str, Any]]:
+        local_match = next(
+            (c for c in cand_data.get("candidates", []) if c["candidate_id"] == cid),
+            None,
+        )
+        if local_match is not None:
+            return local_match
+        try:
+            from .reconciliation import ShadowReconciliationService
+
+            detail = ShadowReconciliationService(match_id, store=st).get_reconciliation_candidate_detail(job_id, cid)
+            rc = detail.get("candidate")
+            if rc and rc.get("source_tracklet_id") == trk_id:
+                return {
+                    **rc,
+                    "candidate_player_id": rc.get("target_player_id"),
+                    "candidate_player_name": rc.get("target_player_name"),
+                    "appearance_similarity_mean": rc.get("appearance_similarity", 0.0),
+                }
+        except (StorageNotFoundError, StorageConflictError, StorageValidationError):
+            return None
+        return None
+
     matched_cand: Optional[Dict[str, Any]] = None
     target_player = None
     overlap_conflicts: List[Dict[str, Any]] = []
+    rejected_player_id = None
 
     if norm_action in PLAYER_ASSIGNING_ACTIONS:
         # Resolve candidate if provided
         if candidate_id:
-            matched_cand = next(
-                (c for c in cand_data.get("candidates", []) if c["candidate_id"] == candidate_id),
-                None,
-            )
+            matched_cand = _resolve_candidate(candidate_id)
             if not matched_cand:
                 raise StorageNotFoundError(f"Candidate '{candidate_id}' not found for tracklet '{trk_id}'.")
 
-        resolved_player_id = player_id or (matched_cand["candidate_player_id"] if matched_cand else None)
+        resolved_player_id = player_id or (matched_cand.get("candidate_player_id") if matched_cand else None)
         if not resolved_player_id:
             raise StorageValidationError(
                 f"Action '{norm_action}' requires an existing roster player_id (or valid candidate_id)."
@@ -230,8 +313,8 @@ def submit_identity_decision(
                 f"Cannot assign archived player '{target_player.player_id}' ({target_player.player_name})."
             )
 
-        # Prevent rejected candidate from silently becoming confirmed via plain 'confirm'
-        if norm_action == "confirm":
+        # Prevent rejected candidate or cannot-link blocked player from silently becoming confirmed/assigned
+        if norm_action in {"confirm", "manual_assign"}:
             if candidate_id and candidate_id in rejected_cands:
                 raise StorageConflictError(
                     f"Candidate '{candidate_id}' was previously rejected for {trk_id}. "
@@ -281,17 +364,12 @@ def submit_identity_decision(
 
     if norm_action == "reject":
         if candidate_id:
-            matched_cand = next(
-                (c for c in cand_data.get("candidates", []) if c["candidate_id"] == candidate_id),
-                None,
-            )
+            matched_cand = _resolve_candidate(candidate_id)
             if matched_cand and candidate_id not in rejected_cands:
                 rejected_cands.append(candidate_id)
-            pid_rej = (matched_cand or {}).get("candidate_player_id") or player_id
-            if pid_rej and pid_rej not in rejected_players:
-                rejected_players.append(pid_rej)
-        elif player_id and player_id not in rejected_players:
-            rejected_players.append(player_id)
+        rejected_player_id = (matched_cand or {}).get("candidate_player_id") or player_id
+        if rejected_player_id and rejected_player_id not in rejected_players:
+            rejected_players.append(rejected_player_id)
 
     # Determine resulting lifecycle state
     if norm_action == "confirm":
@@ -357,24 +435,27 @@ def submit_identity_decision(
         "assigned_player_name": target_player.player_name if target_player else None,
         "assigned_team_id": target_player.team_id if target_player else None,
         "candidate_id": candidate_id,
+        "rejected_player_id": rejected_player_id,
         "reviewer": reviewer,
         "notes": notes,
         "timestamp": now_ts,
         "evidence_snapshot": evidence_snapshot,
+        "rejected_candidate_ids": rejected_cands,
+        "rejected_player_ids": rejected_players,
+        "temporal_conflict_warning": bool(overlap_conflicts),
     }
+    if idempotency_key:
+        audit_entry.update(idempotency_key=idempotency_key, idempotency_request=request)
 
     # Append to non-destructive immutable audit logs (both match-level and job-level)
     for log_path in (_audit_jsonl_path(st, match_id), rev_dir / "audit_history.jsonl"):
         with open(log_path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(audit_entry) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
 
     # Update active decision state map for this job
-    state_entry = {
-        **audit_entry,
-        "rejected_candidate_ids": rejected_cands,
-        "rejected_player_ids": rejected_players,
-        "temporal_conflict_warning": bool(overlap_conflicts),
-    }
+    state_entry = audit_entry
     by_tracklet[trk_id] = state_entry
     dec_store = {
         "schema_version": REVIEW_SCHEMA_VERSION,
@@ -383,6 +464,7 @@ def submit_identity_decision(
         "updated_at": now_ts,
         "by_tracklet": by_tracklet,
     }
-    dec_path.write_text(json.dumps(dec_store, indent=2), encoding="utf-8")
+    atomic_write(dec_path, json.dumps(dec_store, indent=2).encode())
 
-    return state_entry
+    from .player_memory import refresh_player_memory
+    return {**state_entry, "identity_memory": refresh_player_memory(st, match_id, job_id, review_id=saved_rec.review_id)}

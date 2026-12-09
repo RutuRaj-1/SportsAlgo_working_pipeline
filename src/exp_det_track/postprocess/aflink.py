@@ -48,7 +48,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 import pandas as pd
@@ -387,6 +387,55 @@ def _find_candidates(
     return candidates, vetoed_pairs, app_vetoed, geom_refused
 
 
+def _greedy_assign_safe(
+    candidates: List[Tuple[float, int, int]],
+    track_frames: Dict[int, Set[int]],
+) -> Tuple[List[Tuple[int, int]], List[Tuple[int, int, str]]]:
+    """
+    Greedy one-to-one assignment enforcing zero duplicate (track_id, frame_id) collisions
+    across merged chains/components. Conflicting pairs are rejected cleanly and preserved
+    in rejected_conflicts rather than dropping detection rows.
+    """
+    claimed_tails: Set[int] = set()
+    claimed_heads: Set[int] = set()
+    accepted: List[Tuple[int, int]] = []
+    rejected_conflicts: List[Tuple[int, int, str]] = []
+
+    parent: Dict[int, int] = {tid: tid for tid in track_frames}
+    cluster_frames: Dict[int, Set[int]] = {tid: set(fs) for tid, fs in track_frames.items()}
+
+    def _find(x: int) -> int:
+        if x not in parent:
+            parent[x] = x
+            cluster_frames[x] = set()
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for _score, tail_id, head_id in candidates:
+        if tail_id in claimed_tails or head_id in claimed_heads:
+            continue
+        ra = _find(tail_id)
+        rb = _find(head_id)
+        if ra != rb and (cluster_frames[ra] & cluster_frames[rb]):
+            rejected_conflicts.append((tail_id, head_id, "DUPLICATE_TRACK_FRAME_CONFLICT"))
+            log.warning(
+                "[AFLink][CONFLICT] Rejected stitch %d --> %d: DUPLICATE_TRACK_FRAME_CONFLICT "
+                "(combined cluster shares overlapping frame_id).",
+                tail_id, head_id,
+            )
+            continue
+        accepted.append((tail_id, head_id))
+        claimed_tails.add(tail_id)
+        claimed_heads.add(head_id)
+        if ra != rb:
+            parent[rb] = ra
+            cluster_frames[ra] |= cluster_frames[rb]
+
+    return accepted, rejected_conflicts
+
+
 # ---------------------------------------------------------------------------
 # Greedy assignment: each tracklet's tail and head can be claimed once
 # ---------------------------------------------------------------------------
@@ -611,8 +660,13 @@ def run_aflink(
             app_floor, len(track_app), n_tracks_before,
         )
 
-    # --- Step 1: Build per-tracklet summaries ---
+    # --- Step 1: Build per-tracklet summaries & frame-collision index ---
     summaries = _build_summaries(df)
+    summary_by_id: Dict[int, TrackletSummary] = {s.track_id: s for s in summaries}
+    track_frames_map: Dict[int, Set[int]] = {
+        int(tid): set(int(f) for f in grp["frame_id"].tolist())
+        for tid, grp in df.groupby("track_id")
+    }
 
     # --- Step 2: Find and score candidates (neg-graph + §4b appearance applied here) ---
     candidates, vetoed_pairs, app_vetoed, geom_refused = _find_candidates(
@@ -621,6 +675,7 @@ def run_aflink(
         unmasked_fallback=unmasked_fallback, unmasked_floor=unmasked_floor,
         geom_require_app=geom_require_app,
     )
+    cand_score_map: Dict[Tuple[int, int], float] = {(t, h): float(sc) for sc, t, h in candidates}
     n_candidates = len(candidates)
     n_vetoed = len(vetoed_pairs)
     n_app_vetoed = len(app_vetoed)
@@ -656,8 +711,8 @@ def run_aflink(
         n_candidates,
     )
 
-    # --- Step 3: Greedy one-to-one assignment ---
-    accepted_pairs = _greedy_assign(candidates)
+    # --- Step 3: Conflict-safe greedy one-to-one assignment ---
+    accepted_pairs, conflict_rejected = _greedy_assign_safe(candidates, track_frames_map)
     n_accepted = len(accepted_pairs)
 
     log.info(
@@ -715,6 +770,68 @@ def run_aflink(
             "this indicates a critical bug in the remap logic."
         )
 
+    def _pair_metrics(t_id: int, h_id: int) -> Tuple[Optional[int], Optional[float], Optional[float], Optional[str]]:
+        sa = summary_by_id.get(t_id)
+        sb = summary_by_id.get(h_id)
+        gap_v = int(sb.start_frame - sa.end_frame) if (sa and sb) else None
+        dist_v = round(_euclidean(sa.last_cx, sa.last_cy, sb.first_cx, sb.first_cy), 2) if (sa and sb) else None
+        app_sim = None
+        app_m = None
+        if _track_app is not None:
+            cos_v, m_v = masked_cosine_with_unmasked_fallback(_track_app.get(t_id), _track_app.get(h_id))
+            app_m = m_v
+            app_sim = round(float(cos_v), 4) if np.isfinite(cos_v) else None
+        return gap_v, dist_v, app_sim, app_m
+
+    aflink_accepted_details: List[Dict[str, Any]] = []
+    for t_id, h_id in accepted_pairs:
+        gap_v, dist_v, app_sim, app_m = _pair_metrics(t_id, h_id)
+        aflink_accepted_details.append({
+            "tail_id": int(t_id),
+            "head_id": int(h_id),
+            "method": "aflink_geometric",
+            "accepted": True,
+            "gap_frames": gap_v,
+            "spatial_dist_px": dist_v,
+            "geom_score": round(cand_score_map.get((t_id, h_id), 0.0), 4),
+            "app_similarity": app_sim,
+            "app_mode": app_m,
+        })
+
+    aflink_rejected_details: List[Dict[str, Any]] = []
+    for t_id, h_id in vetoed_pairs:
+        gap_v, dist_v, app_sim, app_m = _pair_metrics(t_id, h_id)
+        aflink_rejected_details.append({
+            "tail_id": int(t_id), "head_id": int(h_id), "method": "aflink_geometric",
+            "accepted": False, "gap_frames": gap_v, "spatial_dist_px": dist_v,
+            "geom_score": None, "app_similarity": app_sim, "app_mode": app_m,
+            "rejection_reason": "NEG_GRAPH_VETO",
+        })
+    for t_id, h_id, c_val in app_vetoed:
+        gap_v, dist_v, _s, app_m = _pair_metrics(t_id, h_id)
+        aflink_rejected_details.append({
+            "tail_id": int(t_id), "head_id": int(h_id), "method": "aflink_appearance_veto",
+            "accepted": False, "gap_frames": gap_v, "spatial_dist_px": dist_v,
+            "geom_score": None, "app_similarity": round(float(c_val), 4) if np.isfinite(c_val) else None,
+            "app_mode": app_m, "rejection_reason": "APP_FLOOR_VETO",
+        })
+    for t_id, h_id in geom_refused:
+        gap_v, dist_v, app_sim, app_m = _pair_metrics(t_id, h_id)
+        aflink_rejected_details.append({
+            "tail_id": int(t_id), "head_id": int(h_id), "method": "aflink_geometric",
+            "accepted": False, "gap_frames": gap_v, "spatial_dist_px": dist_v,
+            "geom_score": None, "app_similarity": app_sim, "app_mode": app_m,
+            "rejection_reason": "GEOM_REQUIRE_APP_REFUSED",
+        })
+    for t_id, h_id, rsn in conflict_rejected:
+        gap_v, dist_v, app_sim, app_m = _pair_metrics(t_id, h_id)
+        aflink_rejected_details.append({
+            "tail_id": int(t_id), "head_id": int(h_id), "method": "aflink_geometric",
+            "accepted": False, "gap_frames": gap_v, "spatial_dist_px": dist_v,
+            "geom_score": round(cand_score_map.get((t_id, h_id), 0.0), 4),
+            "app_similarity": app_sim, "app_mode": app_m, "rejection_reason": rsn,
+        })
+
     stats = {
         "n_tracks_before": n_tracks_before,
         "n_candidates"   : n_candidates,
@@ -723,19 +840,15 @@ def run_aflink(
         "n_vetoed"       : n_vetoed,
         "n_app_vetoed"   : n_app_vetoed,
         "n_geom_refused" : n_geom_refused,
+        "n_conflict_rejected": len(conflict_rejected),
         # --- 1b attribution EDGE LISTS (additive; counts above are unchanged) ---
-        # The counters say HOW MANY, which cannot be attributed: a per-lever frags-delta needs the actual
-        # PAIRS so `attribute_levers.py` can replay the partition with one lever left out (DSU over the
-        # surviving edges). These three lists already existed in-process and were simply not exported;
-        # multicut already exports its own `multicut_contracted_edges`, so this closes the last gap.
-        #   accepted  -> ADDITIVE  : the geometric stitcher's merges. Leave-one-out = DROP these edges.
-        #   app_vetoed-> PREVENTIVE: (a, b, cos) the §4b veto BLOCKED. Counterfactual = would_merge, so
-        #                            leave-one-out = ADD these edges back (and re-score HARM).
-        #   geom_refused-> PREVENTIVE: (a, b) Lever-2 refused on total appearance abstain. Same rule.
-        # Side-channel only — `stitched_df` is untouched, so the parquet stays byte-identical.
         "aflink_accepted_edges"    : [(int(a), int(b)) for a, b in accepted_pairs],
         "aflink_app_vetoed_edges"  : [(int(a), int(b), float(c)) for a, b, c in app_vetoed],
         "aflink_geom_refused_edges": [(int(a), int(b)) for a, b in geom_refused],
+        "aflink_conflict_rejected_edges": [(int(a), int(b), r) for a, b, r in conflict_rejected],
+        "aflink_accepted_details"  : aflink_accepted_details,
+        "aflink_rejected_details"  : aflink_rejected_details,
+        "aflink_id_map"            : {int(k): int(v) for k, v in id_map.items()},
     }
 
     log.info(
@@ -978,9 +1091,9 @@ def run_aflink_appearance_lead(
          % (n_scoped_pairs, n_scoped_restitched, n_forbidden_veto)) if _scoped else "",
     )
 
-    # Greedy one-to-one (best cosine first) + chain resolution — the existing AFLink discipline.
+    # Conflict-safe greedy one-to-one (best cosine first) + chain resolution
     candidates.sort(key=lambda x: x[0], reverse=True)
-    accepted_pairs = _greedy_assign(candidates)
+    accepted_pairs, app_lead_conflicts = _greedy_assign_safe(candidates, frames)
     n_accepted = len(accepted_pairs)
 
     for tail_id, head_id in accepted_pairs:
@@ -1014,6 +1127,34 @@ def run_aflink_appearance_lead(
     stitched_df = stitched_df.sort_values(["track_id", "frame_id"]).reset_index(drop=True)
 
     n_tracks_after = stitched_df["track_id"].nunique()
+    app_lead_accepted_details = []
+    for t_id, h_id in accepted_pairs:
+        acc_cos, acc_dist = pair_info[(t_id, h_id)]
+        sa, sb = summ[t_id], summ[h_id]
+        app_lead_accepted_details.append({
+            "tail_id": int(t_id), "head_id": int(h_id), "method": "aflink_app_lead",
+            "accepted": True,
+            "gap_frames": int(sb.start_frame - sa.end_frame),
+            "spatial_dist_px": round(float(acc_dist), 2),
+            "geom_score": None,
+            "app_similarity": round(float(acc_cos), 4),
+            "app_mode": "appearance_lead",
+        })
+    app_lead_rejected_details = []
+    for t_id, h_id, rsn in app_lead_conflicts:
+        acc_cos, acc_dist = pair_info[(t_id, h_id)]
+        sa, sb = summ[t_id], summ[h_id]
+        app_lead_rejected_details.append({
+            "tail_id": int(t_id), "head_id": int(h_id), "method": "aflink_app_lead",
+            "accepted": False,
+            "gap_frames": int(sb.start_frame - sa.end_frame),
+            "spatial_dist_px": round(float(acc_dist), 2),
+            "geom_score": None,
+            "app_similarity": round(float(acc_cos), 4),
+            "app_mode": "appearance_lead",
+            "rejection_reason": rsn,
+        })
+
     stats = {
         "n_app_lead_pairs_in_gap": n_pairs_in_gap,
         "n_app_lead_eligible"    : n_eligible,
@@ -1021,12 +1162,16 @@ def run_aflink_appearance_lead(
         "n_app_lead_floor_rej"   : n_floor_rej,
         "n_app_lead_gate_rej"    : n_gate_rej,
         "n_app_lead_accepted"    : n_accepted,
+        "n_app_lead_conflict_rejected": len(app_lead_conflicts),
         "n_app_lead_before"      : n_tracks_before,
         "n_app_lead_after"       : n_tracks_after,
         "n_app_lead_scoped_pairs"     : n_scoped_pairs,
         "n_app_lead_scoped_eligible"  : n_scoped_restitched,
         "n_app_lead_forbidden_veto"   : n_forbidden_veto,
         "app_lead_accepted_pairs"     : list(accepted_pairs),   # (tail,head) post-greedy — for scoring/audit
+        "app_lead_accepted_details"   : app_lead_accepted_details,
+        "app_lead_rejected_details"   : app_lead_rejected_details,
+        "app_lead_id_map"             : {int(k): int(v) for k, v in id_map.items()},
     }
     log.warning(
         "[AFLink][APP-LEAD] tracks before=%d  after=%d  (appearance merges reduced %d).",
