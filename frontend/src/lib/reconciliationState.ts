@@ -165,6 +165,10 @@ export function formatGalleryTypeLabel(galleryType: string): string {
 export interface CandidateReviewCapabilities {
   canConfirm: boolean
   confirmDisabledReason: string | null
+  canApproveResolvedCanonical: boolean
+  resolvedCanonicalPlayerId: string | null
+  resolvedCanonicalPlayerName: string | null
+  resolvedCanonicalDisabledReason: string | null
   canReject: boolean
   canManualAssign: boolean
   canReassign: boolean
@@ -180,6 +184,10 @@ export function getSupportedActionsForCandidate(
     return {
       canConfirm: false,
       confirmDisabledReason: 'Select a candidate to review.',
+      canApproveResolvedCanonical: false,
+      resolvedCanonicalPlayerId: null,
+      resolvedCanonicalPlayerName: null,
+      resolvedCanonicalDisabledReason: 'Select a candidate to review.',
       canReject: false,
       canManualAssign: false,
       canReassign: false,
@@ -189,10 +197,11 @@ export function getSupportedActionsForCandidate(
   }
   const isPlayerCandidate =
     candidate.candidate_type === 'PLAYER_REAPPEARANCE_CANDIDATE' && Boolean(candidate.target_player_id)
+  const cr = candidate.canonical_resolution || null
   let confirmDisabledReason: string | null = null
   if (!isPlayerCandidate) {
     confirmDisabledReason =
-      'Recent tracklet-to-tracklet suggestions have no verified roster player ID and cannot be directly confirmed as a canonical player identity. Use Assign Roster Player or Reject.'
+      'Recent tracklet-to-tracklet suggestions have no verified roster player ID and cannot be directly confirmed as a canonical player identity. Resolve via a verified anchor tracklet (Approve Canonical Assignment), Assign Roster Player, or Reject.'
   } else if (isTrackAlreadyAssigned) {
     confirmDisabledReason =
       'This tracklet already has a confirmed/manually assigned player. Use Reassign Identity to change its assignment.'
@@ -200,14 +209,55 @@ export function getSupportedActionsForCandidate(
     confirmDisabledReason = 'Blocked by existing cannot-link rejection history.'
   }
 
+  let canApproveResolvedCanonical = false
+  let resolvedCanonicalDisabledReason: string | null = null
+  if (candidate.candidate_type === 'TRACKLET_REAPPEARANCE_CANDIDATE') {
+    if (isTrackAlreadyAssigned) {
+      resolvedCanonicalDisabledReason = 'Query tracklet already holds a verified canonical identity.'
+    } else if (!cr || !cr.eligible_for_canonical_assignment) {
+      resolvedCanonicalDisabledReason = describeResolutionBlockReason(cr?.resolution_status || 'UNVERIFIED_SOURCE_TRACKLET')
+    } else {
+      canApproveResolvedCanonical = true
+    }
+  }
+
   return {
     canConfirm: isPlayerCandidate && !isTrackAlreadyAssigned && !candidate.cannot_link_blocked,
     confirmDisabledReason,
+    canApproveResolvedCanonical,
+    resolvedCanonicalPlayerId: cr?.resolved_player_id ?? null,
+    resolvedCanonicalPlayerName: cr?.resolved_player_name ?? null,
+    resolvedCanonicalDisabledReason,
     canReject: true,
-    canManualAssign: !isTrackAlreadyAssigned,
+    canManualAssign: !isTrackAlreadyAssigned && !candidate.cannot_link_blocked,
     canReassign: isTrackAlreadyAssigned,
     canMarkUnknown: true,
     canDefer: true,
+  }
+}
+
+export function describeResolutionBlockReason(status: string): string {
+  switch (status) {
+    case 'UNVERIFIED_SOURCE_TRACKLET':
+      return 'Blocked: earlier candidate tracklet has no human-verified canonical player mapping yet (unverified A→B chains are not propagated).'
+    case 'STALE_OR_REVOKED_SOURCE':
+      return 'Blocked: earlier candidate tracklet association was revoked or superseded.'
+    case 'CANNOT_LINK_BLOCKED':
+      return 'Blocked: human rejection / cannot-link history prevents assigning this player.'
+    case 'TEMPORAL_OVERLAP_CONFLICT':
+      return 'Blocked: query tracklet overlaps in frames/time with an already verified tracklet for this player.'
+    case 'INELIGIBLE_EVIDENCE':
+      return 'Blocked: query tracklet appearance evidence is marked ineligible.'
+    case 'EXISTING_CONFIRMED_IDENTITY_CONFLICT':
+      return 'Blocked: query tracklet already holds a verified canonical identity.'
+    case 'TEAM_CONSTRAINT_MISMATCH':
+      return 'Blocked: resolved player belongs to an incompatible team constraint.'
+    case 'INACTIVE_ROSTER_PLAYER':
+      return 'Blocked: target roster player is missing or archived.'
+    case 'CAUSAL_FUTURE_ANCHOR_BLOCKED':
+      return 'Blocked in CAUSAL mode: candidate tracklet does not strictly precede the query tracklet.'
+    default:
+      return `Canonical assignment blocked (${status}).`
   }
 }
 

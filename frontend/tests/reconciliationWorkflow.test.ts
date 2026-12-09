@@ -13,6 +13,7 @@ import {
 } from '../src/lib/reconciliationState.ts'
 import {
   ApiError,
+  fetchCanonicalPlayerMapping,
   fetchContextSnapshots,
   fetchEvidenceContactSheets,
   fetchEvidenceSamples,
@@ -20,6 +21,7 @@ import {
   fetchReconciliationCandidateDetail,
   fetchReconciliationCandidates,
   fetchReconciliationStatus,
+  fetchTracklets,
   runJobReconciliation,
   submitIdentityReview,
 } from '../src/services/api.ts'
@@ -444,6 +446,75 @@ test('Prompt 06 API client helpers construct exact requests, handle CAUSAL/RETRO
           candidate_id: 'rc_1',
         }),
       (err: any) => err instanceof ApiError && err.status === 409
+    )
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('Prompt 08 long-gap tracklet candidate canonical resolution gates and API client routes', async () => {
+  const trackletCandVerified = makeCandidate({
+    candidate_id: 'rc_gap_218_104',
+    candidate_type: 'TRACKLET_REAPPEARANCE_CANDIDATE',
+    decision_state: 'TRACKLET_REAPPEARANCE_CANDIDATE',
+    target_player_id: null,
+    target_player_name: null,
+    target_tracklet_id: 'trk_0104',
+    source_gallery_type: 'RECENT_ROLLING_MEMORY',
+    canonical_resolution: {
+      eligible_for_canonical_assignment: true,
+      resolution_status: 'VERIFIED_SOURCE_PLAYER',
+      blocked_reasons: [],
+      required_action: 'manual_assign',
+      resolved_player_id: 'plr_10',
+      resolved_player_name: 'Marcus #10',
+      resolved_jersey_number: '10',
+      resolved_team_id: 'team_a',
+      resolved_team_name: 'Alpha FC',
+      anchor_tracklet_id: 'trk_0104',
+      anchor_review_id: 'rev_104',
+      anchor_lifecycle_state: 'MANUALLY_ASSIGNED',
+      overlapping_tracklets: [],
+    },
+  })
+  const capVerified = getSupportedActionsForCandidate(trackletCandVerified, false)
+  assert.equal(capVerified.canConfirm, false)
+  assert.equal(capVerified.canApproveResolvedCanonical, true)
+  assert.equal(capVerified.resolvedCanonicalPlayerId, 'plr_10')
+
+  const trackletCandUnverified = makeCandidate({
+    ...trackletCandVerified,
+    canonical_resolution: {
+      eligible_for_canonical_assignment: false,
+      resolution_status: 'UNVERIFIED_SOURCE_TRACKLET',
+      blocked_reasons: ['UNVERIFIED_SOURCE_TRACKLET'],
+      required_action: null,
+      resolved_player_id: null,
+      overlapping_tracklets: [],
+    },
+  })
+  const capUnverified = getSupportedActionsForCandidate(trackletCandUnverified, false)
+  assert.equal(capUnverified.canApproveResolvedCanonical, false)
+  assert.match(capUnverified.resolvedCanonicalDisabledReason || '', /no human-verified canonical player mapping/i)
+
+  const urls: string[] = []
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    urls.push(String(input))
+    return new Response(JSON.stringify({ tracklets: [], total: 0, limit: 50, offset: 0, initialized: true }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    })
+  }) as typeof fetch
+
+  try {
+    await fetchCanonicalPlayerMapping('m_night', 'job_e9')
+    assert.equal(urls[0], '/api/matches/m_night/canonical-players?job_id=job_e9')
+
+    await fetchTracklets('m_night', { job_id: 'job_e9', assigned_status: 'unassigned', limit: 50, offset: 0 })
+    assert.equal(
+      urls[1],
+      '/api/matches/m_night/tracklets?job_id=job_e9&assigned_status=unassigned&limit=50&offset=0'
     )
   } finally {
     globalThis.fetch = originalFetch

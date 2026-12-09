@@ -1381,6 +1381,40 @@ def get_match_analysis(match_id: str):
         from src.exp_det_track.postprocess.lineage import load_job_lineage
         lineage_available = bool(load_job_lineage(completed_job_out_dir).get("lineage_available", False))
 
+    canonical_summary: Dict[str, Any] = {
+        "total_tracklets": persistent_tracks,
+        "eligible_tracklets": persistent_tracks,
+        "verified_mapped_tracklets": 0,
+        "unassigned_tracklets": persistent_tracks,
+        "pending_identity_review_tracklets": persistent_tracks,
+        "candidate_available_tracklets": 0,
+        "rejected_tracklets": 0,
+        "deferred_tracklets": 0,
+        "unknown_tracklets": 0,
+        "reassigned_tracklets": 0,
+        "unresolved_tracklets": persistent_tracks,
+        "unique_verified_canonical_players": 0,
+        "verified_tracklet_coverage": 0.0,
+        "verified_tracklet_coverage_pct": 0.0,
+        "tracklets_per_canonical_player": 0.0,
+    }
+    if completed_job and identity_initialized:
+        from src.identity import build_canonical_player_mapping_workspace, get_job_decision_state_map
+
+        canonical_ws = build_canonical_player_mapping_workspace(
+            match_id, completed_job["job_id"], store=store
+        )
+        canonical_summary = canonical_ws["summary"]
+        confirmed_count = int(canonical_summary.get("verified_mapped_tracklets") or 0)
+        dec_map = get_job_decision_state_map(match_id, completed_job["job_id"], store=store)
+        lifecycle_completed_count = sum(
+            1
+            for d in dec_map.values()
+            if d.get("lifecycle_state") in {"CONFIRMED", "MANUALLY_ASSIGNED", "UNKNOWN", "REJECTED"}
+        )
+    else:
+        lifecycle_completed_count = confirmed_count
+
     return {
         "match_id": match_id,
         "job_id": completed_job["job_id"] if completed_job else None,
@@ -1402,7 +1436,9 @@ def get_match_analysis(match_id: str):
         "reviews": {
             "confirmed": confirmed_count,
             "pending": max(0, persistent_tracks - confirmed_count),
+            "lifecycle_completed": lifecycle_completed_count,
         },
+        "canonical_summary": canonical_summary,
         "tracking_metrics": tracking_metrics,
         "manifest": manifest,
         "annotated_video": _build_annotated_video_info(
@@ -1426,6 +1462,7 @@ def list_match_tracklets(
     team: Optional[str] = Query(None),
     lifecycle_state: Optional[str] = Query(None),
     review_status: Optional[str] = Query(None),
+    assigned_status: Optional[str] = Query(None),
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
 ):
@@ -1465,6 +1502,14 @@ def list_match_tracklets(
                         or (lc == review_status)
                     )
                     if not alias_ok:
+                        continue
+                if assigned_status and assigned_status not in {"ALL", "All", "all"}:
+                    is_assigned = t.get("lifecycle_state") in {"CONFIRMED", "MANUALLY_ASSIGNED"} and bool(
+                        t.get("assigned_player_id") or t.get("canonical_player_id")
+                    )
+                    if assigned_status == "unassigned" and is_assigned:
+                        continue
+                    if assigned_status == "assigned" and not is_assigned:
                         continue
                 filtered.append(t)
             return {
@@ -2322,6 +2367,22 @@ def get_review_audit_history(
         return list_review_audit_history(
             match_id, job_id=job_id, track_id=track_id, store=get_local_store()
         )
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/canonical-players")
+def get_match_canonical_players(match_id: str, job_id: Optional[str] = Query(None)):
+    from src.identity import build_canonical_player_mapping_workspace, resolve_latest_cv_job
+
+    store = get_local_store()
+    try:
+        store.get_match(match_id)
+        target_job_id = job_id
+        if not target_job_id:
+            latest = resolve_latest_cv_job(match_id, store=store)
+            target_job_id = latest["job_id"] if latest else None
+        return build_canonical_player_mapping_workspace(match_id, target_job_id, store=store)
     except StorageError as exc:
         raise _handle_storage_error(exc)
 

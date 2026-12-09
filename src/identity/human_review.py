@@ -122,6 +122,10 @@ def get_player_tracklet_associations(
         idx_data = json.loads(idx_path.read_text(encoding="utf-8"))
         trk_lookup = {t["tracklet_id"]: t for t in idx_data.get("tracklets", [])}
 
+    roster = RosterManager(st).get_roster(match_id)
+    teams_by_id = {t.team_id: t.team_name for t in roster.teams}
+    players_by_id = {p.player_id: p for p in roster.players}
+
     grouped: Dict[str, List[Dict[str, Any]]] = {}
     for trk_id, dec in sorted(by_trk.items()):
         if dec.get("lifecycle_state") not in {
@@ -133,18 +137,50 @@ def get_player_tracklet_associations(
         if not pid:
             continue
         t_meta = trk_lookup.get(trk_id, {})
+        emb_prov = t_meta.get("embedding_provenance") or {}
+        plr = players_by_id.get(pid)
+        team_id = plr.team_id if plr else dec.get("assigned_team_id")
+        action = str(dec.get("action") or "").strip().lower()
+        canonical_source = (
+            "HUMAN_CONFIRMED"
+            if action == "confirm"
+            else "HUMAN_REASSIGNED"
+            if action == "reassign"
+            else "MANUALLY_ASSIGNED"
+        )
+        warnings: List[str] = []
+        app_status = str(emb_prov.get("appearance_status") or "UNKNOWN")
+        if app_status not in {"STRONG", "UNKNOWN"}:
+            warnings.append(f"Appearance quality: {app_status}")
+        if emb_prov.get("visibility_mask_all_zero_warning"):
+            warnings.append("ALL_ZERO_UNAVAILABLE")
+
         grouped.setdefault(pid, []).append(
             {
                 "tracklet_id": trk_id,
                 "original_track_id": dec.get("track_id"),
                 "first_frame": t_meta.get("first_frame"),
                 "last_frame": t_meta.get("last_frame"),
+                "first_timestamp_s": t_meta.get("first_timestamp_s"),
+                "last_timestamp_s": t_meta.get("last_timestamp_s"),
+                "observed_duration_s": t_meta.get("observed_duration_s"),
+                "genuine_observation_count": int(t_meta.get("genuine_observation_count") or 0),
+                "appearance_status": app_status,
+                "evidence_warnings": warnings,
                 "lifecycle_state": dec.get("lifecycle_state"),
+                "action": action,
+                "canonical_source": canonical_source,
+                "assigned_player_id": pid,
+                "assigned_player_name": plr.player_name if plr else dec.get("assigned_player_name"),
+                "assigned_team_id": team_id,
+                "team_name": teams_by_id.get(team_id, team_id) if team_id else None,
                 "review_id": dec.get("review_id"),
                 "reviewer": dec.get("reviewer"),
                 "timestamp": dec.get("timestamp"),
             }
         )
+    for items in grouped.values():
+        items.sort(key=lambda it: (int(it.get("first_frame") or 0), int(it.get("original_track_id") or 0), str(it.get("tracklet_id") or "")))
     return grouped
 
 
@@ -277,8 +313,8 @@ def submit_identity_decision(
                 f"Cannot assign archived player '{target_player.player_id}' ({target_player.player_name})."
             )
 
-        # Prevent rejected candidate from silently becoming confirmed via plain 'confirm'
-        if norm_action == "confirm":
+        # Prevent rejected candidate or cannot-link blocked player from silently becoming confirmed/assigned
+        if norm_action in {"confirm", "manual_assign"}:
             if candidate_id and candidate_id in rejected_cands:
                 raise StorageConflictError(
                     f"Candidate '{candidate_id}' was previously rejected for {trk_id}. "

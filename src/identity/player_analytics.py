@@ -9,6 +9,11 @@ from typing import Any, Dict, List, Optional, Tuple
 import pandas as pd
 
 from src.storage.local_store import LocalStorageService, StorageNotFoundError, _utc_now, get_local_store
+from .canonical_mapping import (
+    _canonical_source_label,
+    compute_chronological_segment_gaps,
+    summarize_canonical_tracklet_states,
+)
 from .human_review import IdentityDecisionState, get_job_decision_state_map
 from .reference_index import load_player_reference_features
 from .roster_manager import RosterManager
@@ -119,6 +124,14 @@ def compute_player_analytics(
             unreviewed_count += 1
             unresolved_count += 1
 
+        emb_prov = trk.get("embedding_provenance") or {}
+        app_status = str(emb_prov.get("appearance_status") or "UNKNOWN")
+        ev_warnings: List[str] = []
+        if app_status not in {"STRONG", "UNKNOWN"}:
+            ev_warnings.append(f"Appearance quality: {app_status}")
+        if emb_prov.get("visibility_mask_all_zero_warning"):
+            ev_warnings.append("ALL_ZERO_UNAVAILABLE")
+
         entry = {
             "tracklet_id": trk_id,
             "original_track_id": trk["original_track_id"],
@@ -128,15 +141,22 @@ def compute_player_analytics(
             "last_observed_s": trk["last_timestamp_s"],
             "unique_observed_frames": trk["unique_observed_frames"],
             "observation_count": trk["observation_count"],
+            "genuine_observation_count": trk.get("genuine_observation_count", trk["observation_count"]),
             "observed_duration_s": trk["observed_duration_s"],
             "first_to_last_span_s": trk["first_to_last_span_s"],
             "internal_gap_count": trk["internal_gap_count"],
             "total_gap_frames": trk["total_gap_frames"],
             "gap_intervals": trk["gap_intervals"],
             "bbox_stats": trk["bbox_stats"],
-            "appearance_coverage_ratio": trk["embedding_provenance"]["embedding_coverage_ratio"],
-            "appearance_status": trk["embedding_provenance"]["appearance_status"],
+            "appearance_coverage_ratio": emb_prov.get("embedding_coverage_ratio", 0.0),
+            "appearance_status": app_status,
+            "evidence_warnings": ev_warnings,
             "decision_state": state,
+            "decision_action": dec.get("action") if dec else None,
+            "canonical_source": _canonical_source_label(dec.get("action")) if dec else None,
+            "review_id": dec.get("review_id") if dec else None,
+            "reviewer": dec.get("reviewer") if dec else None,
+            "reviewed_at": dec.get("timestamp") if dec else None,
             "assigned_player_id": dec.get("assigned_player_id") if dec else None,
             "assigned_player_name": dec.get("assigned_player_name") if dec else None,
         }
@@ -214,16 +234,49 @@ def compute_player_analytics(
         statuses = {dec_by_trk[t["tracklet_id"]]["lifecycle_state"] for t in trk_list if t["tracklet_id"] in dec_by_trk}
         ver_status = "CONFIRMED" if statuses == {IdentityDecisionState.CONFIRMED.value} else "MANUALLY_ASSIGNED_OR_MIXED"
 
+        ordered_segments = sorted(
+            [
+                {
+                    "tracklet_id": t["tracklet_id"],
+                    "original_track_id": t["original_track_id"],
+                    "first_frame": t["first_frame"],
+                    "last_frame": t["last_frame"],
+                    "first_observed_s": t["first_observed_s"],
+                    "last_observed_s": t["last_observed_s"],
+                    "observed_duration_s": t["observed_duration_s"],
+                    "genuine_observation_count": t["genuine_observation_count"],
+                    "appearance_status": t["appearance_status"],
+                    "evidence_warnings": t["evidence_warnings"],
+                    "decision_state": t["decision_state"],
+                    "action": t["decision_action"],
+                    "canonical_source": t["canonical_source"],
+                    "review_id": t["review_id"],
+                    "reviewer": t["reviewer"],
+                    "timestamp": t["reviewed_at"],
+                }
+                for t in trk_list
+            ],
+            key=lambda seg: (int(seg["first_frame"]), int(seg["last_frame"]), int(seg["original_track_id"])),
+        )
+        observed_segment_gaps = compute_chronological_segment_gaps(ordered_segments, fps=fps)
+        jersey_str = f"#{plr.jersey_number}" if (plr and plr.jersey_number) else ""
+        pname = plr.player_name if plr else (trk_list[0].get("assigned_player_name") or pid)
+        src_track_ids = [s["original_track_id"] for s in ordered_segments]
+
         per_player.append(
             {
                 "player_id": pid,
-                "player_name": plr.player_name if plr else trk_list[0].get("assigned_player_name"),
+                "player_name": pname,
                 "jersey_number": plr.jersey_number if plr else None,
                 "team_id": team_id,
                 "team_name": team_name,
                 "roster_status": plr.status if plr else "unknown",
-                "associated_tracklets_count": len(trk_list),
-                "associated_tracklet_ids": [t["tracklet_id"] for t in trk_list],
+                "associated_tracklets_count": len(ordered_segments),
+                "associated_tracklet_ids": [s["tracklet_id"] for s in ordered_segments],
+                "associated_original_track_ids": src_track_ids,
+                "associated_tracklets": ordered_segments,
+                "observed_segment_gaps": observed_segment_gaps,
+                "summary_line": f"{pname} {jersey_str} -> Tracklets {src_track_ids}".strip(),
                 "total_unique_observed_frames": len(sorted_union),
                 "raw_sum_frames_before_dedup": raw_frame_sum,
                 "overlapping_tracklet_pairs": overlap_pairs,
@@ -298,6 +351,14 @@ def compute_player_analytics(
     total_trks = len(per_tracklet)
     review_completion_pct = round((confirmed_or_manual_count / total_trks) * 100.0, 2) if total_trks else 0.0
 
+    # Canonical mapping summary (aligned across tracking + human decisions, never inflating candidate counts)
+    canonical_summary = summarize_canonical_tracklet_states(
+        idx_data.get("tracklets", []),
+        dec_by_trk,
+        cand_by_trk,
+        active_player_ids={p["player_id"] for p in per_player},
+    )
+
     # Embedding coverage summary across job tracklets
     total_valid_embs = sum(t["embedding_provenance"]["valid_embedding_count"] for t in idx_data.get("tracklets", []))
     total_genuine_obs = sum(t["genuine_observation_count"] for t in idx_data.get("tracklets", []))
@@ -312,14 +373,24 @@ def compute_player_analytics(
         "video_observed_frame_range": {"min_frame": min_frame_observed, "max_frame": max_frame_observed, "unique_frames": total_video_frames_observed},
         "summary": {
             "total_tracklets": total_trks,
+            "eligible_tracklets": canonical_summary["eligible_tracklets"],
             "verified_tracklets": confirmed_or_manual_count,
+            "verified_mapped_tracklets": canonical_summary["verified_mapped_tracklets"],
+            "unassigned_tracklets": canonical_summary["unassigned_tracklets"],
+            "pending_identity_review_tracklets": canonical_summary["pending_identity_review_tracklets"],
+            "candidate_available_tracklets": canonical_summary["candidate_available_tracklets"],
             "rejected_tracklets": rejected_count,
             "unknown_tracklets": unknown_count,
             "deferred_tracklets": deferred_count,
+            "reassigned_tracklets": canonical_summary["reassigned_tracklets"],
             "unreviewed_tracklets": unreviewed_count,
             "unresolved_tracklets": unresolved_count,
             "review_completion_pct": review_completion_pct,
             "verified_players_count": len(per_player),
+            "unique_verified_canonical_players": len(per_player),
+            "verified_tracklet_coverage": canonical_summary["verified_tracklet_coverage"],
+            "verified_tracklet_coverage_pct": canonical_summary["verified_tracklet_coverage_pct"],
+            "tracklets_per_canonical_player": canonical_summary["tracklets_per_canonical_player"],
             "overall_embedding_coverage_pct": round((total_valid_embs / max(total_genuine_obs, 1)) * 100.0, 2) if total_genuine_obs else 0.0,
         },
         "per_player": per_player,

@@ -171,7 +171,7 @@ export const CandidateComparisonPanel: React.FC<CandidateComparisonPanelProps> =
   const [notes, setNotes] = useState('')
   const [ackOverlap, setAckOverlap] = useState(false)
   const [zoomCard, setZoomCard] = useState<ComparisonEvidenceCard | null>(null)
-  const [confirmDialog, setConfirmDialog] = useState<null | { action: 'confirm' | 'reject' }>(null)
+  const [confirmDialog, setConfirmDialog] = useState<null | { action: 'confirm' | 'reject' | 'approve_resolved_canonical' }>(null)
   const [manualModal, setManualModal] = useState<null | { action: 'manual_assign' | 'reassign' }>(null)
   const [manualPlayerId, setManualPlayerId] = useState('')
   const [showContextStrip, setShowContextStrip] = useState(false)
@@ -238,11 +238,19 @@ export const CandidateComparisonPanel: React.FC<CandidateComparisonPanelProps> =
 
   const executeConfirmDialog = async () => {
     if (!confirmDialog || submittingReview) return
+    const isResolvedApprove = confirmDialog.action === 'approve_resolved_canonical'
+    const actionToSubmit: HumanReviewAction = isResolvedApprove
+      ? 'manual_assign'
+      : confirmDialog.action === 'reject'
+      ? 'reject'
+      : 'confirm'
     const ok = await onSubmitReview({
       trackId: cand.source_track_id,
-      action: confirmDialog.action,
+      action: actionToSubmit,
       candidateId: cand.candidate_id,
-      playerId: cand.target_player_id || undefined,
+      playerId: isResolvedApprove
+        ? cand.canonical_resolution?.resolved_player_id || undefined
+        : cand.target_player_id || undefined,
       notes: notes.trim() || undefined,
       acknowledgeOverlap: ackOverlap,
     })
@@ -621,7 +629,83 @@ export const CandidateComparisonPanel: React.FC<CandidateComparisonPanelProps> =
           </div>
         )}
 
+        {cand.candidate_type === 'TRACKLET_REAPPEARANCE_CANDIDATE' && cand.canonical_resolution && (
+          <div
+            className={`rounded-lg p-3 border text-xs space-y-2 ${
+              cand.canonical_resolution.eligible_for_canonical_assignment
+                ? 'bg-emerald-950/30 border-emerald-700/50 text-emerald-100'
+                : 'bg-amber-950/30 border-amber-800/50 text-amber-100'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="font-semibold flex items-center gap-1.5">
+                <UserPlus className="w-4 h-4 text-emerald-400 shrink-0" />
+                Long-Gap Tracklet-to-Canonical Resolution
+              </div>
+              <StatusBadge status={cand.canonical_resolution.resolution_status} />
+            </div>
+
+            {cand.canonical_resolution.eligible_for_canonical_assignment ? (
+              <div className="space-y-1.5 text-[11px]">
+                <p>
+                  Retrieved earlier tracklet <strong>{cand.canonical_resolution.anchor_tracklet_id || cand.target_tracklet_id}</strong> is
+                  human-verified as{' '}
+                  <strong className="text-white">
+                    {cand.canonical_resolution.resolved_player_name}
+                    {cand.canonical_resolution.resolved_jersey_number ? ` #${cand.canonical_resolution.resolved_jersey_number}` : ''}
+                  </strong>{' '}
+                  ({cand.canonical_resolution.resolved_team_name || cand.canonical_resolution.resolved_team_id}) via review{' '}
+                  <code className="text-emerald-300">{cand.canonical_resolution.anchor_review_id}</code> ({cand.canonical_resolution.anchor_lifecycle_state}).
+                </p>
+                <div className="flex flex-wrap gap-x-4 gap-y-1 text-slate-300 tabular-nums">
+                  <span>Gap: <strong>{cand.temporal_gap_seconds != null ? `${cand.temporal_gap_seconds.toFixed(2)}s` : '—'}</strong></span>
+                  <span>Cosine: <strong>{cand.appearance_similarity.toFixed(4)}</strong></span>
+                  {cand.best_exemplar_similarity != null && (
+                    <span>Best: <strong>{cand.best_exemplar_similarity.toFixed(4)}</strong></span>
+                  )}
+                  {cand.medoid_similarity != null && (
+                    <span>Medoid: <strong>{cand.medoid_similarity.toFixed(4)}</strong></span>
+                  )}
+                  <span>Ambiguous: <strong>{cand.ambiguity_flag ? 'Yes' : 'No'}</strong></span>
+                </div>
+                <p className="text-slate-400">
+                  Manual confirmation is required before {cand.source_tracklet_id} receives canonical player{' '}
+                  <code>{cand.canonical_resolution.resolved_player_id}</code>. Similarity scores are uncalibrated (`MatchCalibrator = NOT_CALIBRATED`, `SHADOW_MODE = True`).
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-1 text-[11px]">
+                <p>
+                  {capabilities.resolvedCanonicalDisabledReason ||
+                    `Canonical target not eligible (${cand.canonical_resolution.resolution_status}).`}
+                </p>
+                {cand.canonical_resolution.overlapping_tracklets?.length > 0 && (
+                  <div className="text-rose-200">
+                    Conflicting verified tracklets on target player:{' '}
+                    {cand.canonical_resolution.overlapping_tracklets
+                      .map((o) => `${o.tracklet_id} (${o.overlap_frames} overlapping fr)`)
+                      .join(', ')}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         <div className="flex flex-wrap items-center gap-2.5">
+          {capabilities.canApproveResolvedCanonical && cand.canonical_resolution && (
+            <button
+              type="button"
+              disabled={submittingReview}
+              onClick={() => setConfirmDialog({ action: 'approve_resolved_canonical' })}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-semibold text-xs disabled:opacity-40"
+            >
+              <Check className="w-3.5 h-3.5" />
+              Approve &amp; Assign to {cand.canonical_resolution.resolved_player_name}
+              {cand.canonical_resolution.resolved_jersey_number ? ` #${cand.canonical_resolution.resolved_jersey_number}` : ''}
+            </button>
+          )}
+
           {capabilities.canConfirm && (
             <button
               type="button"
@@ -712,12 +796,24 @@ export const CandidateComparisonPanel: React.FC<CandidateComparisonPanelProps> =
         danger={confirmDialog?.action === 'reject'}
         loading={submittingReview}
         title={
-          confirmDialog?.action === 'confirm'
+          confirmDialog?.action === 'approve_resolved_canonical'
+            ? `Approve Long-Gap Canonical Mapping — ${cand.source_tracklet_id} → ${
+                cand.canonical_resolution?.resolved_player_name || cand.canonical_resolution?.resolved_player_id
+              }`
+            : confirmDialog?.action === 'confirm'
             ? `Confirm Association — ${cand.source_tracklet_id} → ${cand.target_player_name || cand.target_player_id}`
             : `Reject Candidate — ${cand.candidate_id}`
         }
         description={
-          confirmDialog?.action === 'confirm'
+          confirmDialog?.action === 'approve_resolved_canonical'
+            ? `Reviewer (${reviewerName}) will manually assign ${cand.source_tracklet_id} to canonical player ${
+                cand.canonical_resolution?.resolved_player_name || cand.canonical_resolution?.resolved_player_id
+              } (${cand.canonical_resolution?.resolved_team_name || 'team'}), anchored via verified earlier tracklet ${
+                cand.target_tracklet_id
+              } (review ${cand.canonical_resolution?.anchor_review_id || 'verified'}, gap=${
+                cand.temporal_gap_seconds != null ? `${cand.temporal_gap_seconds.toFixed(2)}s` : 'n/a'
+              }, uncalibrated cosine=${cand.appearance_similarity.toFixed(4)}). Records manual_assign with full audit history and refreshes PlayerIdentityMemory while keeping Stage 9 tracking IDs intact.`
+            : confirmDialog?.action === 'confirm'
             ? `Reviewer (${reviewerName}) will confirm that ${cand.source_tracklet_id} belongs to roster player ${
                 cand.target_player_name || cand.target_player_id
               } (${formatCandidateTypeLabel(cand.candidate_type)}, uncalibrated cosine=${cand.appearance_similarity.toFixed(
@@ -729,7 +825,13 @@ export const CandidateComparisonPanel: React.FC<CandidateComparisonPanelProps> =
                   : `recording rejection of ${cand.target_tracklet_id || 'candidate'} in audit history`
               }) and refresh identity memory.`
         }
-        confirmLabel={confirmDialog?.action === 'confirm' ? 'Confirm Association' : 'Reject Candidate'}
+        confirmLabel={
+          confirmDialog?.action === 'approve_resolved_canonical'
+            ? 'Approve & Assign Player'
+            : confirmDialog?.action === 'confirm'
+            ? 'Confirm Association'
+            : 'Reject Candidate'
+        }
         onCancel={() => setConfirmDialog(null)}
         onConfirm={executeConfirmDialog}
       />

@@ -1,0 +1,883 @@
+// frontend/src/components/identity/CanonicalPlayerMappingSection.tsx
+import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import { Link } from 'react-router-dom'
+import {
+  AlertTriangle,
+  ArrowRight,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  HelpCircle,
+  Layers,
+  Loader2,
+  RefreshCw,
+  ShieldCheck,
+  UserCheck,
+  UserPlus,
+  Users,
+  X,
+} from 'lucide-react'
+import type {
+  CanonicalPlayerCard,
+  CanonicalPlayerMappingResponse,
+  ProcessingJob,
+  RosterManifest,
+  Tracklet,
+} from '@/types'
+import {
+  fetchCanonicalPlayerMapping,
+  fetchTracklets,
+  submitIdentityReview,
+} from '@/services/api'
+import { computePagination, DEFAULT_TRACKLET_PAGE_SIZE } from '@/lib/trackletState'
+import { formatDurationSeconds } from '@/lib/utils'
+import { StatusBadge } from '@/components/ui/StatusBadge'
+
+interface CanonicalPlayerMappingSectionProps {
+  matchId: string
+  matchName: string
+  jobId: string | null
+  completedJobs: ProcessingJob[]
+  roster: RosterManifest | null
+  reviewerName: string
+  onSelectJob: (jobId: string) => void
+  onReviewCommitted: () => Promise<void> | void
+}
+
+function formatVideoTimestamp(seconds?: number | null, fallbackFrame?: number | null): string {
+  if (typeof seconds === 'number' && Number.isFinite(seconds) && seconds >= 0) {
+    return formatDurationSeconds(seconds)
+  }
+  return fallbackFrame != null ? `f${fallbackFrame}` : '—'
+}
+
+export const CanonicalPlayerMappingSection: React.FC<CanonicalPlayerMappingSectionProps> = ({
+  matchId,
+  jobId,
+  completedJobs,
+  roster,
+  reviewerName,
+  onSelectJob,
+  onReviewCommitted,
+}) => {
+  const [mapping, setMapping] = useState<CanonicalPlayerMappingResponse | null>(null)
+  const [selectedPlayerId, setSelectedPlayerId] = useState<string | null>(null)
+
+  const [unassigned, setUnassigned] = useState<Tracklet[]>([])
+  const [unassignedTotal, setUnassignedTotal] = useState(0)
+  const [unassignedOffset, setUnassignedOffset] = useState(0)
+  const [selectedTrackletId, setSelectedTrackletId] = useState<number | null>(null)
+
+  const [loading, setLoading] = useState(false)
+  const [queueLoading, setQueueLoading] = useState(false)
+  const [submitting, setSubmitting] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+
+  // Manual assign / reassign confirmation dialog state
+  const [assignDialog, setAssignDialog] = useState<{
+    track: {
+      track_id: number
+      tracklet_id?: string
+      start_frame: number
+      end_frame: number
+      first_timestamp_s?: number | null
+      last_timestamp_s?: number | null
+      appearance_status?: string
+      crops?: Tracklet['crops']
+    }
+    action: 'manual_assign' | 'reassign'
+    targetPlayerId: string
+    reason: string
+  } | null>(null)
+  const [assignNotes, setAssignNotes] = useState('')
+  const [ackOverlap, setAckOverlap] = useState(false)
+
+  const loadCanonicalWorkspace = useCallback(async (targetOffset = unassignedOffset) => {
+    if (!matchId || !jobId) {
+      setMapping(null)
+      setUnassigned([])
+      setUnassignedTotal(0)
+      return
+    }
+    try {
+      setLoading(true)
+      setQueueLoading(true)
+      setError(null)
+      const [mapRes, queueRes] = await Promise.all([
+        fetchCanonicalPlayerMapping(matchId, jobId),
+        fetchTracklets(matchId, {
+          job_id: jobId,
+          assigned_status: 'unassigned',
+          limit: DEFAULT_TRACKLET_PAGE_SIZE,
+          offset: targetOffset,
+        }),
+      ])
+      setMapping(mapRes)
+      const activePlayers = mapRes.players || []
+      setSelectedPlayerId((prev) => {
+        if (prev && activePlayers.some((p) => p.player_id === prev)) return prev
+        const firstMapped = activePlayers.find((p) => p.associated_tracklets_count > 0)
+        return firstMapped?.player_id || activePlayers[0]?.player_id || null
+      })
+
+      const queueRows = queueRes.tracklets || []
+      setUnassigned(queueRows)
+      setUnassignedTotal(queueRes.total ?? queueRows.length)
+      setSelectedTrackletId((prev) => {
+        if (prev != null && queueRows.some((t) => t.track_id === prev)) return prev
+        return queueRows[0]?.track_id ?? null
+      })
+    } catch (err: any) {
+      setError(err?.message || 'Failed to load canonical player mapping workspace.')
+    } finally {
+      setLoading(false)
+      setQueueLoading(false)
+    }
+  }, [matchId, jobId, unassignedOffset])
+
+  useEffect(() => {
+    setUnassignedOffset(0)
+  }, [matchId, jobId])
+
+  useEffect(() => {
+    loadCanonicalWorkspace(unassignedOffset)
+  }, [loadCanonicalWorkspace, unassignedOffset])
+
+  const selectedPlayer: CanonicalPlayerCard | null = useMemo(
+    () => (mapping?.players || []).find((p) => p.player_id === selectedPlayerId) || null,
+    [mapping, selectedPlayerId]
+  )
+
+  const selectedUnassignedTrack = useMemo(
+    () => unassigned.find((t) => t.track_id === selectedTrackletId) || null,
+    [unassigned, selectedTrackletId]
+  )
+
+  const pagination = useMemo(
+    () => computePagination(unassignedTotal, DEFAULT_TRACKLET_PAGE_SIZE, unassignedOffset),
+    [unassignedTotal, unassignedOffset]
+  )
+
+  // Check if assigning/reassigning `assignDialog.track` overlaps any verified tracklet on targetPlayerId
+  const overlapAgainstTarget = useMemo(() => {
+    if (!assignDialog || !mapping) return []
+    const targetPlayer = mapping.players.find((p) => p.player_id === assignDialog.targetPlayerId)
+    if (!targetPlayer) return []
+    const s1 = assignDialog.track.start_frame
+    const e1 = assignDialog.track.end_frame
+    return targetPlayer.associated_tracklets.filter((seg) => {
+      if (seg.original_track_id === assignDialog.track.track_id) return false
+      return Math.max(s1, seg.first_frame) <= Math.min(e1, seg.last_frame)
+    })
+  }, [assignDialog, mapping])
+
+  const executeAssignOrReassign = async () => {
+    if (!assignDialog || !jobId || submitting) return
+    try {
+      setSubmitting(true)
+      setError(null)
+      setNotice(null)
+      const res = await submitIdentityReview(matchId, {
+        track_id: assignDialog.track.track_id,
+        job_id: jobId,
+        action: assignDialog.action,
+        assigned_player_id: assignDialog.targetPlayerId,
+        notes: assignNotes.trim() || assignDialog.reason,
+        reviewer: reviewerName.trim() || 'Analyst',
+        acknowledge_overlap: ackOverlap,
+      })
+      const targetName =
+        mapping?.players.find((p) => p.player_id === assignDialog.targetPlayerId)?.player_name ||
+        assignDialog.targetPlayerId
+      setNotice(
+        `${res.message || `Assigned ${assignDialog.track.tracklet_id} to ${targetName}`} • Memory status: ${
+          res.identity_memory?.memory_health || mapping?.identity_memory?.memory_health || 'updated'
+        }`
+      )
+      setAssignDialog(null)
+      setAssignNotes('')
+      setAckOverlap(false)
+      await loadCanonicalWorkspace(unassignedOffset)
+      await onReviewCommitted()
+    } catch (err: any) {
+      setError(err?.message || 'Failed to persist canonical player assignment.')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  const handleQuickNonAssign = async (track: Tracklet, action: 'mark_unknown' | 'defer') => {
+    if (!jobId || submitting) return
+    try {
+      setSubmitting(true)
+      setError(null)
+      setNotice(null)
+      const res = await submitIdentityReview(matchId, {
+        track_id: track.track_id,
+        job_id: jobId,
+        action,
+        reviewer: reviewerName.trim() || 'Analyst',
+        notes: action === 'mark_unknown' ? 'Marked unknown from Canonical Mapping queue' : 'Deferred for further inspection',
+      })
+      setNotice(res.message || `Recorded ${action} for ${track.tracklet_id || `Track #${track.track_id}`}.`)
+      await loadCanonicalWorkspace(unassignedOffset)
+      await onReviewCommitted()
+    } catch (err: any) {
+      setError(err?.message || `Failed to mark ${action}.`)
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  if (!jobId) {
+    return (
+      <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-8 text-center text-xs text-slate-400">
+        No completed CV pipeline job selected yet. Run CV processing first to inspect canonical player groups.
+      </div>
+    )
+  }
+
+  return (
+    <div className="space-y-5">
+      {/* Header & Summary Strip */}
+      <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-4 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-semibold text-white flex items-center gap-2">
+              <UserCheck className="w-4 h-4 text-emerald-400" />
+              Canonical Roster Player Mapping (Non-Destructive Grouping)
+            </h2>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Group fragmented Stage 9 tracklets under persistent roster-backed canonical players without altering tracking Parquets.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {completedJobs.length > 0 && (
+              <select
+                value={jobId}
+                onChange={(e) => onSelectJob(e.target.value)}
+                aria-label="CV job selector"
+                className="px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200"
+              >
+                {completedJobs.map((j) => (
+                  <option key={j.job_id} value={j.job_id}>
+                    {j.job_id} ({j.pipeline_name})
+                  </option>
+                ))}
+              </select>
+            )}
+            <button
+              type="button"
+              disabled={loading}
+              onClick={() => loadCanonicalWorkspace(unassignedOffset)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-700 hover:border-slate-600 text-xs text-slate-200"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+              Refresh
+            </button>
+          </div>
+        </div>
+
+        {mapping?.summary && (
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs tabular-nums">
+            <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
+              <span className="text-slate-400 block">Verified Canonical Players</span>
+              <span className="text-lg font-bold text-emerald-300">
+                {mapping.summary.unique_verified_canonical_players}
+              </span>
+              <span className="text-[10px] text-slate-500 block">
+                of {mapping.summary.active_roster_players ?? 0} active roster players
+              </span>
+            </div>
+            <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
+              <span className="text-slate-400 block">Verified Mapped Tracklets</span>
+              <span className="text-lg font-bold text-white">
+                {mapping.summary.verified_mapped_tracklets} / {mapping.summary.total_tracklets}
+              </span>
+              <span className="text-[10px] text-slate-500 block">
+                {mapping.summary.verified_tracklet_coverage_pct.toFixed(1)}% coverage
+              </span>
+            </div>
+            <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
+              <span className="text-slate-400 block">Unassigned Tracklets</span>
+              <span className="text-lg font-bold text-amber-300">{mapping.summary.unassigned_tracklets}</span>
+              <span className="text-[10px] text-slate-500 block">
+                {mapping.summary.pending_identity_review_tracklets} pending review
+              </span>
+            </div>
+            <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
+              <span className="text-slate-400 block">Candidates Proposed</span>
+              <span className="text-lg font-bold text-sky-300">{mapping.summary.candidate_available_tracklets}</span>
+              <span className="text-[10px] text-slate-500 block">Unverified suggestions</span>
+            </div>
+            <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
+              <span className="text-slate-400 block">Deferred / Unknown / Rej</span>
+              <span className="text-lg font-bold text-slate-200">
+                {mapping.summary.deferred_tracklets} / {mapping.summary.unknown_tracklets} / {mapping.summary.rejected_tracklets}
+              </span>
+              <span className="text-[10px] text-slate-500 block">Preserved non-assigned states</span>
+            </div>
+            <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
+              <span className="text-slate-400 block">Tracklets / Canonical Player</span>
+              <span className="text-lg font-bold text-white">{mapping.summary.tracklets_per_canonical_player.toFixed(2)}</span>
+              <span className="text-[10px] text-slate-500 block">
+                Memory: {mapping.identity_memory?.memory_health || 'UNINITIALIZED'}
+              </span>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {error && (
+        <div className="bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs px-4 py-3 rounded-lg">
+          {error}
+        </div>
+      )}
+      {notice && (
+        <div className="bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs px-4 py-3 rounded-lg flex items-center gap-2">
+          <Check className="w-4 h-4 shrink-0" />
+          <span>{notice}</span>
+        </div>
+      )}
+
+      {!mapping?.initialized && !loading && (
+        <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-5 text-xs text-amber-100 space-y-1.5">
+          <div className="font-semibold">Tracklet Identity Evidence Not Initialized for {jobId}</div>
+          <p>
+            Click <strong>Extract Crops &amp; Candidates</strong> at the top of Human Review to initialize Stage 9 tracklet crops and enable canonical player mapping.
+          </p>
+        </div>
+      )}
+
+      {/* Main 3-Panel Layout: Teams & Roster Players | Selected Player Timeline | Unassigned Queue */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
+        {/* Left: Roster Overview Grouped by Team (4 cols) */}
+        <section className="xl:col-span-4 bg-slate-900/60 border border-slate-800 rounded-xl p-4 space-y-4">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-semibold text-white flex items-center gap-1.5">
+              <Users className="w-4 h-4 text-emerald-400" />
+              Roster Players by Team
+            </h3>
+            <Link
+              to={`/matches/${matchId}/roster`}
+              className="text-xs text-emerald-400 hover:underline font-medium"
+            >
+              + Manage Roster
+            </Link>
+          </div>
+
+          {mapping && mapping.players.length === 0 ? (
+            <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-4 text-xs text-slate-300 space-y-2">
+              <div className="font-semibold text-white">No Active Roster Players Registered Yet</div>
+              <p className="text-slate-400">
+                Teams ({mapping.teams.map((t) => t.team_name).join(' vs ')}) exist in local storage, but no individual players have been enrolled yet. Add real match roster players on the Roster page to begin canonical mapping.
+              </p>
+              <Link
+                to={`/matches/${matchId}/roster`}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-semibold"
+              >
+                Open Match Roster
+              </Link>
+            </div>
+          ) : (
+            <div className="space-y-4 max-h-[680px] overflow-y-auto pr-1">
+              {(mapping?.teams || []).map((team) => (
+                <div key={team.team_id} className="space-y-2">
+                  <div className="flex items-center justify-between text-xs border-b border-slate-800 pb-1">
+                    <span className="font-semibold text-slate-200">{team.team_name}</span>
+                    <span className="text-[11px] text-slate-500 tabular-nums">
+                      {team.players.length} player(s)
+                    </span>
+                  </div>
+                  {team.players.length === 0 ? (
+                    <div className="text-[11px] text-slate-500 px-2 py-1">No active players on {team.team_name}.</div>
+                  ) : (
+                    team.players.map((p) => {
+                      const selected = p.player_id === selectedPlayerId
+                      return (
+                        <button
+                          key={p.player_id}
+                          type="button"
+                          onClick={() => setSelectedPlayerId(p.player_id)}
+                          className={`w-full text-left p-3 rounded-lg border transition-colors space-y-1 text-xs ${
+                            selected
+                              ? 'bg-emerald-500/10 border-emerald-500/40'
+                              : 'bg-slate-950/60 border-slate-800 hover:border-slate-700'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-white">
+                              {p.player_name} {p.jersey_number ? `#${p.jersey_number}` : ''}
+                            </span>
+                            <StatusBadge status={p.identity_mapping_status} />
+                          </div>
+                          <div className="text-[11px] text-slate-400 flex flex-wrap gap-x-3 tabular-nums">
+                            <span className="font-mono">{p.player_id}</span>
+                            <span>Tracklets: <strong className="text-slate-200">{p.associated_tracklets_count}</strong></span>
+                            <span>
+                              Obs: <strong className="text-slate-200">{p.observed_player_duration_s != null ? `${p.observed_player_duration_s.toFixed(1)}s` : `${p.total_unique_observed_frames}fr`}</strong>
+                            </span>
+                          </div>
+                          <div className="text-[10px] text-slate-500 flex items-center justify-between">
+                            <span>
+                              Refs: {p.eligible_reference_count} eligible / {p.reference_photo_count} photo(s)
+                            </span>
+                            {p.associated_original_track_ids.length > 0 && (
+                              <span className="text-emerald-300 font-mono">
+                                [{p.associated_original_track_ids.join(', ')}]
+                              </span>
+                            )}
+                          </div>
+                        </button>
+                      )
+                    })
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
+        {/* Center + Right: Selected Canonical Player Detail & Unassigned Queue (8 cols) */}
+        <div className="xl:col-span-8 space-y-5">
+          {/* Canonical Player Detail & Chronological Timeline */}
+          <section className="bg-slate-900/60 border border-slate-800 rounded-xl p-4 space-y-4">
+            {!selectedPlayer ? (
+              <div className="text-xs text-slate-400 py-6 text-center">
+                Select an active roster player on the left to inspect verified associated tracklets and reappearance segment gaps.
+              </div>
+            ) : (
+              <>
+                <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-800 pb-3">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-base font-bold text-white">
+                        {selectedPlayer.player_name} {selectedPlayer.jersey_number ? `#${selectedPlayer.jersey_number}` : ''}
+                      </h3>
+                      <StatusBadge status={selectedPlayer.identity_mapping_status} />
+                    </div>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      {selectedPlayer.team_name} • <code className="text-slate-300">{selectedPlayer.player_id}</code> •{' '}
+                      Refs: {selectedPlayer.eligible_reference_count} Swin6 eligible / {selectedPlayer.reference_photo_count} photo(s)
+                    </p>
+                  </div>
+                  <div className="bg-slate-950/80 border border-slate-800 rounded-lg px-3 py-2 text-xs text-emerald-300 font-mono">
+                    {selectedPlayer.summary_line}
+                  </div>
+                </div>
+
+                {selectedPlayer.associated_tracklets.length === 0 ? (
+                  <div className="bg-slate-950/60 border border-slate-800 rounded-lg p-4 text-xs text-slate-400">
+                    No tracklets verified for <strong>{selectedPlayer.player_name}</strong> yet. Select an unassigned tracklet below to inspect its crops and manually map it.
+                  </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    {selectedPlayer.associated_tracklets.map((seg, idx) => {
+                      const nextGap = selectedPlayer.observed_segment_gaps[idx]
+                      return (
+                        <React.Fragment key={seg.tracklet_id}>
+                          <div className="bg-slate-950/75 border border-slate-800 rounded-lg p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                            <div className="flex items-start gap-3">
+                              {seg.crops?.[0]?.url && (
+                                <img
+                                  src={seg.crops[0].url}
+                                  loading="lazy"
+                                  alt={`${seg.tracklet_id} crop`}
+                                  className="w-12 h-16 object-contain rounded bg-slate-900 border border-slate-800 shrink-0"
+                                />
+                              )}
+                              <div className="space-y-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="font-semibold text-white">
+                                    Tracklet #{seg.original_track_id} ({seg.tracklet_id})
+                                  </span>
+                                  <StatusBadge status={seg.canonical_source || seg.lifecycle_state} />
+                                </div>
+                                <div className="text-slate-300 tabular-nums">
+                                  {formatVideoTimestamp(seg.first_timestamp_s, seg.first_frame)} –{' '}
+                                  {formatVideoTimestamp(seg.last_timestamp_s, seg.last_frame)} •{' '}
+                                  Frames {seg.first_frame}–{seg.last_frame} ({seg.observed_duration_s != null ? `${seg.observed_duration_s.toFixed(1)}s` : `${seg.unique_observed_frames}fr`})
+                                </div>
+                                <div className="text-[11px] text-slate-400 tabular-nums">
+                                  Genuine detections: <strong>{seg.genuine_observation_count}</strong> •{' '}
+                                  Appearance: <strong>{seg.appearance_status}</strong> •{' '}
+                                  Review: <code className="text-slate-300">{seg.review_id}</code> ({seg.reviewer})
+                                </div>
+                                {seg.evidence_warnings?.length > 0 && (
+                                  <div className="text-[10px] text-amber-300">
+                                    Warnings: {seg.evidence_warnings.join(' • ')}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+
+                            {mapping && mapping.players.length > 1 && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const alt = mapping.players.find((p) => p.player_id !== selectedPlayer.player_id)
+                                  if (!alt) return
+                                  setAssignDialog({
+                                    track: {
+                                      track_id: seg.original_track_id,
+                                      tracklet_id: seg.tracklet_id,
+                                      start_frame: seg.first_frame,
+                                      end_frame: seg.last_frame,
+                                      first_timestamp_s: seg.first_timestamp_s,
+                                      last_timestamp_s: seg.last_timestamp_s,
+                                      appearance_status: seg.appearance_status,
+                                      crops: seg.crops,
+                                    },
+                                    action: 'reassign',
+                                    targetPlayerId: alt.player_id,
+                                    reason: `Reassigned from ${selectedPlayer.player_name} inside Canonical Player Mapping`,
+                                  })
+                                  setAssignNotes('')
+                                  setAckOverlap(false)
+                                }}
+                                className="px-2.5 py-1.5 rounded border border-slate-700 hover:border-slate-600 text-[11px] text-slate-200 shrink-0"
+                              >
+                                Reassign
+                              </button>
+                            )}
+                          </div>
+
+                          {nextGap && (
+                            <div className="flex items-center gap-2 px-3 py-1.5 text-[11px] text-slate-400 bg-slate-900/40 border border-dashed border-slate-800 rounded">
+                              <Clock className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                              <span className="tabular-nums">
+                                <strong className={nextGap.overlaps ? 'text-rose-300' : 'text-sky-300'}>
+                                  {nextGap.overlaps
+                                    ? `Overlap: ${Math.abs(nextGap.gap_frames)} frames`
+                                    : `+${nextGap.gap_seconds != null ? `${nextGap.gap_seconds.toFixed(2)}s` : `${nextGap.gap_frames}fr`} observed segment gap`}
+                                </strong>{' '}
+                                ({nextGap.gap_label} • frames {nextGap.from_end_frame} → {nextGap.to_start_frame}) —{' '}
+                                {nextGap.note}
+                              </span>
+                            </div>
+                          )}
+                        </React.Fragment>
+                      )
+                    })}
+                  </div>
+                )}
+              </>
+            )}
+          </section>
+
+          {/* Unassigned Tracklet Queue & Inspection */}
+          <section className="bg-slate-900/60 border border-slate-800 rounded-xl p-4 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-white flex items-center gap-1.5">
+                  <Layers className="w-4 h-4 text-amber-400" />
+                  Unassigned Tracklets Queue ({unassignedTotal})
+                </h3>
+                <p className="text-[11px] text-slate-400">
+                  Tracklets without a verified canonical player mapping. Inspect crops before assigning, marking unknown, or deferring.
+                </p>
+              </div>
+              {unassignedTotal > 0 && (
+                <div className="text-[11px] text-slate-400 tabular-nums">
+                  Showing {pagination.startRecord}–{pagination.endRecord} of {pagination.total}
+                </div>
+              )}
+            </div>
+
+            {queueLoading && unassigned.length === 0 ? (
+              <div className="py-8 flex items-center justify-center gap-2 text-xs text-slate-400">
+                <Loader2 className="w-4 h-4 animate-spin text-emerald-400" />
+                Loading unassigned tracklets...
+              </div>
+            ) : unassigned.length === 0 ? (
+              <div className="bg-slate-950/60 border border-slate-800 rounded-lg p-4 text-xs text-slate-400">
+                {mapping?.initialized
+                  ? 'All initialized tracklets currently hold a verified canonical player mapping.'
+                  : 'Initialize tracklet evidence to inspect unassigned tracklets.'}
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                {/* Paginated List */}
+                <div className="space-y-2">
+                  <div className="space-y-1.5 max-h-[380px] overflow-y-auto pr-1">
+                    {unassigned.map((t) => {
+                      const active = t.track_id === selectedTrackletId
+                      return (
+                        <button
+                          key={t.track_id}
+                          type="button"
+                          onClick={() => setSelectedTrackletId(t.track_id)}
+                          className={`w-full text-left p-2.5 rounded-lg border text-xs transition-colors flex items-center justify-between gap-2 ${
+                            active
+                              ? 'bg-emerald-500/10 border-emerald-500/40'
+                              : 'bg-slate-950/60 border-slate-800 hover:border-slate-700'
+                          }`}
+                        >
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="font-semibold text-white tabular-nums flex items-center gap-2">
+                              <span>{t.tracklet_id || `#${t.track_id}`}</span>
+                              <StatusBadge status={t.lifecycle_state || t.human_review_status} />
+                            </div>
+                            <div className="text-[11px] text-slate-400 tabular-nums">
+                              Frames {t.start_frame}–{t.end_frame} ({t.duration_seconds.toFixed(1)}s) •{' '}
+                              {t.embedding_quality || 'unknown'}
+                            </div>
+                          </div>
+                          {t.crops?.[0]?.url && (
+                            <img
+                              src={t.crops[0].url}
+                              loading="lazy"
+                              alt=""
+                              className="w-9 h-12 object-contain rounded bg-slate-900 border border-slate-800 shrink-0"
+                            />
+                          )}
+                        </button>
+                      )
+                    })}
+                  </div>
+
+                  {pagination.totalPages > 1 && (
+                    <div className="flex items-center justify-between pt-2 border-t border-slate-800 text-[11px] text-slate-300">
+                      <span className="tabular-nums">
+                        Page {pagination.currentPage} / {pagination.totalPages}
+                      </span>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          disabled={!pagination.hasPrev}
+                          onClick={() => setUnassignedOffset(Math.max(0, unassignedOffset - DEFAULT_TRACKLET_PAGE_SIZE))}
+                          className="p-1 rounded border border-slate-800 bg-slate-950 disabled:opacity-40"
+                          aria-label="Previous unassigned tracklets page"
+                        >
+                          <ChevronLeft className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!pagination.hasNext}
+                          onClick={() => setUnassignedOffset(unassignedOffset + DEFAULT_TRACKLET_PAGE_SIZE)}
+                          className="p-1 rounded border border-slate-800 bg-slate-950 disabled:opacity-40"
+                          aria-label="Next unassigned tracklets page"
+                        >
+                          <ChevronRight className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Selected Unassigned Tracklet Evidence & Actions */}
+                {selectedUnassignedTrack ? (
+                  <div className="bg-slate-950/75 border border-slate-800 rounded-xl p-3.5 space-y-3 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <h4 className="font-semibold text-white">
+                          Inspect {selectedUnassignedTrack.tracklet_id || `Track #${selectedUnassignedTrack.track_id}`}
+                        </h4>
+                        <p className="text-[11px] text-slate-400 tabular-nums">
+                          {formatVideoTimestamp(selectedUnassignedTrack.first_timestamp_s, selectedUnassignedTrack.start_frame)} –{' '}
+                          {formatVideoTimestamp(selectedUnassignedTrack.last_timestamp_s, selectedUnassignedTrack.end_frame)} •{' '}
+                          Swin6 valid: {selectedUnassignedTrack.valid_embedding_count ?? 0}
+                        </p>
+                      </div>
+                      <StatusBadge status={selectedUnassignedTrack.lifecycle_state || selectedUnassignedTrack.human_review_status} />
+                    </div>
+
+                    {selectedUnassignedTrack.crops && selectedUnassignedTrack.crops.length > 0 ? (
+                      <div className="grid grid-cols-3 gap-2">
+                        {selectedUnassignedTrack.crops.slice(0, 6).map((crp) => (
+                          <div key={crp.crop_id} className="bg-slate-900 border border-slate-800 rounded p-1 text-[10px]">
+                            {crp.url ? (
+                              <img
+                                src={crp.url}
+                                loading="lazy"
+                                alt={`${crp.slot} f${crp.frame_id}`}
+                                className="w-full h-24 object-contain rounded"
+                              />
+                            ) : (
+                              <div className="h-24 flex items-center justify-center text-slate-500">No crop</div>
+                            )}
+                            <div className="flex justify-between text-slate-400 mt-1 tabular-nums">
+                              <span className="uppercase">{crp.slot}</span>
+                              <span>f{crp.frame_id}</span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="bg-slate-900/60 border border-slate-800 rounded p-3 text-[11px] text-slate-400">
+                        No representative crops stored for this tracklet.
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        disabled={submitting || !mapping?.players?.length}
+                        onClick={() => {
+                          const targetId = selectedPlayer?.player_id || mapping?.players?.[0]?.player_id || ''
+                          if (!targetId) return
+                          setAssignDialog({
+                            track: {
+                              track_id: selectedUnassignedTrack.track_id,
+                              tracklet_id: selectedUnassignedTrack.tracklet_id,
+                              start_frame: selectedUnassignedTrack.start_frame,
+                              end_frame: selectedUnassignedTrack.end_frame,
+                              first_timestamp_s: selectedUnassignedTrack.first_timestamp_s,
+                              last_timestamp_s: selectedUnassignedTrack.last_timestamp_s,
+                              appearance_status: selectedUnassignedTrack.embedding_quality || undefined,
+                              crops: selectedUnassignedTrack.crops,
+                            },
+                            action: 'manual_assign',
+                            targetPlayerId: targetId,
+                            reason: `Manual canonical mapping from unassigned tracklet queue`,
+                          })
+                          setAssignNotes('')
+                          setAckOverlap(false)
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-semibold disabled:opacity-45"
+                      >
+                        <UserPlus className="w-3.5 h-3.5" />
+                        {selectedPlayer
+                          ? `Assign to ${selectedPlayer.player_name}`
+                          : 'Assign to Roster Player'}
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={submitting}
+                        onClick={() => handleQuickNonAssign(selectedUnassignedTrack, 'mark_unknown')}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-300 hover:bg-amber-500/20 disabled:opacity-45"
+                      >
+                        <HelpCircle className="w-3.5 h-3.5" />
+                        Unknown
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={submitting}
+                        onClick={() => handleQuickNonAssign(selectedUnassignedTrack, 'defer')}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-700 text-slate-300 hover:border-slate-600 disabled:opacity-45"
+                      >
+                        <Clock className="w-3.5 h-3.5" />
+                        Defer
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            )}
+          </section>
+        </div>
+      </div>
+
+      {/* Explicit Confirmation Modal for Canonical Manual Assign / Reassign */}
+      {assignDialog && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4" role="dialog" aria-modal="true">
+          <div className="bg-slate-900 border border-slate-800 rounded-xl w-full max-w-lg shadow-2xl p-5 space-y-4 text-xs">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <div className="font-semibold text-sm text-white flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                {assignDialog.action === 'reassign' ? 'Confirm Canonical Reassignment' : 'Confirm Canonical Player Assignment'}
+              </div>
+              <button
+                type="button"
+                onClick={() => setAssignDialog(null)}
+                className="p-1 text-slate-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-3 space-y-1.5">
+              <div className="flex items-center gap-2 text-white font-semibold">
+                <span>{assignDialog.track.tracklet_id || `Track #${assignDialog.track.track_id}`}</span>
+                <ArrowRight className="w-3.5 h-3.5 text-emerald-400" />
+                <span className="text-emerald-300">
+                  {mapping?.players.find((p) => p.player_id === assignDialog.targetPlayerId)?.player_name}
+                </span>
+              </div>
+              <p className="text-slate-400">
+                Action: <code>{assignDialog.action}</code> • Frames {assignDialog.track.start_frame}–{assignDialog.track.end_frame} •
+                Preserves Stage 9 tracklet ID &amp; refreshes PlayerIdentityMemory cleanly.
+              </p>
+            </div>
+
+            <label className="block space-y-1">
+              <span className="text-slate-300 font-medium">Target Roster Player *</span>
+              <select
+                value={assignDialog.targetPlayerId}
+                onChange={(e) => setAssignDialog({ ...assignDialog, targetPlayerId: e.target.value })}
+                className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-xs text-white"
+              >
+                {(roster?.players || [])
+                  .filter((p) => p.status === 'active')
+                  .map((p) => {
+                    const team = roster?.teams.find((t) => t.team_id === p.team_id)
+                    return (
+                      <option key={p.player_id} value={p.player_id}>
+                        {p.player_name} {p.jersey_number ? `(#${p.jersey_number})` : ''} — {team?.team_name || p.team_id}
+                      </option>
+                    )
+                  })}
+              </select>
+            </label>
+
+            {overlapAgainstTarget.length > 0 && (
+              <div className="bg-rose-500/10 border border-rose-500/30 rounded-lg p-3 space-y-2 text-rose-200">
+                <div className="font-semibold flex items-center gap-1.5">
+                  <AlertTriangle className="w-4 h-4 text-rose-400" />
+                  Temporal Overlap Warning
+                </div>
+                <p>
+                  This tracklet overlaps in frames with{' '}
+                  {overlapAgainstTarget.map((o) => `${o.tracklet_id} (${o.first_frame}–${o.last_frame})`).join(', ')} already
+                  assigned to this player. The backend blocks overlapping assignments unless explicitly acknowledged.
+                </p>
+                <label className="flex items-center gap-2 cursor-pointer text-rose-100">
+                  <input
+                    type="checkbox"
+                    checked={ackOverlap}
+                    onChange={(e) => setAckOverlap(e.target.checked)}
+                    className="accent-rose-500"
+                  />
+                  Acknowledge frame overlap for this assignment
+                </label>
+              </div>
+            )}
+
+            <label className="block space-y-1">
+              <span className="text-slate-300 font-medium">Operator Verification Note</span>
+              <input
+                type="text"
+                value={assignNotes}
+                onChange={(e) => setAssignNotes(e.target.value)}
+                placeholder={assignDialog.reason}
+                className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-xs text-white"
+              />
+            </label>
+
+            <div className="flex justify-end gap-2.5 pt-2 border-t border-slate-800">
+              <button
+                type="button"
+                onClick={() => setAssignDialog(null)}
+                className="px-3.5 py-1.5 rounded-lg border border-slate-700 text-slate-300"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={submitting || (overlapAgainstTarget.length > 0 && !ackOverlap)}
+                onClick={executeAssignOrReassign}
+                className="px-4 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-semibold disabled:opacity-45"
+              >
+                {submitting ? 'Saving...' : assignDialog.action === 'reassign' ? 'Confirm Reassignment' : 'Confirm Manual Assignment'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}

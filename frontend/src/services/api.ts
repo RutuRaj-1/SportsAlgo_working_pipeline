@@ -2,6 +2,7 @@
 import type {
   AnnotatedVideoInfo,
   AnalysisSummary,
+  CanonicalPlayerMappingResponse,
   DashboardStats,
   HumanReviewSubmitPayload,
   IdentityReviewRecord,
@@ -465,6 +466,7 @@ export async function fetchTracklets(
   filters?: {
     lifecycle_state?: string
     review_status?: string
+    assigned_status?: 'all' | 'assigned' | 'unassigned' | string
     team?: string
     job_id?: string
     limit?: number
@@ -490,6 +492,9 @@ export async function fetchTracklets(
   }
   if (filters?.review_status && filters.review_status !== 'all' && filters.review_status !== 'All' && filters.review_status !== 'ALL') {
     params.append('review_status', filters.review_status)
+  }
+  if (filters?.assigned_status && filters.assigned_status !== 'all' && filters.assigned_status !== 'All' && filters.assigned_status !== 'ALL') {
+    params.append('assigned_status', filters.assigned_status)
   }
   if (filters?.team && filters.team !== 'all' && filters.team !== 'All' && filters.team !== 'ALL') {
     params.append('team', filters.team)
@@ -952,6 +957,14 @@ export async function fetchJobLineage(matchId: string, jobId: string): Promise<a
   return request<any>(`/matches/${matchId}/jobs/${jobId}/lineage`)
 }
 
+export async function fetchCanonicalPlayerMapping(
+  matchId: string,
+  jobId?: string | null
+): Promise<CanonicalPlayerMappingResponse> {
+  const qs = jobId ? `?job_id=${encodeURIComponent(jobId)}` : ''
+  return request<CanonicalPlayerMappingResponse>(`/matches/${matchId}/canonical-players${qs}`)
+}
+
 export async function generateJobAnnotatedVideo(
   matchId: string,
   jobId: string,
@@ -1149,4 +1162,5 @@ export const api = {
   fetchVerifiedReferences,
   getVerifiedReferences: fetchVerifiedReferences,
   generateJobAnnotatedVideo,
+  fetchCanonicalPlayerMapping,
 }

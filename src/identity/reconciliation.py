@@ -36,7 +36,7 @@ from src.storage.local_store import (
 from .evidence_access import load_evidence, output_directory
 from .evidence_contracts import EVIDENCE_MANIFEST
 from .evidence_provenance import STAGE2B, STAGE9, artifact_hash
-from .human_review import IdentityDecisionState, get_job_decision_state_map
+from .human_review import IdentityDecisionState, get_job_decision_state_map, list_review_audit_history
 from .memory_sources import feature_space, load_tracklet_evidence
 from .player_memory import PlayerIdentityMemory, _digest
 from .rolling_memory import MemoryPolicy, json_bytes
@@ -1602,6 +1602,202 @@ class ShadowReconciliationService:
             "warnings": warnings,
         }
 
+    def _resolve_canonical_context(self, job_id: str) -> Dict[str, Any]:
+        """Load authoritative roster, tracklet spans, active decisions, and cannot-link sets once per request."""
+        roster = RosterManager(self.store).get_roster(self.match_id)
+        players_by_id = {p.player_id: p for p in roster.players}
+        teams_by_id = {t.team_id: t for t in roster.teams}
+        decisions_by_trk = get_job_decision_state_map(self.match_id, job_id, store=self.store)
+
+        idx_path = output_directory(self.store, self.match_id, job_id) / "identity" / "tracklets_index.json"
+        trk_by_id: Dict[str, Dict[str, Any]] = {}
+        if idx_path.is_file():
+            try:
+                idx_data = json.loads(idx_path.read_text(encoding="utf-8"))
+                trk_by_id = {t["tracklet_id"]: t for t in idx_data.get("tracklets", [])}
+            except Exception:
+                trk_by_id = {}
+
+        cannot_link_pairs: Set[Tuple[str, str]] = set()
+        try:
+            for item in self.memory.get_cannot_link_history():
+                if item.get("job_id") == job_id and item.get("tracklet_id") and item.get("player_id"):
+                    cannot_link_pairs.add((str(item["tracklet_id"]), str(item["player_id"])))
+        except StorageError:
+            pass
+        for event in list_review_audit_history(self.match_id, job_id=job_id, append_order=True, store=self.store):
+            if event.get("action") == "reject":
+                rej_pid = event.get("rejected_player_id") or (
+                    ((event.get("evidence_snapshot") or {}).get("candidate_snapshot") or {}).get("candidate_player_id")
+                )
+                if rej_pid and event.get("tracklet_id"):
+                    cannot_link_pairs.add((str(event["tracklet_id"]), str(rej_pid)))
+
+        return {
+            "players_by_id": players_by_id,
+            "teams_by_id": teams_by_id,
+            "decisions_by_trk": decisions_by_trk,
+            "trk_by_id": trk_by_id,
+            "cannot_link_pairs": cannot_link_pairs,
+        }
+
+    def _enrich_candidate_with_canonical_resolution(
+        self,
+        cand: Dict[str, Any],
+        ctx: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        decisions_by_trk = ctx["decisions_by_trk"]
+        players_by_id = ctx["players_by_id"]
+        teams_by_id = ctx["teams_by_id"]
+        trk_by_id = ctx["trk_by_id"]
+        cannot_link_pairs = ctx["cannot_link_pairs"]
+
+        src_trk_id = str(cand["source_tracklet_id"])
+        src_dec = decisions_by_trk.get(src_trk_id)
+        updated = dict(cand)
+        if src_dec:
+            updated.update(
+                {
+                    "review_status": src_dec["lifecycle_state"],
+                    "human_review_event_id": src_dec.get("review_id"),
+                    "canonical_player_id": (
+                        src_dec.get("assigned_player_id")
+                        if src_dec.get("lifecycle_state") in {"CONFIRMED", "MANUALLY_ASSIGNED"}
+                        else None
+                    ),
+                }
+            )
+
+        blocked_reasons: List[str] = []
+        overlapping_tracklets: List[Dict[str, Any]] = []
+        proposed_player_id: Optional[str] = None
+        anchor_trk_id: Optional[str] = None
+        anchor_dec: Optional[Dict[str, Any]] = None
+
+        if cand.get("candidate_type") == ReconciliationCandidateType.PLAYER_REAPPEARANCE_CANDIDATE.value:
+            proposed_player_id = cand.get("target_player_id")
+        else:
+            anchor_trk_id = cand.get("target_tracklet_id")
+            if anchor_trk_id:
+                anchor_dec = decisions_by_trk.get(anchor_trk_id)
+                if not anchor_dec:
+                    blocked_reasons.append("UNVERIFIED_SOURCE_TRACKLET")
+                elif anchor_dec.get("lifecycle_state") in {"CONFIRMED", "MANUALLY_ASSIGNED"} and anchor_dec.get(
+                    "assigned_player_id"
+                ):
+                    proposed_player_id = str(anchor_dec["assigned_player_id"])
+                elif anchor_dec.get("previous_player_id"):
+                    blocked_reasons.append("STALE_OR_REVOKED_SOURCE")
+                else:
+                    blocked_reasons.append("UNVERIFIED_SOURCE_TRACKLET")
+            else:
+                blocked_reasons.append("UNVERIFIED_SOURCE_TRACKLET")
+
+            # Strict causal safeguard: anchor tracklet must strictly precede query tracklet
+            if cand.get("reconciliation_mode") == "CAUSAL":
+                gap_s = cand.get("temporal_gap_seconds")
+                src_m = trk_by_id.get(src_trk_id)
+                anc_m = trk_by_id.get(anchor_trk_id) if anchor_trk_id else None
+                chron_ok = gap_s is not None and float(gap_s) > 0.0
+                if src_m and anc_m and int(anc_m["last_frame"]) >= int(src_m["first_frame"]):
+                    chron_ok = False
+                if not chron_ok:
+                    blocked_reasons.append("CAUSAL_FUTURE_ANCHOR_BLOCKED")
+
+        plr = players_by_id.get(proposed_player_id) if proposed_player_id else None
+        if proposed_player_id and (plr is None or plr.status != "active"):
+            blocked_reasons.append("INACTIVE_ROSTER_PLAYER")
+
+        ev_status = str(cand.get("evidence_quality_status") or "").upper()
+        if cand.get("eligible") is False or ev_status in {"NO_USABLE_EVIDENCE", "INELIGIBLE_EVIDENCE", "UNAVAILABLE"}:
+            blocked_reasons.append("INELIGIBLE_EVIDENCE")
+
+        if src_dec and src_dec.get("lifecycle_state") in {"CONFIRMED", "MANUALLY_ASSIGNED"}:
+            blocked_reasons.append("EXISTING_CONFIRMED_IDENTITY_CONFLICT")
+
+        if (
+            cand.get("cannot_link_blocked")
+            or cand.get("decision_state") == "REJECTED_ASSOCIATION"
+            or (src_dec and cand["candidate_id"] in src_dec.get("rejected_candidate_ids", []))
+            or (src_dec and proposed_player_id and proposed_player_id in src_dec.get("rejected_player_ids", []))
+            or (proposed_player_id and (src_trk_id, proposed_player_id) in cannot_link_pairs)
+        ):
+            blocked_reasons.append("CANNOT_LINK_BLOCKED")
+
+        flags = set(cand.get("conflict_flags") or [])
+        if {"TEMPORAL_OVERLAP_CONFLICT", "CONFIRMED_PLAYER_TEMPORAL_OVERLAP"} & flags:
+            blocked_reasons.append("TEMPORAL_OVERLAP_CONFLICT")
+
+        src_meta = trk_by_id.get(src_trk_id)
+        if proposed_player_id and src_meta:
+            s1, e1 = int(src_meta["first_frame"]), int(src_meta["last_frame"])
+            for other_trk_id, other_dec in decisions_by_trk.items():
+                if other_trk_id == src_trk_id:
+                    continue
+                if other_dec.get("lifecycle_state") not in {"CONFIRMED", "MANUALLY_ASSIGNED"}:
+                    continue
+                if other_dec.get("assigned_player_id") != proposed_player_id:
+                    continue
+                other_meta = trk_by_id.get(other_trk_id)
+                if not other_meta:
+                    continue
+                s2, e2 = int(other_meta["first_frame"]), int(other_meta["last_frame"])
+                if max(s1, s2) <= min(e1, e2):
+                    overlapping_tracklets.append(
+                        {
+                            "tracklet_id": other_trk_id,
+                            "track_id": other_meta.get("original_track_id"),
+                            "overlap_frames": int(min(e1, e2) - max(s1, s2) + 1),
+                        }
+                    )
+            if overlapping_tracklets and "TEMPORAL_OVERLAP_CONFLICT" not in blocked_reasons:
+                blocked_reasons.append("TEMPORAL_OVERLAP_CONFLICT")
+
+        if plr and cand.get("target_team_id") and cand.get("target_team_id") != plr.team_id:
+            blocked_reasons.append("TEAM_CONSTRAINT_MISMATCH")
+
+        dedup_reasons: List[str] = []
+        for r in blocked_reasons:
+            if r not in dedup_reasons:
+                dedup_reasons.append(r)
+
+        eligible_canonical = bool(proposed_player_id and plr and plr.status == "active" and len(dedup_reasons) == 0)
+        if eligible_canonical:
+            resolution_status = (
+                "DIRECT_PLAYER_CANDIDATE"
+                if cand.get("candidate_type") == ReconciliationCandidateType.PLAYER_REAPPEARANCE_CANDIDATE.value
+                else "VERIFIED_SOURCE_PLAYER"
+            )
+            required_action: Optional[str] = (
+                "confirm"
+                if cand.get("candidate_type") == ReconciliationCandidateType.PLAYER_REAPPEARANCE_CANDIDATE.value
+                else "manual_assign"
+            )
+        else:
+            resolution_status = dedup_reasons[0] if dedup_reasons else "UNRESOLVED"
+            required_action = None
+
+        team_obj = teams_by_id.get(plr.team_id) if plr else None
+        updated["canonical_resolution"] = {
+            "eligible_for_canonical_assignment": eligible_canonical,
+            "resolution_status": resolution_status,
+            "blocked_reasons": dedup_reasons,
+            "required_action": required_action,
+            "resolved_player_id": plr.player_id if plr else proposed_player_id,
+            "resolved_player_name": plr.player_name if plr else (anchor_dec.get("assigned_player_name") if anchor_dec else cand.get("target_player_name")),
+            "resolved_jersey_number": plr.jersey_number if plr else None,
+            "resolved_team_id": plr.team_id if plr else None,
+            "resolved_team_name": team_obj.team_name if team_obj else None,
+            "anchor_tracklet_id": anchor_trk_id,
+            "anchor_track_id": cand.get("target_tracklet_source_id"),
+            "anchor_review_id": anchor_dec.get("review_id") if anchor_dec else None,
+            "anchor_lifecycle_state": anchor_dec.get("lifecycle_state") if anchor_dec else None,
+            "anchor_action": anchor_dec.get("action") if anchor_dec else None,
+            "anchor_verified_at": anchor_dec.get("timestamp") if anchor_dec else None,
+            "overlapping_tracklets": overlapping_tracklets,
+        }
+        return updated
+
     def get_reconciliation_candidates(
         self,
         job_id: str,
@@ -1629,22 +1825,10 @@ class ShadowReconciliationService:
             raise StorageConflictError("; ".join(status.get("warnings") or ["Corrupt reconciliation artifacts."]))
 
         bundle = self._load_run_bundle(status["reconciliation_run_id"])
-        decisions_by_trk = get_job_decision_state_map(self.match_id, job_id, store=self.store)
+        ctx = self._resolve_canonical_context(job_id)
         filtered = []
         for cand in bundle["candidates"]:
-            # Reflect latest authoritative review state dynamically without losing candidate record
-            dec = decisions_by_trk.get(cand["source_tracklet_id"])
-            if dec:
-                cand = {
-                    **cand,
-                    "review_status": dec["lifecycle_state"],
-                    "human_review_event_id": dec.get("review_id"),
-                    "canonical_player_id": (
-                        dec.get("assigned_player_id")
-                        if dec.get("lifecycle_state") in {"CONFIRMED", "MANUALLY_ASSIGNED"}
-                        else None
-                    ),
-                }
+            cand = self._enrich_candidate_with_canonical_resolution(cand, ctx)
             if tracklet_id and cand["source_tracklet_id"] != tracklet_id:
                 continue
             if candidate_type and cand["candidate_type"] != candidate_type:
@@ -1688,19 +1872,8 @@ class ShadowReconciliationService:
         cand = next((c for c in bundle["candidates"] if c["candidate_id"] == candidate_id), None)
         if not cand:
             raise StorageNotFoundError(f"Candidate '{candidate_id}' not found in reconciliation run.")
-        decisions_by_trk = get_job_decision_state_map(self.match_id, job_id, store=self.store)
-        dec = decisions_by_trk.get(cand["source_tracklet_id"])
-        if dec:
-            cand = {
-                **cand,
-                "review_status": dec["lifecycle_state"],
-                "human_review_event_id": dec.get("review_id"),
-                "canonical_player_id": (
-                    dec.get("assigned_player_id")
-                    if dec.get("lifecycle_state") in {"CONFIRMED", "MANUALLY_ASSIGNED"}
-                    else None
-                ),
-            }
+        ctx = self._resolve_canonical_context(job_id)
+        cand = self._enrich_candidate_with_canonical_resolution(cand, ctx)
         rel_cmps = [
             c
             for c in bundle["comparisons"]

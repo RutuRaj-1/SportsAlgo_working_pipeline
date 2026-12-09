@@ -362,11 +362,14 @@ export const AnalysisWorkspacePage: React.FC = () => {
         </div>
       ) : (
         <>
-          {/* Real Analysis Summary KPIs */}
+          {/* Real Tracking Telemetry KPIs */}
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-            <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-4">
+            <div
+              className="bg-slate-900/70 border border-slate-800 rounded-xl p-4"
+              title="Individual YOLO player detections after NMS across processed frames (frame-level observations, not unique players)."
+            >
               <div className="flex items-center justify-between text-xs text-slate-400">
-                <span>Total Detections</span>
+                <span>Detection Observations</span>
                 <Film className="w-4 h-4 text-sky-400" />
               </div>
               <div className="text-2xl font-bold text-white tabular-nums mt-2">
@@ -377,16 +380,19 @@ export const AnalysisWorkspacePage: React.FC = () => {
               </div>
             </div>
 
-            <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-4">
+            <div
+              className="bg-slate-900/70 border border-slate-800 rounded-xl p-4"
+              title="Final Stage 9 continuous/stitched trajectory fragments (one physical player may have multiple fragmented tracklets across occlusions)."
+            >
               <div className="flex items-center justify-between text-xs text-slate-400">
-                <span>Tracklets / Persistent</span>
+                <span>Final Stage 9 Tracklets</span>
                 <Layers className="w-4 h-4 text-emerald-400" />
               </div>
               <div className="text-2xl font-bold text-white tabular-nums mt-2">
                 {summary.total_tracklets.toLocaleString()}
               </div>
               <div className="text-[11px] text-slate-500 mt-1 tabular-nums">
-                {summary.persistent_tracks_count} persistent • mean {summary.mean_track_length_seconds.toFixed(1)}s
+                {summary.persistent_tracks_count} stage_9 fragments • mean {summary.mean_track_length_seconds.toFixed(1)}s
               </div>
             </div>
 
@@ -403,19 +409,94 @@ export const AnalysisWorkspacePage: React.FC = () => {
               </div>
             </div>
 
-            <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-4">
+            <div
+              className="bg-slate-900/70 border border-slate-800 rounded-xl p-4"
+              title="Tracklets with human-verified canonical identity assignments (CONFIRMED or MANUALLY_ASSIGNED). Distinct from unique canonical roster players."
+            >
               <div className="flex items-center justify-between text-xs text-slate-400">
-                <span>Human Verification</span>
+                <span>Human Verification (Tracklets)</span>
                 <CheckCircle2 className="w-4 h-4 text-emerald-400" />
               </div>
               <div className="text-2xl font-bold text-white tabular-nums mt-2">
                 {summary.reviews.confirmed} / {summary.reviews.confirmed + summary.reviews.pending}
               </div>
               <div className="text-[11px] text-slate-500 mt-1 tabular-nums">
-                {summary.reviews.pending} pending analyst review
+                {summary.reviews.pending} unassigned tracklet(s) • {summary.reviews.lifecycle_completed ?? summary.reviews.confirmed} lifecycle completed
               </div>
             </div>
           </div>
+
+          {/* Separate Canonical Player Identity Statistics (Never Mixed With Raw Track Counts) */}
+          {summary.canonical_summary && (
+            <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-semibold text-white">
+                    Canonical Player Identity Mapping Summary
+                  </h2>
+                  <p className="text-xs text-slate-400">
+                    Derived from verified roster player assignments only. Unverified reconciliation candidates never count as verified players.
+                  </p>
+                </div>
+                <Link
+                  to={`/matches/${matchId}/review`}
+                  className="text-xs text-emerald-400 hover:underline font-medium"
+                >
+                  Open Canonical Player Mapping →
+                </Link>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-xs tabular-nums">
+                <div
+                  className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5"
+                  title="Distinct active roster players with at least one verified tracklet mapping."
+                >
+                  <span className="text-slate-500 block">Verified Canonical Players</span>
+                  <span className="text-white font-semibold text-base">
+                    {summary.canonical_summary.unique_verified_canonical_players}
+                  </span>
+                </div>
+                <div
+                  className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5"
+                  title="Stage 9 tracklets linked to a verified roster player divided by eligible tracklets."
+                >
+                  <span className="text-slate-500 block">Verified Linked Tracklets</span>
+                  <span className="text-emerald-300 font-semibold text-base">
+                    {summary.canonical_summary.verified_mapped_tracklets} / {summary.canonical_summary.total_tracklets} ({summary.canonical_summary.verified_tracklet_coverage_pct.toFixed(1)}%)
+                  </span>
+                </div>
+                <div
+                  className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5"
+                  title="Stage 9 tracklets without an active verified canonical player mapping."
+                >
+                  <span className="text-slate-500 block">Unassigned Tracklets</span>
+                  <span className="text-amber-300 font-semibold text-base">
+                    {summary.canonical_summary.unassigned_tracklets}
+                  </span>
+                </div>
+                <div
+                  className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5"
+                  title="Unreviewed tracklets awaiting human inspection."
+                >
+                  <span className="text-slate-500 block">Pending Identity Review</span>
+                  <span className="text-white font-semibold text-base">
+                    {summary.canonical_summary.pending_identity_review_tracklets}
+                  </span>
+                </div>
+                <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
+                  <span className="text-slate-500 block">Rejected / Def / Unk</span>
+                  <span className="text-white font-semibold text-base">
+                    {summary.canonical_summary.rejected_tracklets} / {summary.canonical_summary.deferred_tracklets} / {summary.canonical_summary.unknown_tracklets}
+                  </span>
+                </div>
+                <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-2.5">
+                  <span className="text-slate-500 block">Tracklets / Player</span>
+                  <span className="text-white font-semibold text-base">
+                    {summary.canonical_summary.tracklets_per_canonical_player.toFixed(2)}
+                  </span>
+                </div>
+              </div>
+            </div>
+          )}
 
           {summary.scientific_integrity && (
             <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-4 flex flex-wrap items-center gap-4 text-xs text-slate-300">
@@ -634,11 +715,21 @@ export const AnalysisWorkspacePage: React.FC = () => {
                       {playerAnalytics.per_player.map((p) => (
                         <tr key={p.player_id}>
                           <td className="py-2.5 px-3 font-semibold text-white">
-                            {p.player_name} {p.jersey_number ? `#${p.jersey_number}` : ''}
+                            <div>{p.player_name} {p.jersey_number ? `#${p.jersey_number}` : ''}</div>
+                            {p.summary_line && (
+                              <div className="text-[10px] font-mono text-emerald-300 font-normal mt-0.5">
+                                {p.summary_line}
+                              </div>
+                            )}
                           </td>
                           <td className="py-2.5 px-3 text-slate-300">{p.team_name}</td>
                           <td className="py-2.5 px-3 text-slate-300 tabular-nums">
-                            {p.associated_tracklets_count} ({p.associated_tracklet_ids.join(', ')})
+                            <div>{p.associated_tracklets_count} ({p.associated_tracklet_ids.join(', ')})</div>
+                            {p.observed_segment_gaps && p.observed_segment_gaps.length > 0 && (
+                              <div className="text-[10px] text-slate-400 mt-0.5">
+                                Segment gaps: {p.observed_segment_gaps.map((g) => `${g.gap_seconds != null ? `${g.gap_seconds.toFixed(1)}s` : `${g.gap_frames}fr`}`).join(', ')}
+                              </div>
+                            )}
                           </td>
                           <td className="py-2.5 px-3 text-slate-300 tabular-nums">{p.total_unique_observed_frames}</td>
                           <td className="py-2.5 px-3 text-emerald-300 font-semibold tabular-nums">

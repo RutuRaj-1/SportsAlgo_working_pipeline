@@ -403,7 +403,9 @@ export interface AnalysisSummary {
   reviews: {
     confirmed: number
     pending: number
+    lifecycle_completed?: number
   }
+  canonical_summary?: CanonicalMappingSummary | null
   tracking_metrics?: Record<string, any> | null
   manifest?: Record<string, any> | null
   annotated_video?: AnnotatedVideoInfo | null
@@ -756,6 +758,10 @@ export interface PerPlayerAnalytics {
   roster_status: string
   associated_tracklets_count: number
   associated_tracklet_ids: string[]
+  associated_original_track_ids?: number[]
+  associated_tracklets?: CanonicalTrackletSegment[]
+  observed_segment_gaps?: ObservedSegmentGap[]
+  summary_line?: string
   total_unique_observed_frames: number
   raw_sum_frames_before_dedup: number
   overlapping_tracklet_pairs: Array<{
@@ -799,14 +805,24 @@ export interface MatchPlayerAnalytics {
   fps_available: boolean
   summary: {
     total_tracklets: number
+    eligible_tracklets?: number
     verified_tracklets: number
+    verified_mapped_tracklets?: number
+    unassigned_tracklets?: number
+    pending_identity_review_tracklets?: number
+    candidate_available_tracklets?: number
     rejected_tracklets: number
     unknown_tracklets: number
     deferred_tracklets: number
+    reassigned_tracklets?: number
     unreviewed_tracklets: number
     unresolved_tracklets: number
     review_completion_pct: number
     verified_players_count: number
+    unique_verified_canonical_players?: number
+    verified_tracklet_coverage?: number
+    verified_tracklet_coverage_pct?: number
+    tracklets_per_canonical_player?: number
     overall_embedding_coverage_pct: number
   }
   per_player: PerPlayerAnalytics[]
@@ -1077,8 +1093,136 @@ export interface ReconciliationCandidate {
   human_review_event_id?: string | null
   inclusion_reasons: string[]
   warnings: string[]
+  canonical_resolution?: CandidateCanonicalResolution | null
   candidate_rank: number
   created_at: string
+}
+
+export interface CandidateCanonicalResolution {
+  eligible_for_canonical_assignment: boolean
+  resolution_status: string
+  blocked_reasons: string[]
+  required_action?: 'confirm' | 'manual_assign' | null
+  resolved_player_id?: string | null
+  resolved_player_name?: string | null
+  resolved_jersey_number?: string | null
+  resolved_team_id?: string | null
+  resolved_team_name?: string | null
+  anchor_tracklet_id?: string | null
+  anchor_track_id?: number | null
+  anchor_review_id?: string | null
+  anchor_lifecycle_state?: string | null
+  anchor_action?: string | null
+  anchor_verified_at?: string | null
+  overlapping_tracklets: Array<{
+    tracklet_id: string
+    track_id?: number | null
+    overlap_frames: number
+  }>
+}
+
+export interface ObservedSegmentGap {
+  from_tracklet_id?: string | null
+  from_track_id?: number | null
+  to_tracklet_id?: string | null
+  to_track_id?: number | null
+  from_end_frame: number
+  to_start_frame: number
+  from_end_s?: number | null
+  to_start_s?: number | null
+  gap_frames: number
+  gap_seconds?: number | null
+  overlaps: boolean
+  timestamp_source: string
+  gap_label: 'OBSERVED_SEGMENT_GAP' | 'TEMPORAL_OVERLAP' | string
+  note?: string
+}
+
+export interface CanonicalTrackletSegment {
+  tracklet_id: string
+  original_track_id: number
+  first_frame: number
+  last_frame: number
+  first_timestamp_s?: number | null
+  last_timestamp_s?: number | null
+  first_observed_s?: number | null
+  last_observed_s?: number | null
+  observed_duration_s?: number | null
+  genuine_observation_count: number
+  unique_observed_frames: number
+  appearance_status: string
+  evidence_warnings: string[]
+  lifecycle_state: string
+  action?: string | null
+  canonical_source?: string | null
+  review_id?: string | null
+  reviewer?: string | null
+  timestamp?: string | null
+  notes?: string | null
+  crops?: TrackletCrop[]
+}
+
+export interface CanonicalPlayerCard {
+  player_id: string
+  player_name: string
+  jersey_number?: string | null
+  position?: string | null
+  team_id: string
+  team_name: string
+  reference_asset_ids: string[]
+  reference_photo_count: number
+  eligible_reference_count: number
+  reference_available: boolean
+  identity_mapping_status: 'VERIFIED_MAPPED' | 'UNMAPPED' | string
+  associated_tracklets_count: number
+  associated_tracklet_ids: string[]
+  associated_original_track_ids: number[]
+  total_unique_observed_frames: number
+  observed_player_duration_s?: number | null
+  overlapping_tracklet_pairs: Array<Record<string, any>>
+  associated_tracklets: CanonicalTrackletSegment[]
+  observed_segment_gaps: ObservedSegmentGap[]
+  summary_line: string
+}
+
+export interface CanonicalTeamSection {
+  team_id: string
+  team_name: string
+  side?: string | null
+  kit_info?: string | null
+  players: CanonicalPlayerCard[]
+}
+
+export interface CanonicalMappingSummary {
+  total_tracklets: number
+  eligible_tracklets: number
+  verified_mapped_tracklets: number
+  unassigned_tracklets: number
+  pending_identity_review_tracklets: number
+  candidate_available_tracklets: number
+  rejected_tracklets: number
+  deferred_tracklets: number
+  unknown_tracklets: number
+  reassigned_tracklets: number
+  unresolved_tracklets: number
+  unique_verified_canonical_players: number
+  active_roster_players?: number
+  verified_tracklet_coverage: number
+  verified_tracklet_coverage_pct: number
+  tracklets_per_canonical_player: number
+}
+
+export interface CanonicalPlayerMappingResponse {
+  schema_version: string
+  match_id: string
+  job_id?: string | null
+  initialized: boolean
+  fps?: number | null
+  teams: CanonicalTeamSection[]
+  players: CanonicalPlayerCard[]
+  jersey_conflicts: JerseyConflict[]
+  summary: CanonicalMappingSummary
+  identity_memory: IdentityMemorySummary
 }
 
 export interface ReconciliationExclusion {
