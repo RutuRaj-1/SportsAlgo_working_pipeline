@@ -409,3 +409,10 @@ The baseline defects documented above were addressed as foundational guarantees 
 - The match audit drives a rebuildable projection with static references, human-confirmed prototypes, quarantine and cannot-link history. Reviews retain authority during projection failure and recovery.
 - Stage 2b producer and source provenance protect compatible scope reuse. The diagnostics API exposes scope and player health without feature arrays.
 - Prompt 05 owns long-gap reconciliation, Prompt 06 owns the memory UI, and Prompt 07 owns ground-truth validation. The original accuracy and long-gap results in this audit remain the baseline.
+
+## 24. Prompt 05 implementation addendum (2026-12-09)
+
+- Added `ShadowReconciliationService` ([`src/identity/reconciliation.py`](./src/identity/reconciliation.py)) implementing shadow-mode Tracklet-to-Player and Tracklet-to-Tracklet candidate generation on top of Prompt 03 evidence contracts and Prompt 04 `PlayerIdentityMemory` / `RollingAppearanceMemory`.
+- Reappearance retrieval covers `15–20s` (default `30s` configurable rolling window) in Path 1 without propagating unverified `canonical_player_id`s, and retrieves confirmed player prototypes and static individual-player references beyond rolling expiry in Path 2 while honoring `CAUSAL` vs `RETROSPECTIVE` bounds.
+- Preserves `MatchCalibrator = NOT_CALIBRATED`, `SHADOW_MODE`, `ALL_ZERO_UNAVAILABLE` visibility-mask warnings, cannot-link/temporal-overlap exclusions, immutable `stage_1..9` Parquets, checksummed `identity_reconciliation/` runs, and human review integration via `POST /api/matches/{id}/reviews`.
+- **Not yet validated:** `REAL_MATCH_REID_ACCURACY = NOT_MEASURED` pending annotated ground-truth evaluation (Prompt 07); UI visualization of reconciliation runs is deferred to Prompt 06. The original Prompt 01 baseline observations above remain unchanged.

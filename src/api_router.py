@@ -142,6 +142,15 @@ class IdentityGenerateRequest(BaseModel):
     min_appearance_similarity: float = Field(-1.0, ge=-1.0, le=1.0)
 
 
+class ReconciliationRunRequest(BaseModel):
+    reconciliation_mode: str = Field("CAUSAL", description="CAUSAL or RETROSPECTIVE (shadow mode only)")
+    as_of_timestamp: Optional[float] = Field(None, ge=0.0, allow_inf_nan=False)
+    max_short_window_seconds: Optional[float] = Field(None, gt=0.0, le=600.0, allow_inf_nan=False)
+    top_k: int = Field(5, ge=1, le=25)
+    tracklet_id: Optional[str] = None
+    force_rebuild: bool = False
+
+
 class HumanReviewRequest(BaseModel):
     track_id: int
     action: str = Field(..., description="confirm, reject, manual_assign, mark_unknown, unresolved, defer, reassign")
@@ -1646,6 +1655,115 @@ def get_player_identity_memory(match_id: str, player_id: str):
 
     try:
         return PlayerIdentityMemory(match_id, store=get_local_store()).get_memory_summary(player_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.post("/matches/{match_id}/jobs/{job_id}/identity/reconciliation")
+def run_job_shadow_reconciliation(
+    match_id: str,
+    job_id: str,
+    payload: Optional[ReconciliationRunRequest] = None,
+):
+    from src.identity.reconciliation import ReconciliationConfig, ShadowReconciliationService
+
+    req = payload or ReconciliationRunRequest()
+    if req.reconciliation_mode not in {"CAUSAL", "RETROSPECTIVE"}:
+        raise HTTPException(
+            status_code=400,
+            detail="reconciliation_mode must be 'CAUSAL' or 'RETROSPECTIVE'. Automatic reconciliation cannot be enabled via API.",
+        )
+
+    store = get_local_store()
+    try:
+        target_ids = None
+        if req.tracklet_id:
+            store.validate_identifier(req.tracklet_id, "tracklet_id")
+            target_ids = [req.tracklet_id]
+        cfg = ReconciliationConfig(
+            reconciliation_mode=req.reconciliation_mode,  # type: ignore[arg-type]
+            as_of_timestamp=req.as_of_timestamp,
+            max_short_window_seconds=req.max_short_window_seconds,
+            top_k=req.top_k,
+            target_tracklet_ids=target_ids,
+            force_rebuild=req.force_rebuild,
+        )
+        res = ShadowReconciliationService(match_id, store=store).generate_tracklet_candidates(job_id, config=cfg)
+        return {
+            "ok": True,
+            "idempotent_reuse": res["idempotent_reuse"],
+            "manifest": res["manifest"],
+            "run_metrics": res["run_metrics"],
+        }
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/identity/reconciliation/status")
+def get_job_reconciliation_status(
+    match_id: str,
+    job_id: str,
+    run_id: Optional[str] = Query(None),
+):
+    from src.identity.reconciliation import ShadowReconciliationService
+
+    try:
+        return ShadowReconciliationService(match_id, store=get_local_store()).get_reconciliation_status(
+            job_id, run_id=run_id
+        )
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/identity/reconciliation/candidates")
+def list_job_reconciliation_candidates(
+    match_id: str,
+    job_id: str,
+    run_id: Optional[str] = Query(None),
+    tracklet_id: Optional[str] = Query(None),
+    candidate_type: Optional[str] = Query(None),
+    review_status: Optional[str] = Query(None),
+    eligible_only: Optional[bool] = Query(None),
+    has_conflict: Optional[bool] = Query(None),
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+):
+    from src.identity.reconciliation import ShadowReconciliationService
+
+    store = get_local_store()
+    try:
+        if tracklet_id:
+            store.validate_identifier(tracklet_id, "tracklet_id")
+        return ShadowReconciliationService(match_id, store=store).get_reconciliation_candidates(
+            job_id,
+            run_id=run_id,
+            tracklet_id=tracklet_id,
+            candidate_type=candidate_type,
+            review_status=review_status,
+            eligible_only=eligible_only,
+            has_conflict=has_conflict,
+            limit=limit,
+            offset=offset,
+        )
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/identity/reconciliation/candidates/{candidate_id}")
+def get_job_reconciliation_candidate_detail(
+    match_id: str,
+    job_id: str,
+    candidate_id: str,
+    run_id: Optional[str] = Query(None),
+):
+    from src.identity.reconciliation import ShadowReconciliationService
+
+    try:
+        return ShadowReconciliationService(match_id, store=get_local_store()).get_reconciliation_candidate_detail(
+            job_id, candidate_id, run_id=run_id
+        )
     except StorageError as exc:
         raise _handle_storage_error(exc)
 

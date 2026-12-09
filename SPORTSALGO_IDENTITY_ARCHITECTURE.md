@@ -2,7 +2,7 @@
 
 > **Scope:** Identity contracts, track lineage, and evidence sampling on branch `semiautomated-workflow`
 > **Baseline Reference:** [`SPORTSALGO_IDENTITY_BASELINE_AUDIT.md`](./SPORTSALGO_IDENTITY_BASELINE_AUDIT.md) (`a5fa78f`)  
-> **Status:** Prompts 02–04 are implemented. Reconciliation and benchmark curation remain planned.
+> **Status:** Prompts 02–05 are implemented (`REAL_MATCH_REID_ACCURACY = NOT_MEASURED`). Rich memory UI (Prompt 06) and ground-truth evaluation (Prompt 07) remain planned.
 
 ---
 
@@ -124,10 +124,11 @@ Generated atomically alongside `stage_6_tracks_stitched.parquet` inside `stage_6
 | Formal `DetectionRef`, `TrackletRef`, `CanonicalPlayerRef`, `IdentityAssociationContract` | **Implemented (Prompt 02)** | Attached via `/tracklets` and `/tracklets/{track_id}` |
 | Paginated (`limit=50`), filter-aligned Analysis & Human Review UI + API error/init state separation | **Implemented (Prompt 02)** | Works across 513+ tracklets |
 | Periodic Stage 1 context snapshots and quality-gated evidence | **Implemented (Prompt 03)** | Job-scoped thumbnails, crop manifests, and paginated contact sheets |
-| Ground-truth evaluation curation and quantitative IDF1/HOTA/purity benchmarks | **Planned** | Enables measured tracking and identity accuracy reporting |
+| Ground-truth evaluation curation and quantitative IDF1/HOTA/purity benchmarks | **Deferred to Prompt 07** | Enables measured tracking and identity accuracy reporting |
 | Media-time rolling cache and persistent multi-exemplar player memory | **Implemented (Prompt 04)** | Consumes compatible, verified evidence samples and human review events |
-| Long-gap tracklet reconciliation | **Planned (Prompt 05)** | Will use recent tracklets and verified player galleries |
-| Unified analytics export | **Planned** | Annotated video and report export |
+| Long-gap tracklet reconciliation & shadow-mode candidate matching | **Implemented (Prompt 05)** | Short-term recent cache + persistent gallery candidate proposals (human confirmation required) |
+| Rich candidate comparison & memory UI visualization | **Deferred to Prompt 06** | Frontend timeline, gallery cards & reappearance visualization |
+| Unified analytics export | **Deferred to Prompt 06–07** | Annotated video and report export |
 
 ## 9. Prompt 03 context thumbnails
 
@@ -188,3 +189,28 @@ Local persistence lives in `matches/<match_id>/identity_memory/`. The versioned 
 Review and identity generation refresh the projection. A failed projection leaves the saved review in the authoritative audit and reports recovery required. `rebuild_from_review_history` reconstructs it deterministically, including after restart. Stale and corrupt scopes withhold trusted reads until rebuilt. Review submissions can carry an `idempotency_key` to receive the original decision after a retry.
 
 The read-only diagnostics endpoints `GET /api/matches/{match_id}/identity-memory` and `GET /api/matches/{match_id}/identity-memory/players/{player_id}` expose counts, health, visibility and timestamps. They return metadata only. For Prompt 05, the production service exposes media-time replay, retrospective verified prototypes with an explicit expected feature space, and cannot-link history. Prompt 05 owns reconciliation, Prompt 06 owns the fuller visualization, and Prompt 07 owns ground-truth accuracy validation.
+
+---
+
+## 15. Prompt 05 shadow-mode long-gap reconciliation
+
+Implemented in [`src/identity/reconciliation.py`](./src/identity/reconciliation.py) (`ShadowReconciliationService`) using Prompt 03 evidence contracts and Prompt 04 `PlayerIdentityMemory` + `RollingAppearanceMemory`:
+
+1. **Separated Identity Operations:** Explicitly distinguishes **Tracklet-to-Player candidate matching** (`PLAYER_REAPPEARANCE_CANDIDATE`, matching incoming tracklet evidence against verified active roster player galleries), **Tracklet-to-Tracklet candidate matching** (`TRACKLET_REAPPEARANCE_CANDIDATE`, comparing against eligible recent rolling-cache tracklets without assigning a `target_player_id` or propagating any unverified chain into a `canonical_player_id`), and **Canonical Identity Association** (`HUMAN_CONFIRMED_ASSOCIATION`, exclusively controlled by human actions via `submit_identity_decision`).
+2. **Dual-Path Retrieval & 15–20s Reappearance Handling:**
+   - **Path 1 — Short-Term Recent Tracklet Retrieval (`RollingAppearanceMemory`):** Uses configurable `identity_memory_short_window_seconds` (default `30s`, covering `~900` frames at `30 FPS`) and `decoder_pts` / `nominal_fps_fallback` timestamps (`gap_seconds = second.first_seen_timestamp - first.last_seen_timestamp`). Tracklets reappearing after `15s` or `20s` (up to `30s`) retrieve recent compatible tracklets; tracklets past expiry (`> 30s`) are excluded (`EXCEEDED_SHORT_WINDOW`).
+   - **Path 2 — Persistent Player-Memory Retrieval (`PlayerIdentityMemory`):** Retrieves all compatible `CONFIRMED_TRACKLET` prototypes and `STATIC_REFERENCE` assets independently of the rolling cache TTL, enabling proposals after `30s+` disappearances while keeping `source_gallery_type` (`CONFIRMED_TRACKLET`, `STATIC_REFERENCE`, `HYBRID_CONFIRMED_AND_STATIC`) and per-prototype provenance explicit.
+3. **Causal vs Retrospective Modes:** `CAUSAL` bounds every query tracklet `Q` strictly to timestamps `<= min(as_of_timestamp, Q.first_seen_timestamp)` and withholds same-job future `CONFIRMED_TRACKLET` prototypes (`CAUSAL_FUTURE_PROTOTYPE_WITHHELD`) plus review labels from rolling cache entries. `RETROSPECTIVE` evaluates completed-match evidence and tags candidates explicitly as `reconciliation_mode="RETROSPECTIVE"`.
+4. **Feature Comparison, Multi-Prototype Aggregation & Mask Safeguards:** Reuses `masked_cosine_with_unmasked_fallback` and `exemplar_peer_scores`. Each query sample `q_i` takes its best similarity across diverse target prototypes (`max_j`), aggregated by sample median (`median_over_query_samples_of_max_prototype_cosine`), alongside `best_exemplar_similarity`, `median_pair_similarity`, and `medoid_similarity`. Full-scene snapshots, synthetic backfill rows, NaN/Inf/wrong-dim vectors, and incompatible feature spaces/checkpoints are rejected cleanly. Whenever `part_visibility` is `[0]*6`, `visibility_mask_status="ALL_ZERO_UNAVAILABLE"` and `used_unmasked_fallback=True` are surfaced with an explicit warning.
+5. **Candidate Ranking, Calibration & Jersey Safeguards:** Retains `MatchCalibrator = NOT_CALIBRATED` (`similarity_is_probability=False`), `SHADOW_MODE=True`, and `auto_confirm_enabled=False`. Top-`K` ranking breaks ties deterministically (`appearance_similarity`, `best_exemplar_similarity`, `PLAYER` before `TRACKLET`, `valid_comparison_count`, target ID) and flags narrow margins (`< 0.04`) with `ambiguity_flag=True`. Shared kits (`Standard Jerseys` / `Mixed Equipment`) carry uniform warnings and team photos never enter individual player comparisons.
+6. **Conflict Detection & Human Review Integration:** Enforces Prompt 04 `cannot_link` history (`CANNOT_LINK_REJECTED`, retaining prior `review_id`), simultaneous frame/time overlap checks (`CONFIRMED_PLAYER_TEMPORAL_OVERLAP`, `TEMPORAL_OVERLAP_CONFLICT`, `NON_POSITIVE_TEMPORAL_GAP`), and existing human confirmations (`EXISTING_CONFIRMED_IDENTITY_CONFLICT`). `submit_identity_decision` confirms or rejects Prompt 05 `candidate_id` values directly through `/api/matches/{match_id}/reviews`, leaving authoritative reviews intact across crashes and rebuilds.
+
+## 16. Prompt 05 persistence, APIs, evaluation boundaries & Prompt 06–07 handoff
+
+- **Isolated Persistence:** Results persist atomically under `matches/<match_id>/identity_reconciliation/runs/<reconciliation_run_id>/` (`manifest.json`, `candidates.jsonl`, `comparisons.jsonl`, `exclusions.jsonl`, `run_metrics.json`) and `latest_by_job/<job_id>.json`, indexed by SHA-256 checksums (`artifact_checksums`), without modifying `stage_1..9` Parquets or raw `tracklet_id`s, and without serializing raw `(6, 512)` vectors. Repeated identical runs reuse the deterministic run idempotently; changed memory revisions preserve historical runs and flag prior runs as `STALE` / `CORRUPT` cleanly.
+- **FastAPI Routes (`src/api_router.py`):**
+  - `POST /api/matches/{match_id}/jobs/{job_id}/identity/reconciliation`
+  - `GET /api/matches/{match_id}/jobs/{job_id}/identity/reconciliation/status`
+  - `GET /api/matches/{match_id}/jobs/{job_id}/identity/reconciliation/candidates`
+  - `GET /api/matches/{match_id}/jobs/{job_id}/identity/reconciliation/candidates/{candidate_id}`
+- **Resource & Metric Honesty:** Reuses Stage 2b vectors via bounded streaming reads once per run and records inspection/comparison counts, latency, and byte sizes in `run_metrics.json`. Real-match Re-ID accuracy remains **unmeasured (`REAL_MATCH_REID_ACCURACY = NOT_MEASURED`)** pending Prompt 07 ground-truth annotation evaluation (Recall@1/5/10, Top-1 accuracy, false merge/split, IDF1/HOTA). Prompt 06 will consume `/identity/reconciliation/*` endpoints to render candidate timelines and memory inspector cards.

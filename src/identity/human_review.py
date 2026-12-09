@@ -229,6 +229,29 @@ def submit_identity_decision(
             f"({prev_dec.get('assigned_player_name')}). Use action='reassign' to change an existing assignment."
         )
 
+    def _resolve_candidate(cid: str) -> Optional[Dict[str, Any]]:
+        local_match = next(
+            (c for c in cand_data.get("candidates", []) if c["candidate_id"] == cid),
+            None,
+        )
+        if local_match is not None:
+            return local_match
+        try:
+            from .reconciliation import ShadowReconciliationService
+
+            detail = ShadowReconciliationService(match_id, store=st).get_reconciliation_candidate_detail(job_id, cid)
+            rc = detail.get("candidate")
+            if rc and rc.get("source_tracklet_id") == trk_id:
+                return {
+                    **rc,
+                    "candidate_player_id": rc.get("target_player_id"),
+                    "candidate_player_name": rc.get("target_player_name"),
+                    "appearance_similarity_mean": rc.get("appearance_similarity", 0.0),
+                }
+        except (StorageNotFoundError, StorageConflictError, StorageValidationError):
+            return None
+        return None
+
     matched_cand: Optional[Dict[str, Any]] = None
     target_player = None
     overlap_conflicts: List[Dict[str, Any]] = []
@@ -237,14 +260,11 @@ def submit_identity_decision(
     if norm_action in PLAYER_ASSIGNING_ACTIONS:
         # Resolve candidate if provided
         if candidate_id:
-            matched_cand = next(
-                (c for c in cand_data.get("candidates", []) if c["candidate_id"] == candidate_id),
-                None,
-            )
+            matched_cand = _resolve_candidate(candidate_id)
             if not matched_cand:
                 raise StorageNotFoundError(f"Candidate '{candidate_id}' not found for tracklet '{trk_id}'.")
 
-        resolved_player_id = player_id or (matched_cand["candidate_player_id"] if matched_cand else None)
+        resolved_player_id = player_id or (matched_cand.get("candidate_player_id") if matched_cand else None)
         if not resolved_player_id:
             raise StorageValidationError(
                 f"Action '{norm_action}' requires an existing roster player_id (or valid candidate_id)."
@@ -308,10 +328,7 @@ def submit_identity_decision(
 
     if norm_action == "reject":
         if candidate_id:
-            matched_cand = next(
-                (c for c in cand_data.get("candidates", []) if c["candidate_id"] == candidate_id),
-                None,
-            )
+            matched_cand = _resolve_candidate(candidate_id)
             if matched_cand and candidate_id not in rejected_cands:
                 rejected_cands.append(candidate_id)
         rejected_player_id = (matched_cand or {}).get("candidate_player_id") or player_id
