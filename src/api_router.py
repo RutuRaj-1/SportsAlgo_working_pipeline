@@ -153,6 +153,7 @@ class HumanReviewRequest(BaseModel):
     notes: Optional[str] = None
     reviewer: str = "Analyst"
     acknowledge_overlap: bool = False
+    idempotency_key: Optional[str] = Field(None, min_length=1, max_length=128)
 
 
 def _handle_storage_error(exc: Exception) -> HTTPException:
@@ -1629,6 +1630,26 @@ def serve_tracklet_crop(match_id: str, job_id: str, crop_rel_path: str):
         raise _handle_storage_error(exc)
 
 
+@router.get("/matches/{match_id}/identity-memory")
+def get_identity_memory(match_id: str):
+    from src.identity.player_memory import PlayerIdentityMemory
+
+    try:
+        return PlayerIdentityMemory(match_id, store=get_local_store()).get_memory_summary()
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/identity-memory/players/{player_id}")
+def get_player_identity_memory(match_id: str, player_id: str):
+    from src.identity.player_memory import PlayerIdentityMemory
+
+    try:
+        return PlayerIdentityMemory(match_id, store=get_local_store()).get_memory_summary(player_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
 @router.get("/matches/{match_id}/reviews/history")
 def get_review_audit_history(
     match_id: str,
@@ -1726,6 +1747,7 @@ def record_human_review(match_id: str, payload: HumanReviewRequest):
                 reviewer=payload.reviewer,
                 notes=payload.notes,
                 acknowledge_overlap=payload.acknowledge_overlap,
+                idempotency_key=payload.idempotency_key,
                 store=store,
             )
             return {
@@ -1739,6 +1761,7 @@ def record_human_review(match_id: str, payload: HumanReviewRequest):
                 "decision": decision["lifecycle_state"],
                 "assigned_player_id": decision.get("assigned_player_id"),
                 "assigned_player": decision.get("assigned_player_name"),
+                "identity_memory": decision.get("identity_memory"),
                 "previous_decision_id": decision.get("previous_decision_id"),
                 "message": f"Recorded {decision['lifecycle_state']} for {decision['tracklet_id']}.",
             }

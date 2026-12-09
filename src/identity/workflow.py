@@ -189,12 +189,15 @@ def run_identity_generation(
     (out_dir / "identity" / "identity_manifest.json").write_text(
         json.dumps(identity_manifest, indent=2), encoding="utf-8"
     )
+    from .player_memory import refresh_player_memory
+    memory_summary = refresh_player_memory(st, match_id, job_id)
     return {
         "manifest": identity_manifest,
         "tracklets_index": tracklets_idx,
         "reference_index": ref_manifest,
         "candidates_summary": cand_summary,
         "analytics": analytics,
+        "identity_memory": memory_summary,
     }
 
 

@@ -42,6 +42,7 @@ class PipelineParametersInput(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     context_snapshot_interval_seconds: float = Field(20.0, ge=1.0, le=3600.0)
+    identity_memory_short_window_seconds: Optional[float] = Field(None, gt=0, le=600, allow_inf_nan=False)
 
     # Model selection (explicit paths or registry keys)
     detector_model_path: Optional[str] = None
@@ -308,6 +309,7 @@ def build_effective_job_config(
 
     snapshot = {
         "context_snapshot_interval_seconds": params.context_snapshot_interval_seconds,
+        "identity_memory_short_window_seconds": params.identity_memory_short_window_seconds,
         "conf_threshold": eff_nms_conf,
         "player_conf": eff_player_conf,
         "nms_iou": eff_nms_iou,

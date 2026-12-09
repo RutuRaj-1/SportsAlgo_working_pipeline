@@ -2,7 +2,7 @@
 
 > **Scope:** Identity contracts, track lineage, and evidence sampling on branch `semiautomated-workflow`
 > **Baseline Reference:** [`SPORTSALGO_IDENTITY_BASELINE_AUDIT.md`](./SPORTSALGO_IDENTITY_BASELINE_AUDIT.md) (`a5fa78f`)  
-> **Status:** Prompts 02–03 are implemented. Memory, reconciliation, and benchmark curation remain planned.
+> **Status:** Prompts 02–04 are implemented. Reconciliation and benchmark curation remain planned.
 
 ---
 
@@ -125,8 +125,8 @@ Generated atomically alongside `stage_6_tracks_stitched.parquet` inside `stage_6
 | Paginated (`limit=50`), filter-aligned Analysis & Human Review UI + API error/init state separation | **Implemented (Prompt 02)** | Works across 513+ tracklets |
 | Periodic Stage 1 context snapshots and quality-gated evidence | **Implemented (Prompt 03)** | Job-scoped thumbnails, crop manifests, and paginated contact sheets |
 | Ground-truth evaluation curation and quantitative IDF1/HOTA/purity benchmarks | **Planned** | Enables measured tracking and identity accuracy reporting |
-| Short-term `frame_id`-window appearance memory & re-identification | **Planned (Prompt 04)** | Will consume job-scoped, verified evidence samples |
-| Long-term persistent multi-exemplar `IdentityMemoryBank` gallery (`confirmed_gallery`) | **Planned (Prompt 05)** | Will anchor long-gap (`15–30s`) recovery strictly to human confirmations |
+| Media-time rolling cache and persistent multi-exemplar player memory | **Implemented (Prompt 04)** | Consumes compatible, verified evidence samples and human review events |
+| Long-gap tracklet reconciliation | **Planned (Prompt 05)** | Will use recent tracklets and verified player galleries |
 | Unified analytics export | **Planned** | Annotated video and report export |
 
 ## 9. Prompt 03 context thumbnails
@@ -163,4 +163,28 @@ Under `GET /api/matches/{match_id}/jobs/{job_id}` the suffixes are:
 
 Evidence and contact sheets accept `offset` and `limit` and return `total` for the full collection. Missing historical manifests return `initialized: false`. Changed video, Stage 9, Stage 2b, or checkpoint provenance marks affected evidence stale. Stale manifests omit image URLs and the existing media and crop handlers reject stale image requests. Image access also requires job ownership, a confined path, a manifest entry, and a matching file digest.
 
-Prompt 04 can load a fresh `EvidenceManifest`, require `VERIFIED` feature provenance, and follow each sample's composite detection key back to the versioned Stage 2b artifact. Player identity and review state continue to come from the existing identity contracts. Prompt 03 produces job-scoped evidence with local tracklet IDs.
+Prompt 04 loads a fresh `EvidenceManifest`, requires `VERIFIED` feature provenance, and follows each sample's composite detection key back to the versioned Stage 2b artifact. Player identity and review state continue to come from the existing identity contracts. Prompt 03 produces job-scoped evidence with local tracklet IDs.
+
+## 12. Prompt 04 rolling appearance memory
+
+`RollingAppearanceMemory` deterministically replays finalized Prompt 03 evidence, scoped to a match and CV job. The validated `identity_memory_short_window_seconds` job parameter defaults to 30 seconds through the memory policy. This covers a proposed 15–20-second disappearance within the initial experiment window. At 30 FPS, 30 seconds corresponds to 900 nominal frames. The clock is the actual sample presentation timestamp or the FPS estimate documented by Prompt 03. The window includes both endpoints. Expiry uses each tracklet's latest eligible evidence timestamp. The cache caps its entries at 256 and their serialized payload at 1 MiB by default. It holds evidence references and metadata. Expiring entries leaves the long-term gallery intact.
+
+`get_recent_tracklets(job_id, as_of_timestamp=..., mode="CAUSAL")` excludes all samples after the cutoff and suppresses post-match roster links and review IDs. This is causal feature availability over offline-selected observations. Crop selection itself used the finalized tracklet. `RETROSPECTIVE` exposes current review associations. `get_retrospective_evidence(job_id)` exposes the complete reviewed evidence stream explicitly in retrospective mode. No frames, video decode, or repeated Swin6 inference are required by the memory service.
+
+## 13. Verified gallery, review projection and quarantine
+
+`PlayerIdentityMemory` projects the match-level review audit in append order, deduplicating review IDs. Explicit confirm, manual assign, and reassign actions establish eligibility for an active roster player. The saved association remains valid when its evidence is withheld. Reassignment reconstructs the former and new galleries from the current review projection. Rejection retains the source job, player, tracklet, review ID, reason, and evidence in the cannot-link collection. Older explicit rejections lacking a recorded player ID cannot be reconstructed as player pairs. Unknown, deferred, and unreviewed evidence can enter the anonymous rolling cache when otherwise eligible, and remain outside the trusted gallery.
+
+The static gallery reuses compatible features from the existing reference index. It includes explicit, unambiguous links from active players to individual body photographs, with asset, image, feature and reference-index checksums. The confirmed gallery holds normalized, job-scoped Stage 2b samples linked to review events. Synthetic or ambiguous Stage 9/2b keys, missing or changed crops, low quality, Stage 2b crop flags, and acknowledged temporal conflicts lead to quarantine. An all-zero mask stays unavailable while its valid appearance vector remains eligible.
+
+Production reuses the research peer-agreement medoid function, per-part cosine implementation, and existing redundancy and outlier guard values. The earliest still-active admitted review group supplies a protected medoid, with measured sharpness, detection confidence, and height as deterministic tie-breakers. Later compatible and diverse observations may fill the configured five-prototype cap without evicting existing anchors. Crop hashes deduplicate repeated jobs for the same player and feature scope. These comparisons govern prototype quality and diversity. Human review remains the source of canonical identity.
+
+## 14. Provenance, storage and diagnostics
+
+A scope binds the match, active video SHA-256, verified Swin6 checkpoint, backend, dimensions, source and normalized storage dtype, preprocessing and feature-extraction versions, and evidence schema. Stage 2b now records producer provenance in Parquet metadata. Older artifacts with unverifiable producer preprocessing remain available through the Prompt 03 review workflow. Their vectors are withheld from trusted memory. Compatible reprocessed jobs can reuse earlier verified observations with current source checksums.
+
+Local persistence lives in `matches/<match_id>/identity_memory/`. The versioned scope manifest separates static references, confirmed prototypes, quarantine, cannot-link decisions and the rolling checkpoint. A checksummed, content-addressed NPZ holds the approved arrays and is loaded without pickle. Source images stay in their original artifact directories. The active pointer and manifests use atomic writes. `memory_events.jsonl` preserves import, admission, quarantine, revocation, reassignment, cannot-link, incompatibility, staleness and rebuild events.
+
+Review and identity generation refresh the projection. A failed projection leaves the saved review in the authoritative audit and reports recovery required. `rebuild_from_review_history` reconstructs it deterministically, including after restart. Stale and corrupt scopes withhold trusted reads until rebuilt. Review submissions can carry an `idempotency_key` to receive the original decision after a retry.
+
+The read-only diagnostics endpoints `GET /api/matches/{match_id}/identity-memory` and `GET /api/matches/{match_id}/identity-memory/players/{player_id}` expose counts, health, visibility and timestamps. They return metadata only. For Prompt 05, the production service exposes media-time replay, retrospective verified prototypes with an explicit expected feature space, and cannot-link history. Prompt 05 owns reconciliation, Prompt 06 owns the fuller visualization, and Prompt 07 owns ground-truth accuracy validation.

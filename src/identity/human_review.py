@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 import uuid
 from enum import Enum
+from functools import wraps
 from pathlib import Path
+from threading import RLock
 from typing import Any, Dict, List, Optional
 
 from src.storage.local_store import (
@@ -17,8 +20,18 @@ from src.storage.local_store import (
     get_local_store,
 )
 from .roster_manager import RosterManager
+from src.pipeline.image_artifacts import atomic_write
 
 REVIEW_SCHEMA_VERSION = "1.0.0"
+REVIEW_MEMORY_LOCK = RLock()
+
+
+def _serialized_review(func):
+    @wraps(func)
+    def wrapped(*args, **kwargs):
+        with REVIEW_MEMORY_LOCK:
+            return func(*args, **kwargs)
+    return wrapped
 
 
 class IdentityDecisionState(str, Enum):
@@ -55,6 +68,7 @@ def list_review_audit_history(
     *,
     job_id: Optional[str] = None,
     track_id: Optional[int] = None,
+    append_order: bool = False,
     store: Optional[LocalStorageService] = None,
 ) -> List[Dict[str, Any]]:
     st = store or get_local_store()
@@ -72,7 +86,9 @@ def list_review_audit_history(
         if track_id is not None and int(rec.get("track_id", -1)) != int(track_id):
             continue
         events.append(rec)
-    events.sort(key=lambda r: r.get("timestamp") or "", reverse=True)
+    if not append_order:
+        events.reverse()
+        events.sort(key=lambda r: r.get("timestamp") or "", reverse=True)
     return events
 
 
@@ -132,6 +148,7 @@ def get_player_tracklet_associations(
     return grouped
 
 
+@_serialized_review
 def submit_identity_decision(
     match_id: str,
     *,
@@ -143,6 +160,7 @@ def submit_identity_decision(
     reviewer: str = "Analyst",
     notes: Optional[str] = None,
     acknowledge_overlap: bool = False,
+    idempotency_key: Optional[str] = None,
     store: Optional[LocalStorageService] = None,
 ) -> Dict[str, Any]:
     """
@@ -156,6 +174,14 @@ def submit_identity_decision(
     st = store or get_local_store()
     st.get_match(match_id)
     st.get_job(job_id, match_id=match_id)
+    if idempotency_key:
+        request = [job_id, track_id, action.strip().lower(), player_id, candidate_id, reviewer, notes, acknowledge_overlap]
+        for event in list_review_audit_history(match_id, store=st):
+            if event.get("idempotency_key") == idempotency_key:
+                if event.get("idempotency_request") != request:
+                    raise StorageConflictError("Review idempotency key was used for another request.")
+                from .player_memory import refresh_player_memory
+                return {**event, "identity_memory": refresh_player_memory(st, match_id, job_id, review_id=event["review_id"])}
 
     norm_action = action.strip().lower()
     if norm_action not in VALID_REVIEW_ACTIONS:
@@ -206,6 +232,7 @@ def submit_identity_decision(
     matched_cand: Optional[Dict[str, Any]] = None
     target_player = None
     overlap_conflicts: List[Dict[str, Any]] = []
+    rejected_player_id = None
 
     if norm_action in PLAYER_ASSIGNING_ACTIONS:
         # Resolve candidate if provided
@@ -287,11 +314,9 @@ def submit_identity_decision(
             )
             if matched_cand and candidate_id not in rejected_cands:
                 rejected_cands.append(candidate_id)
-            pid_rej = (matched_cand or {}).get("candidate_player_id") or player_id
-            if pid_rej and pid_rej not in rejected_players:
-                rejected_players.append(pid_rej)
-        elif player_id and player_id not in rejected_players:
-            rejected_players.append(player_id)
+        rejected_player_id = (matched_cand or {}).get("candidate_player_id") or player_id
+        if rejected_player_id and rejected_player_id not in rejected_players:
+            rejected_players.append(rejected_player_id)
 
     # Determine resulting lifecycle state
     if norm_action == "confirm":
@@ -357,24 +382,27 @@ def submit_identity_decision(
         "assigned_player_name": target_player.player_name if target_player else None,
         "assigned_team_id": target_player.team_id if target_player else None,
         "candidate_id": candidate_id,
+        "rejected_player_id": rejected_player_id,
         "reviewer": reviewer,
         "notes": notes,
         "timestamp": now_ts,
         "evidence_snapshot": evidence_snapshot,
+        "rejected_candidate_ids": rejected_cands,
+        "rejected_player_ids": rejected_players,
+        "temporal_conflict_warning": bool(overlap_conflicts),
     }
+    if idempotency_key:
+        audit_entry.update(idempotency_key=idempotency_key, idempotency_request=request)
 
     # Append to non-destructive immutable audit logs (both match-level and job-level)
     for log_path in (_audit_jsonl_path(st, match_id), rev_dir / "audit_history.jsonl"):
         with open(log_path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(audit_entry) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
 
     # Update active decision state map for this job
-    state_entry = {
-        **audit_entry,
-        "rejected_candidate_ids": rejected_cands,
-        "rejected_player_ids": rejected_players,
-        "temporal_conflict_warning": bool(overlap_conflicts),
-    }
+    state_entry = audit_entry
     by_tracklet[trk_id] = state_entry
     dec_store = {
         "schema_version": REVIEW_SCHEMA_VERSION,
@@ -383,6 +411,7 @@ def submit_identity_decision(
         "updated_at": now_ts,
         "by_tracklet": by_tracklet,
     }
-    dec_path.write_text(json.dumps(dec_store, indent=2), encoding="utf-8")
+    atomic_write(dec_path, json.dumps(dec_store, indent=2).encode())
 
-    return state_entry
+    from .player_memory import refresh_player_memory
+    return {**state_entry, "identity_memory": refresh_player_memory(st, match_id, job_id, review_id=saved_rec.review_id)}

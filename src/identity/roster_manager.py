@@ -308,6 +308,14 @@ class RosterManager:
             raise StorageNotFoundError(f"Player '{clean_p}' not found in match '{match_id}'.")
         return self._read_model(p_path, PlayerRecord)
 
+    def read_active_players(self, match_id: str) -> List[PlayerRecord]:
+        """Read roster records without initializing teams or rewriting operator knowledge."""
+        clean = self.store.validate_identifier(match_id, "match_id")
+        root = self.store.safe_resolve(Path("matches") / clean / "roster" / "players")
+        players = [self._read_model(path, PlayerRecord) for path in sorted(root.glob("*.json"))
+                   if path.resolve().is_relative_to(root)]
+        return [player for player in players if player.match_id == match_id and player.status == "active"]
+
     def create_player(
         self,
         match_id: str,

@@ -45,6 +45,18 @@ EMBED_DIM_PER_PART = 512
 TOTAL_FEATURE_DIM = NUM_PARTS * EMBED_DIM_PER_PART
 
 
+def exemplar_peer_scores(parts: Sequence[np.ndarray], weights: Sequence[float]) -> np.ndarray:
+    """Research medoid peer agreement with optional quality weighting."""
+    scores = np.ones(len(parts), dtype=np.float32)
+    for i, anchor in enumerate(parts):
+        peers = [j for j in range(len(parts)) if j != i]
+        if peers:
+            sims = np.array([part_cosines(anchor, parts[j]).mean() for j in peers], dtype=np.float32)
+            factors = np.array([weights[j] for j in peers], dtype=np.float32)
+            scores[i] = np.sum(sims * factors) / factors.sum() if factors.sum() > 1e-6 else sims.mean()
+    return scores
+
+
 class GalleryStatus(str, Enum):
     """Lifecycle and operational readiness status of a tracklet appearance gallery."""
     READY = "READY"                         # >= 1 high-quality or >= 3 usable exemplars
@@ -236,25 +248,7 @@ class ExemplarSelector:
         else:
             # Compute pairwise cosine similarity matrix across all eligible candidates
             cand_embs = [c.embedding_parts for c in eligible_candidates]
-            peer_scores = np.zeros(n_cand, dtype=np.float32)
-
-            for i in range(n_cand):
-                sims = []
-                weights = []
-                for j in range(n_cand):
-                    if i == j:
-                        continue
-                    p_cos = part_cosines(cand_embs[i], cand_embs[j])
-                    sims.append(float(p_cos.mean()))
-                    weights.append(eligible_candidates[j].q_app)
-
-                weights_arr = np.array(weights, dtype=np.float32)
-                sims_arr = np.array(sims, dtype=np.float32)
-                w_sum = weights_arr.sum()
-                if w_sum > 1e-6:
-                    peer_scores[i] = float(np.sum(sims_arr * weights_arr) / w_sum)
-                else:
-                    peer_scores[i] = float(sims_arr.mean())
+            peer_scores = exemplar_peer_scores(cand_embs, [candidate.q_app for candidate in eligible_candidates])
 
             # Combined anchor criterion: quality * peer_agreement
             anchor_rank_score = [

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import sys
 import time
 import urllib.request
@@ -24,6 +25,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from src.pipeline.feature_space import swin6_preprocessing
 from src.config import (
     PIPELINE_FORCE_RERUN,
     REID_EMBED_ENABLED,
@@ -558,6 +560,7 @@ def run(
         return out_path
 
     # --- Resolve + verify weight paths per REID_BACKEND (before any CUDA init) ---
+    checkpoint_sha = ""
     hrnet_path = Path(REID_HRNET_PATH)
     if REID_BACKEND == "prtreid":
         # PRTreID (arm A, DEFAULT) — UNCHANGED path: Zenodo MD5 whitelist + verify/download.
@@ -589,6 +592,8 @@ def run(
         reg  = REID_WEIGHT_REGISTRY[REID_BACKEND_WEIGHT[REID_BACKEND]]
         model_path = Path(reg["path"])
         _log.info("[Stage 2b] REID_BACKEND=%s  model=%s", REID_BACKEND, model_path)
+        if REID_BACKEND in REID_SWIN_BACKENDS:
+            checkpoint_sha = reg.get("sha256_full") or _sha256_full(model_path)
         _verify_size_sha(model_path, reg["size"], reg["sha256_head"], reg.get("sha256_full"))
         if REID_BACKEND not in REID_SWIN_BACKENDS:
             # HRNet-backbone arms (duke5/occduke8) require the shared HRNet weight; Swin-B arms do not.
@@ -918,7 +923,14 @@ def run(
             "crop_min_size":     pa.array(result_crop_minsize.tolist(), type=pa.bool_()),
         })
 
-    pa_schema = pa.schema(pa_fields)
+    pa_schema = pa.schema(pa_fields, metadata={
+        b"sportsalgo.feature_space": json.dumps(
+            swin6_preprocessing(REID_INPUT_H, REID_INPUT_W, REID_RESIZE_ASPECT_PRESERVE),
+            sort_keys=True,
+        ).encode(),
+        b"sportsalgo.backend": REID_BACKEND.encode(),
+        b"sportsalgo.checkpoint_sha256": checkpoint_sha.encode(),
+    })
     pa_table = pa.table(pa_columns, schema=pa_schema)
 
     # Uniqueness check before write

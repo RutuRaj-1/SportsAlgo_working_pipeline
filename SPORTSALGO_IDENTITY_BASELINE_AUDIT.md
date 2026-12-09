@@ -402,3 +402,10 @@ The baseline defects documented above were addressed as foundational guarantees 
 - Identity generation now selects quality-gated genuine tracklet crops using verified Stage 9 and Stage 2b provenance. Versioned artifact manifests preserve frame and detection keys, source and image checksums, visibility-mask status, and rejection counts.
 - The read-only job API exposes context thumbnails, evidence samples, and paginated contact sheets. Historical jobs can report uninitialized evidence and stale sources suppress image access.
 - Prompt 04 can use verified evidence manifests as input to future memory work. The original tracking-accuracy and long-gap Re-ID observations above remain the baseline.
+
+## 23. Prompt 04 implementation addendum
+
+- Added a bounded, default 30-second media-time replay cache and a persistent verified player gallery. The cache preserves anonymous recent observations, and verified prototypes remain available after expiry.
+- The match audit drives a rebuildable projection with static references, human-confirmed prototypes, quarantine and cannot-link history. Reviews retain authority during projection failure and recovery.
+- Stage 2b producer and source provenance protect compatible scope reuse. The diagnostics API exposes scope and player health without feature arrays.
+- Prompt 05 owns long-gap reconciliation, Prompt 06 owns the memory UI, and Prompt 07 owns ground-truth validation. The original accuracy and long-gap results in this audit remain the baseline.
