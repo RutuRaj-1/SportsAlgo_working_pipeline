@@ -105,62 +105,145 @@ export const PipelinesRegistryPage: React.FC = () => {
             </span>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 text-xs">
+            {/* 1. Effective Runtime Checkpoints & Hardware Profile */}
+            <div className="bg-slate-950/70 border border-emerald-500/30 rounded-lg p-3.5 space-y-2">
+              <div className="font-semibold text-emerald-300 flex items-center justify-between gap-2">
+                <span>Effective Web Runtime</span>
+                <span className="text-[10px] px-2 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/30 font-mono">
+                  {capabilities.effective_runtime?.hardware_profile_label ?? capabilities.hardware.profile_label ?? 'runtime'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-300 truncate font-mono text-[11px]" title={capabilities.effective_runtime?.detector_model_path ?? ''}>
+                  Detector: {capabilities.effective_runtime?.detector_model_path ?? capabilities.configured_defaults.player_model_path}
+                </span>
+                <span
+                  className={
+                    (Boolean(capabilities.effective_runtime?.detector_model_path) || capabilities.configured_defaults.player_model_exists)
+                      ? 'text-emerald-400 font-semibold shrink-0'
+                      : 'text-rose-400 font-semibold shrink-0'
+                  }
+                >
+                  {(Boolean(capabilities.effective_runtime?.detector_model_path) || capabilities.configured_defaults.player_model_exists) ? 'Verified' : 'Missing'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-300 truncate font-mono text-[11px]" title={capabilities.effective_runtime?.reid_model_path ?? ''}>
+                  Re-ID: {capabilities.effective_runtime?.reid_model_path ?? capabilities.configured_defaults.reid_model_path}
+                </span>
+                <span
+                  className={
+                    (Boolean(capabilities.effective_runtime?.reid_model_path) || capabilities.configured_defaults.reid_model_exists)
+                      ? 'text-emerald-400 font-semibold shrink-0'
+                      : 'text-rose-400 font-semibold shrink-0'
+                  }
+                >
+                  {(Boolean(capabilities.effective_runtime?.reid_model_path) || capabilities.configured_defaults.reid_model_exists) ? 'Verified' : 'Missing'}
+                </span>
+              </div>
+              <div className="text-[11px] text-slate-400 pt-1 border-t border-slate-800 space-y-0.5 tabular-nums">
+                <div>
+                  Runtime VRAM cap: {capabilities.hardware.effective_vram_cap_gb ?? capabilities.hardware.configured_vram_cap_gb} GB
+                  {capabilities.hardware.effective_vram_safety_margin_gb != null
+                    ? ` (margin ${capabilities.hardware.effective_vram_safety_margin_gb} GB)`
+                    : ''}
+                </div>
+                {capabilities.effective_runtime && (
+                  <div>
+                    Detect batch {capabilities.effective_runtime.detect_batch_size} • Re-ID batch {capabilities.effective_runtime.reid_batch_size} • FP16{' '}
+                    {capabilities.effective_runtime.reid_use_fp16 ? 'on' : 'off'} •{' '}
+                    {capabilities.effective_runtime.concurrent_tracker_passes ? 'concurrent' : 'sequential'} tracking
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* 2. Inactive Legacy CLI Defaults */}
             <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-3.5 space-y-2">
-              <div className="font-semibold text-slate-200">Configured `src/config.py` Defaults</div>
-              <div className="flex items-center justify-between">
-                <span className="text-slate-400 truncate mr-2">
+              <div className="font-semibold text-slate-200 flex items-center justify-between gap-2">
+                <span>Configured Legacy Defaults (`src/config.py`)</span>
+                {capabilities.configured_defaults.active_for_web_jobs === false && (
+                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">
+                    Inactive in Web UI
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400 truncate mr-2 font-mono text-[11px]" title={capabilities.configured_defaults.player_model_path}>
                   Detector: {capabilities.configured_defaults.player_model_path}
                 </span>
                 <span
                   className={
                     capabilities.configured_defaults.player_model_exists
-                      ? 'text-emerald-400 font-semibold'
-                      : 'text-rose-400 font-semibold'
+                      ? 'text-emerald-400 font-semibold shrink-0'
+                      : 'text-amber-300 font-semibold shrink-0'
                   }
                 >
-                  {capabilities.configured_defaults.player_model_exists ? 'Found' : 'Missing'}
+                  {capabilities.configured_defaults.player_model_exists ? 'Found' : 'Missing (Inactive)'}
                 </span>
               </div>
-              <div className="flex items-center justify-between">
-                <span className="text-slate-400 truncate mr-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400 truncate mr-2 font-mono text-[11px]" title={capabilities.configured_defaults.reid_model_path}>
                   Re-ID: {capabilities.configured_defaults.reid_model_path}
                 </span>
                 <span
                   className={
                     capabilities.configured_defaults.reid_model_exists
-                      ? 'text-emerald-400 font-semibold'
-                      : 'text-rose-400 font-semibold'
+                      ? 'text-emerald-400 font-semibold shrink-0'
+                      : 'text-amber-300 font-semibold shrink-0'
                   }
                 >
-                  {capabilities.configured_defaults.reid_model_exists ? 'Found' : 'Missing'}
+                  {capabilities.configured_defaults.reid_model_exists ? 'Found' : 'Missing (Inactive)'}
                 </span>
               </div>
+              <div className="text-[11px] text-slate-400 tabular-nums">
+                Static CLI cap: {capabilities.hardware.configured_vram_cap_gb} GB
+                {capabilities.hardware.vram_warning_message && (
+                  <span className="block text-amber-200/90 mt-1">{capabilities.hardware.vram_warning_message}</span>
+                )}
+              </div>
               {capabilities.execution_status.note && (
-                <div className="pt-2 border-t border-slate-800 text-amber-200/90 flex items-start gap-2">
-                  <Info className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <div className="pt-2 border-t border-slate-800 text-sky-200/90 flex items-start gap-2">
+                  <Info className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />
                   <span>{capabilities.execution_status.note}</span>
                 </div>
               )}
             </div>
 
+            {/* 3. Confirmed Local Checkpoints + SHA-256 */}
             <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-3.5 space-y-2">
               <div className="font-semibold text-slate-200 flex items-center gap-1.5">
                 <HardDrive className="w-3.5 h-3.5 text-emerald-400" />
-                Confirmed Local Model Weights ({capabilities.confirmed_local_weights.length})
+                Verified Local Checkpoints ({capabilities.confirmed_local_weights.length})
               </div>
-              <div className="max-h-32 overflow-y-auto space-y-1 pr-1">
-                {capabilities.confirmed_local_weights.map((w) => (
-                  <div
-                    key={w.relative_path}
-                    className="flex items-center justify-between text-[11px] bg-slate-900/70 px-2.5 py-1 rounded border border-slate-800"
-                  >
-                    <span className="text-slate-300 truncate">{w.relative_path}</span>
-                    <span className="text-slate-400 tabular-nums shrink-0 ml-2">
-                      {w.kind} • {w.size_mb} MB
-                    </span>
-                  </div>
-                ))}
+              <div className="max-h-40 overflow-y-auto space-y-1 pr-1">
+                {capabilities.confirmed_local_weights.map((w) => {
+                  const verifiedEntry =
+                    capabilities.verified_detectors?.find((d) => d.relative_path === w.relative_path) ||
+                    capabilities.verified_reid?.find((r) => r.relative_path === w.relative_path)
+                  return (
+                    <div
+                      key={w.relative_path}
+                      className="text-[11px] bg-slate-900/70 px-2.5 py-1.5 rounded border border-slate-800 space-y-0.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-200 truncate font-mono" title={w.relative_path}>
+                          {w.relative_path}
+                        </span>
+                        <span className="text-slate-400 tabular-nums shrink-0">
+                          {w.kind} • {w.size_mb} MB
+                        </span>
+                      </div>
+                      {verifiedEntry?.sha256 && (
+                        <div className="text-[10px] font-mono text-slate-500">
+                          sha256: {verifiedEntry.sha256.slice(0, 16)}…
+                          {verifiedEntry.recommended ? ' • recommended' : ''}
+                        </div>
+                      )}
+                    </div>
+                  )
+                })}
               </div>
             </div>
           </div>
@@ -208,6 +291,26 @@ export const PipelinesRegistryPage: React.FC = () => {
                 note={pipe.runtime_ready ? 'Required weights found' : 'Missing or untested'}
               />
             </div>
+
+            {(() => {
+              const pipeSel = capabilities?.pipeline_selections?.find((s) => s.pipeline_id === pipe.id)
+              if (!pipeSel) return null
+              return (
+                <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-3 text-xs space-y-1">
+                  <div className="font-semibold text-slate-200">
+                    Selected Runtime Checkpoints for <code>{pipe.id}</code>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-[11px]">
+                    <div className="text-slate-300 truncate font-mono">
+                      Detector: {pipeSel.detector_model_path || 'None'}
+                    </div>
+                    <div className="text-slate-300 truncate font-mono">
+                      Re-ID ({pipeSel.reid_backend || 'disabled'}): {pipeSel.reid_model_path || 'Not used'}
+                    </div>
+                  </div>
+                </div>
+              )
+            })()}
 
             {pipe.runtime_notes && pipe.runtime_notes.length > 0 && (
               <div className="bg-sky-500/10 border border-sky-500/30 rounded-lg p-3 space-y-1 text-xs text-sky-100/90">

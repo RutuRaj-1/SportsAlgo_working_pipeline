@@ -1,5 +1,5 @@
 // frontend/src/lib/trackletState.ts
-import type { AnalysisSummary, Tracklet } from '../types'
+import type { AnalysisSummary, CanonicalPlayerMappingResponse, Tracklet } from '../types'
 
 export const DEFAULT_TRACKLET_PAGE_SIZE = 50
 
@@ -136,4 +136,90 @@ export function filterTrackletsLocally(
     }
     return true
   })
+}
+
+export type CanonicalMappingViewState =
+  | 'MATCH_OR_JOB_NOT_FOUND'
+  | 'API_FAILURE'
+  | 'TRACKLET_INDEX_UNINITIALIZED'
+  | 'EVIDENCE_UNAVAILABLE'
+  | 'ROSTER_EMPTY'
+  | 'NO_CANONICAL_ASSIGNMENTS'
+  | 'READY'
+
+export interface CanonicalApiFailureInfo {
+  endpoint: string
+  url?: string
+  status?: number
+  detail: string
+}
+
+export function resolveCanonicalMappingViewState(params: {
+  mapping: CanonicalPlayerMappingResponse | null
+  mappingError?: CanonicalApiFailureInfo | null
+  trackletsError?: CanonicalApiFailureInfo | null
+  trackletsInitialized?: boolean
+  evidenceAvailable?: boolean
+  rosterPlayerCount?: number | null
+}): CanonicalMappingViewState {
+  const {
+    mapping,
+    mappingError,
+    trackletsError,
+    trackletsInitialized = false,
+    evidenceAvailable = false,
+    rosterPlayerCount = null,
+  } = params
+
+  // Distinguish missing match/job vs route/server API failures cleanly.
+  const isMissingEntityDetail = (detail?: string) => {
+    const d = (detail || '').toLowerCase()
+    return d.includes('match') && d.includes('not found') || (d.includes('job') && d.includes('not found'))
+  }
+
+  if (mapping && (mapping.match_exists === false || mapping.job_exists === false)) {
+    return 'MATCH_OR_JOB_NOT_FOUND'
+  }
+  if (
+    (mappingError?.status === 404 && (!trackletsError ? isMissingEntityDetail(mappingError.detail) : trackletsError.status === 404)) ||
+    (trackletsError?.status === 404 && isMissingEntityDetail(trackletsError.detail))
+  ) {
+    return 'MATCH_OR_JOB_NOT_FOUND'
+  }
+  if (mappingError || trackletsError) {
+    return 'API_FAILURE'
+  }
+
+  if (!mapping) {
+    if (!trackletsInitialized) return 'TRACKLET_INDEX_UNINITIALIZED'
+    if (!evidenceAvailable) return 'EVIDENCE_UNAVAILABLE'
+    if ((rosterPlayerCount ?? 0) === 0) return 'ROSTER_EMPTY'
+    return 'NO_CANONICAL_ASSIGNMENTS'
+  }
+
+  const backendState = mapping.canonical_state
+  if (
+    backendState === 'STAGE_9_MISSING' ||
+    backendState === 'TRACKLET_INDEX_UNINITIALIZED' ||
+    !mapping.initialized
+  ) {
+    return 'TRACKLET_INDEX_UNINITIALIZED'
+  }
+  if (backendState === 'EVIDENCE_UNAVAILABLE' || mapping.evidence_available === false) {
+    return 'EVIDENCE_UNAVAILABLE'
+  }
+  const effectiveRosterCount =
+    typeof rosterPlayerCount === 'number'
+      ? rosterPlayerCount
+      : mapping.summary?.active_roster_players ?? mapping.players?.length ?? 0
+  if (backendState === 'ROSTER_EMPTY' || mapping.roster_empty === true || effectiveRosterCount === 0) {
+    return 'ROSTER_EMPTY'
+  }
+  if (
+    backendState === 'NO_CANONICAL_ASSIGNMENTS' ||
+    (mapping.summary?.verified_mapped_tracklets ?? 0) === 0
+  ) {
+    return 'NO_CANONICAL_ASSIGNMENTS'
+  }
+  return 'READY'
 }

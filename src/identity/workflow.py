@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from src.exp_det_track.postprocess.lineage import load_job_lineage
-from src.storage.local_store import LocalStorageService, StorageConflictError, _utc_now, get_local_store
+from src.storage.local_store import LocalStorageService, StorageConflictError, StorageError, _utc_now, get_local_store
 from .evidence_access import load_evidence
 from .evidence_provenance import artifact_hash, read_job_sources
 from .candidate_ranker import generate_candidates_for_job, inspect_calibrator_safety
@@ -221,6 +221,10 @@ def list_enriched_tracklets_for_job(
             "job_id": job_id,
             "initialized": False,
             "lineage_available": lineage_available,
+            "evidence_available": False,
+            "evidence_status": "NOT_INITIALIZED",
+            "evidence_error": None,
+            "identity_manifest_available": False,
             "tracklets": [],
             "total": 0,
         }
@@ -231,7 +235,20 @@ def list_enriched_tracklets_for_job(
     teams_by_id = {t.team_id: t for t in roster.teams}
     players_by_id = {p.player_id: p for p in roster.players}
     staleness = check_identity_staleness(match_id, job_id, store=st)
-    _, evidence_stale = load_evidence(st, match_id, job_id, "samples")
+    evidence_available = False
+    evidence_stale = False
+    evidence_status = "NOT_INITIALIZED"
+    evidence_error: Optional[str] = None
+    try:
+        ev_samples, evidence_stale = load_evidence(st, match_id, job_id, "samples")
+        if ev_samples is not None:
+            evidence_available = True
+            evidence_status = "STALE" if evidence_stale else "READY"
+    except StorageError as exc:
+        evidence_status = "CORRUPT"
+        evidence_error = str(exc)
+        staleness["is_stale"] = True
+        staleness["stale_reasons"].append(f"Tracklet evidence manifest error: {exc}")
     if evidence_stale:
         staleness["is_stale"] = True
         staleness["stale_reasons"].append("Tracklet evidence source artifacts changed.")
@@ -385,6 +402,10 @@ def list_enriched_tracklets_for_job(
         "job_id": job_id,
         "initialized": True,
         "lineage_available": lineage_available,
+        "evidence_available": evidence_available,
+        "evidence_status": evidence_status,
+        "evidence_error": evidence_error,
+        "identity_manifest_available": man_path.is_file(),
         "staleness": staleness,
         "manifest": man,
         "total": len(enriched),

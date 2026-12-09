@@ -195,44 +195,55 @@ export const DashboardPage: React.FC = () => {
               <div className="font-semibold text-slate-100 truncate">{caps.hardware.device_name}</div>
               <div className="text-[11px] font-mono text-slate-400">
                 {caps.hardware.cuda_available
-                  ? `${caps.hardware.vram_total_gb} GB VRAM (cfg cap: ${caps.hardware.configured_vram_cap_gb} GB)`
+                  ? `${caps.hardware.vram_total_gb} GB VRAM • runtime cap ${
+                      caps.hardware.effective_vram_cap_gb ?? caps.hardware.configured_vram_cap_gb
+                    } GB`
                   : 'CPU Fallback'}
               </div>
+              {caps.hardware.profile_label && (
+                <div className="text-[10px] text-emerald-400/90 truncate">
+                  Profile: {caps.hardware.profile_label}
+                </div>
+              )}
             </div>
 
             <div className="p-3 rounded-lg bg-[#080D16] border border-slate-800 space-y-1">
               <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
-                Default Detector ({caps.configured_defaults.detector_backend})
+                Effective Detector ({caps.effective_runtime?.detector_backend ?? caps.configured_defaults.detector_backend})
               </div>
               <div className="flex items-center gap-1.5 font-semibold text-slate-200">
-                {caps.configured_defaults.player_model_exists ? (
+                {(Boolean(caps.effective_runtime?.detector_model_path) || caps.configured_defaults.player_model_exists) ? (
                   <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                 ) : (
                   <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                 )}
-                <span className="truncate font-mono text-[11px]">
-                  {caps.configured_defaults.player_model_path}
+                <span className="truncate font-mono text-[11px]" title={caps.effective_runtime?.detector_model_path ?? caps.configured_defaults.player_model_path}>
+                  {caps.effective_runtime?.detector_model_path ?? caps.configured_defaults.player_model_path}
                 </span>
               </div>
               <div className="text-[11px] text-slate-400">
-                {caps.configured_defaults.player_model_exists
-                  ? 'Default weights verified on disk'
-                  : 'Default missing locally (confirmed alt weights on disk)'}
+                {(Boolean(caps.effective_runtime?.detector_model_path) || caps.configured_defaults.player_model_exists)
+                  ? `Verified runtime checkpoint${
+                      caps.configured_defaults.active_for_web_jobs === false && !caps.configured_defaults.player_model_exists
+                        ? ' (CLI legacy default inactive)'
+                        : ''
+                    }`
+                  : 'Detector checkpoint missing locally'}
               </div>
             </div>
 
             <div className="p-3 rounded-lg bg-[#080D16] border border-slate-800 space-y-1">
               <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
-                Default Re-ID ({caps.configured_defaults.reid_backend})
+                Effective Re-ID ({caps.effective_runtime?.reid_backend ?? caps.configured_defaults.reid_backend})
               </div>
               <div className="flex items-center gap-1.5 font-semibold text-slate-200">
-                {caps.configured_defaults.reid_model_exists ? (
+                {(Boolean(caps.effective_runtime?.reid_model_path) || caps.configured_defaults.reid_model_exists) ? (
                   <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                 ) : (
                   <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                 )}
-                <span className="truncate font-mono text-[11px]">
-                  {caps.configured_defaults.reid_model_path}
+                <span className="truncate font-mono text-[11px]" title={caps.effective_runtime?.reid_model_path ?? caps.configured_defaults.reid_model_path}>
+                  {caps.effective_runtime?.reid_model_path ?? caps.configured_defaults.reid_model_path}
                 </span>
               </div>
               <div className="text-[11px] text-slate-400">
@@ -240,15 +251,27 @@ export const DashboardPage: React.FC = () => {
               </div>
             </div>
 
-            <div className="p-3 rounded-lg bg-[#080D16] border border-amber-900/40 space-y-1">
-              <div className="text-[10px] uppercase tracking-wider text-amber-400 font-semibold">
+            <div
+              className={`p-3 rounded-lg bg-[#080D16] border space-y-1 ${
+                caps.execution_status.api_job_execution_connected
+                  ? 'border-emerald-900/50'
+                  : 'border-amber-900/40'
+              }`}
+            >
+              <div
+                className={`text-[10px] uppercase tracking-wider font-semibold ${
+                  caps.execution_status.api_job_execution_connected ? 'text-emerald-400' : 'text-amber-400'
+                }`}
+              >
                 API Job Runner Status
               </div>
               <div className="font-semibold text-slate-100">
                 {caps.execution_status.api_job_execution_connected ? 'Connected' : 'Metadata Queue Only'}
               </div>
               <div className="text-[11px] text-slate-400">
-                Worker dispatch scheduled for Prompt 03
+                {caps.execution_status.api_job_execution_connected
+                  ? 'Single-GPU background worker active'
+                  : 'Worker queue inactive'}
               </div>
             </div>
           </div>

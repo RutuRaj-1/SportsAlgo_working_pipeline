@@ -6,7 +6,8 @@ import json
 import math
 from typing import Any, Dict, List, Optional
 
-from src.storage.local_store import LocalStorageService, StorageNotFoundError, get_local_store
+from src.storage.local_store import LocalStorageService, StorageError, StorageNotFoundError, get_local_store
+from .evidence_access import load_evidence
 from .human_review import IdentityDecisionState, get_job_decision_state_map
 from .player_memory import PlayerIdentityMemory
 from .reference_index import load_player_reference_features
@@ -172,6 +173,58 @@ def summarize_canonical_tracklet_states(
     }
 
 
+def _inspect_job_evidence_status(
+    st: LocalStorageService,
+    match_id: str,
+    job_id: str,
+) -> Dict[str, Any]:
+    out_dir = st.get_job_output_dir(match_id, job_id)
+    ev_available = False
+    ev_stale = False
+    ev_error: Optional[str] = None
+    ev_status = "NOT_INITIALIZED"
+    try:
+        ev_obj, stale = load_evidence(st, match_id, job_id, "samples")
+        if ev_obj is not None:
+            ev_available = True
+            ev_stale = bool(stale)
+            ev_status = "STALE" if ev_stale else "READY"
+    except StorageError as exc:
+        ev_status = "CORRUPT"
+        ev_error = str(exc)
+
+    return {
+        "stage_9_available": (out_dir / "stage_9_final.parquet").is_file(),
+        "tracklets_index_available": (out_dir / "identity" / "tracklets_index.json").is_file(),
+        "identity_manifest_available": (out_dir / "identity" / "identity_manifest.json").is_file(),
+        "evidence_available": ev_available,
+        "evidence_status": ev_status,
+        "evidence_stale": ev_stale,
+        "evidence_error": ev_error,
+    }
+
+
+def _resolve_canonical_state(
+    *,
+    stage_9_available: bool,
+    tracklets_index_available: bool,
+    evidence_status: str,
+    roster_empty: bool,
+    verified_mapped_tracklets: int,
+) -> str:
+    if not stage_9_available:
+        return "STAGE_9_MISSING"
+    if not tracklets_index_available:
+        return "TRACKLET_INDEX_UNINITIALIZED"
+    if evidence_status != "READY":
+        return "EVIDENCE_UNAVAILABLE"
+    if roster_empty:
+        return "ROSTER_EMPTY"
+    if verified_mapped_tracklets == 0:
+        return "NO_CANONICAL_ASSIGNMENTS"
+    return "READY"
+
+
 def build_canonical_player_mapping_workspace(
     match_id: str,
     job_id: Optional[str],
@@ -189,13 +242,26 @@ def build_canonical_player_mapping_workspace(
     video_meta = st.get_video_metadata(match_id)
     fps = float(video_meta.fps) if (video_meta and video_meta.fps and video_meta.fps > 0) else None
     memory_summary = PlayerIdentityMemory(match_id, store=st).get_memory_summary()
+    active_roster_count = sum(1 for p in roster.players if p.status == "active")
+    roster_empty = active_roster_count == 0
 
     if not job_id:
         return {
             "schema_version": CANONICAL_MAPPING_SCHEMA_VERSION,
             "match_id": match_id,
             "job_id": None,
+            "match_exists": True,
+            "job_exists": False,
             "initialized": False,
+            "canonical_state": "STAGE_9_MISSING",
+            "stage_9_available": False,
+            "tracklets_index_available": False,
+            "evidence_available": False,
+            "evidence_status": "NOT_INITIALIZED",
+            "evidence_stale": False,
+            "evidence_error": None,
+            "identity_manifest_available": False,
+            "roster_empty": roster_empty,
             "fps": fps,
             "teams": [
                 {
@@ -211,21 +277,32 @@ def build_canonical_player_mapping_workspace(
             "jersey_conflicts": [c.model_dump(mode="json") for c in roster.jersey_conflicts],
             "summary": {
                 **summarize_canonical_tracklet_states([], {}, {}),
-                "active_roster_players": sum(1 for p in roster.players if p.status == "active"),
+                "active_roster_players": active_roster_count,
             },
             "identity_memory": memory_summary,
         }
 
     st.get_job(job_id, match_id=match_id)
     out_dir = st.get_job_output_dir(match_id, job_id)
+    ev_diag = _inspect_job_evidence_status(st, match_id, job_id)
     idx_path = out_dir / "identity" / "tracklets_index.json"
     if not idx_path.is_file():
-        active_roster_count = sum(1 for p in roster.players if p.status == "active")
         return {
             "schema_version": CANONICAL_MAPPING_SCHEMA_VERSION,
             "match_id": match_id,
             "job_id": job_id,
+            "match_exists": True,
+            "job_exists": True,
             "initialized": False,
+            "canonical_state": _resolve_canonical_state(
+                stage_9_available=ev_diag["stage_9_available"],
+                tracklets_index_available=False,
+                evidence_status=ev_diag["evidence_status"],
+                roster_empty=roster_empty,
+                verified_mapped_tracklets=0,
+            ),
+            **ev_diag,
+            "roster_empty": roster_empty,
             "fps": fps,
             "teams": [
                 {
@@ -402,11 +479,24 @@ def build_canonical_player_mapping_workspace(
         for t in roster.teams
     ]
 
+    canonical_state = _resolve_canonical_state(
+        stage_9_available=ev_diag["stage_9_available"],
+        tracklets_index_available=True,
+        evidence_status=ev_diag["evidence_status"],
+        roster_empty=roster_empty,
+        verified_mapped_tracklets=int(summary.get("verified_mapped_tracklets") or 0),
+    )
+
     return {
         "schema_version": CANONICAL_MAPPING_SCHEMA_VERSION,
         "match_id": match_id,
         "job_id": job_id,
+        "match_exists": True,
+        "job_exists": True,
         "initialized": True,
+        "canonical_state": canonical_state,
+        **ev_diag,
+        "roster_empty": roster_empty,
         "fps": fps,
         "teams": team_sections,
         "players": all_player_cards,

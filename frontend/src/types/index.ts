@@ -111,10 +111,13 @@ export interface VerifiedCheckpoint {
   relative_path: string
   size_bytes?: number
   size_mb: number
+  sha256?: string | null
   exists?: boolean
   valid_nonzero?: boolean
   integrity_match?: boolean
   recommended?: boolean
+  status_label?: string | null
+  selection_note?: string | null
 }
 
 export interface PipelineDefinition {
@@ -156,7 +159,12 @@ export interface SystemCapabilities {
     vram_total_gb: number
     configured_vram_cap_gb: number
     configured_vram_safety_margin_gb: number
+    effective_vram_cap_gb?: number
+    effective_vram_safety_margin_gb?: number
+    profile_name?: string
+    profile_label?: string
     vram_warning: boolean
+    vram_warning_message?: string | null
   }
   configured_defaults: {
     detector_backend: string
@@ -166,11 +174,42 @@ export interface SystemCapabilities {
     reid_backend: string
     reid_model_path: string
     reid_model_exists: boolean
+    reid_checkpoint_exists?: boolean
+    active_for_web_jobs?: boolean
+    note?: string
     img_size: number
     player_conf: number
     nms_iou_thresh: number
     nms_conf_thresh: number
   }
+  effective_runtime?: {
+    detector_backend?: string | null
+    detector_model_path?: string | null
+    detector_sha256?: string | null
+    detector_selection_note?: string | null
+    reid_backend?: string | null
+    reid_model_path?: string | null
+    reid_sha256?: string | null
+    reid_backbone?: string | null
+    reid_selection_note?: string | null
+    hardware_profile_label?: string | null
+    effective_vram_cap_gb?: number | null
+    effective_vram_safety_margin_gb?: number | null
+    detect_batch_size?: number | null
+    reid_batch_size?: number | null
+    reid_use_fp16?: boolean
+    concurrent_tracker_passes?: boolean
+    legacy_cli_40gb_cap_active_in_web?: boolean
+  }
+  pipeline_selections?: Array<{
+    pipeline_id: string
+    detector_model_path?: string | null
+    detector_sha256?: string | null
+    reid_backend?: string | null
+    reid_model_path?: string | null
+    reid_sha256?: string | null
+    runtime_ready?: boolean
+  }>
   verified_detectors?: VerifiedCheckpoint[]
   verified_reid?: VerifiedCheckpoint[]
   hardware_profile?: Record<string, any>
@@ -406,6 +445,16 @@ export interface AnalysisSummary {
     lifecycle_completed?: number
   }
   canonical_summary?: CanonicalMappingSummary | null
+  runtime_checkpoints?: {
+    detector_backend?: string | null
+    detector_model_path?: string | null
+    detector_sha256?: string | null
+    reid_backend?: string | null
+    reid_model_path?: string | null
+    reid_sha256?: string | null
+    tracker_backend?: string | null
+    hardware_profile?: string | { profile_label?: string; vram_cap_gb?: number } | null
+  } | null
   tracking_metrics?: Record<string, any> | null
   manifest?: Record<string, any> | null
   annotated_video?: AnnotatedVideoInfo | null
@@ -1216,7 +1265,25 @@ export interface CanonicalPlayerMappingResponse {
   schema_version: string
   match_id: string
   job_id?: string | null
+  match_exists?: boolean
+  job_exists?: boolean
   initialized: boolean
+  canonical_state?:
+    | 'STAGE_9_MISSING'
+    | 'TRACKLET_INDEX_UNINITIALIZED'
+    | 'EVIDENCE_UNAVAILABLE'
+    | 'ROSTER_EMPTY'
+    | 'NO_CANONICAL_ASSIGNMENTS'
+    | 'READY'
+    | string
+  stage_9_available?: boolean
+  tracklets_index_available?: boolean
+  identity_manifest_available?: boolean
+  evidence_available?: boolean
+  evidence_status?: string
+  evidence_stale?: boolean
+  evidence_error?: string | null
+  roster_empty?: boolean
   fps?: number | null
   teams: CanonicalTeamSection[]
   players: CanonicalPlayerCard[]

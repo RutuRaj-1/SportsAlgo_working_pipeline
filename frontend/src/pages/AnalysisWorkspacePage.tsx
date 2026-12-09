@@ -499,14 +499,48 @@ export const AnalysisWorkspacePage: React.FC = () => {
           )}
 
           {summary.scientific_integrity && (
-            <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-4 flex flex-wrap items-center gap-4 text-xs text-slate-300">
-              <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-400">
-                <ShieldCheck className="w-4 h-4" />
-                Scientific Integrity Notice
-              </span>
-              <span>Pipeline: {summary.pipeline_used}</span>
-              <span>Ground Truth Labels: {summary.scientific_integrity.ground_truth_labels_available ? 'Yes' : 'Unavailable'}</span>
-              <span>Accuracy Metrics: {summary.scientific_integrity.accuracy_metrics}</span>
+            <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-4 space-y-2 text-xs text-slate-300">
+              <div className="flex flex-wrap items-center gap-4">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-400">
+                  <ShieldCheck className="w-4 h-4" />
+                  Scientific Integrity Notice
+                </span>
+                <span>Pipeline: {summary.pipeline_used}</span>
+                <span>Ground Truth Labels: {summary.scientific_integrity.ground_truth_labels_available ? 'Yes' : 'Unavailable'}</span>
+                <span>Accuracy Metrics: {summary.scientific_integrity.accuracy_metrics}</span>
+              </div>
+              {summary.runtime_checkpoints && (
+                <div className="pt-2 border-t border-slate-800/80 flex flex-wrap items-center gap-x-5 gap-y-1 text-[11px] text-slate-400">
+                  <span>
+                    <strong className="text-slate-200">Job Runtime Detector:</strong>{' '}
+                    <code className="text-slate-300">{summary.runtime_checkpoints.detector_model_path || 'N/A'}</code>
+                    {summary.runtime_checkpoints.detector_sha256 && (
+                      <span className="ml-1 font-mono text-slate-500">
+                        ({summary.runtime_checkpoints.detector_sha256.slice(0, 12)})
+                      </span>
+                    )}
+                  </span>
+                  <span>
+                    <strong className="text-slate-200">Job Runtime Re-ID:</strong>{' '}
+                    <code className="text-slate-300">{summary.runtime_checkpoints.reid_model_path || 'N/A'}</code>
+                    {summary.runtime_checkpoints.reid_sha256 && (
+                      <span className="ml-1 font-mono text-slate-500">
+                        ({summary.runtime_checkpoints.reid_sha256.slice(0, 12)})
+                      </span>
+                    )}
+                  </span>
+                  {summary.runtime_checkpoints.hardware_profile && (
+                    <span>
+                      <strong className="text-slate-200">Hardware Profile:</strong>{' '}
+                      <code className="text-emerald-300">
+                        {typeof summary.runtime_checkpoints.hardware_profile === 'string'
+                          ? summary.runtime_checkpoints.hardware_profile
+                          : summary.runtime_checkpoints.hardware_profile.profile_label || 'local'}
+                      </code>
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
           )}
 

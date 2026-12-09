@@ -6,17 +6,20 @@ import {
   DEFAULT_TRACKLET_PAGE_SIZE,
   filterTrackletsLocally,
   LIFECYCLE_STATE_OPTIONS,
+  resolveCanonicalMappingViewState,
   resolveWorkspaceTrackletViewState,
   REVIEW_ACTION_FILTER_OPTIONS,
 } from '../src/lib/trackletState.ts'
 import {
+  ApiError,
+  fetchCanonicalPlayerMapping,
   fetchJobLineage,
   fetchTracklets,
   generateJobAnnotatedVideo,
   generateMatchIdentity,
   submitIdentityReview,
 } from '../src/services/api.ts'
-import type { AnalysisSummary, Tracklet } from '../src/types/index.ts'
+import type { AnalysisSummary, CanonicalPlayerMappingResponse, Tracklet } from '../src/types/index.ts'
 
 function makeTracklet(overrides: Partial<Tracklet> = {}): Tracklet {
   return {
@@ -296,6 +299,177 @@ test('api client builds paginated tracklet queries, preserves full review payloa
     assert.equal(captured[4].url, '/api/matches/m_dec/jobs/job_dec/annotated-video')
     assert.equal(captured[4].method, 'POST')
     assert.deepEqual(captured[4].body, { force: true })
+
+    await fetchCanonicalPlayerMapping('m_dec', 'job_dec')
+    assert.equal(captured[5].url, '/api/matches/m_dec/canonical-players?job_id=job_dec')
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('resolveCanonicalMappingViewState separates missing match/job, API 404/failure, uninitialized index, missing evidence, empty roster, empty assignments, and ready states', () => {
+  const baseMapping: CanonicalPlayerMappingResponse = {
+    schema_version: '1.0.0',
+    match_id: 'match_88443e23',
+    job_id: 'job_66c2fc24',
+    match_exists: true,
+    job_exists: true,
+    initialized: true,
+    canonical_state: 'EVIDENCE_UNAVAILABLE',
+    stage_9_available: true,
+    tracklets_index_available: true,
+    evidence_available: false,
+    evidence_status: 'NOT_INITIALIZED',
+    roster_empty: true,
+    fps: 30,
+    teams: [],
+    players: [],
+    jersey_conflicts: [],
+    summary: {
+      total_tracklets: 513,
+      verified_mapped_tracklets: 0,
+      candidate_available_tracklets: 0,
+      unassigned_tracklets: 513,
+      pending_identity_review_tracklets: 513,
+      rejected_tracklets: 0,
+      deferred_tracklets: 0,
+      unknown_tracklets: 0,
+      reassigned_tracklets: 0,
+      unresolved_tracklets: 0,
+      unique_verified_canonical_players: 0,
+      active_roster_players: 0,
+      verified_tracklet_coverage: 0,
+      verified_tracklet_coverage_pct: 0,
+      tracklets_per_canonical_player: 0,
+    },
+    identity_memory: {
+      schema_version: '1.0.0',
+      match_id: 'match_88443e23',
+      memory_revision: 0,
+      memory_health: 'UNINITIALIZED',
+      short_term_window_seconds: 30,
+      short_term_tracklet_count: 0,
+      confirmed_player_count: 0,
+      confirmed_tracklet_prototype_count: 0,
+      static_reference_player_count: 0,
+      quarantine_tracklet_count: 0,
+      cannot_link_count: 0,
+      stale_reasons: [],
+      feature_space: { input_height: 384, input_width: 128 },
+    },
+  }
+
+  // 1. Stale backend route returning 404 on /canonical-players while /tracklets loaded -> API_FAILURE (not masked as empty)
+  assert.equal(
+    resolveCanonicalMappingViewState({
+      mapping: null,
+      mappingError: {
+        endpoint: '/api/matches/match_88443e23/canonical-players?job_id=job_66c2fc24',
+        url: 'http://127.0.0.1:5173/api/matches/match_88443e23/canonical-players?job_id=job_66c2fc24',
+        status: 404,
+        detail: 'Not Found',
+      },
+      trackletsError: null,
+      trackletsInitialized: true,
+    }),
+    'API_FAILURE'
+  )
+
+  // 2. Real missing match or job returning 404 on both or explicit match/job detail -> MATCH_OR_JOB_NOT_FOUND
+  assert.equal(
+    resolveCanonicalMappingViewState({
+      mapping: null,
+      mappingError: {
+        endpoint: '/api/matches/missing/canonical-players?job_id=missing_job',
+        status: 404,
+        detail: 'Job missing_job not found for match missing',
+      },
+      trackletsError: null,
+    }),
+    'MATCH_OR_JOB_NOT_FOUND'
+  )
+
+  // 3. Uninitialized tracklets index -> TRACKLET_INDEX_UNINITIALIZED
+  assert.equal(
+    resolveCanonicalMappingViewState({
+      mapping: { ...baseMapping, initialized: false, canonical_state: 'TRACKLET_INDEX_UNINITIALIZED', tracklets_index_available: false },
+    }),
+    'TRACKLET_INDEX_UNINITIALIZED'
+  )
+
+  // 4. Tracklet index initialized (513 tracklets), evidence manifest absent -> EVIDENCE_UNAVAILABLE
+  assert.equal(
+    resolveCanonicalMappingViewState({
+      mapping: baseMapping,
+    }),
+    'EVIDENCE_UNAVAILABLE'
+  )
+
+  // 5. Evidence initialized, roster empty -> ROSTER_EMPTY
+  assert.equal(
+    resolveCanonicalMappingViewState({
+      mapping: {
+        ...baseMapping,
+        canonical_state: 'ROSTER_EMPTY',
+        evidence_available: true,
+        evidence_status: 'READY',
+        roster_empty: true,
+      },
+      rosterPlayerCount: 0,
+    }),
+    'ROSTER_EMPTY'
+  )
+
+  // 6. Evidence + roster ready, zero verified canonical assignments -> NO_CANONICAL_ASSIGNMENTS
+  assert.equal(
+    resolveCanonicalMappingViewState({
+      mapping: {
+        ...baseMapping,
+        canonical_state: 'NO_CANONICAL_ASSIGNMENTS',
+        evidence_available: true,
+        evidence_status: 'READY',
+        roster_empty: false,
+        summary: { ...baseMapping.summary, active_roster_players: 11 },
+      },
+      rosterPlayerCount: 11,
+    }),
+    'NO_CANONICAL_ASSIGNMENTS'
+  )
+
+  // 7. Verified canonical assignments exist -> READY
+  assert.equal(
+    resolveCanonicalMappingViewState({
+      mapping: {
+        ...baseMapping,
+        canonical_state: 'READY',
+        evidence_available: true,
+        evidence_status: 'READY',
+        roster_empty: false,
+        summary: { ...baseMapping.summary, active_roster_players: 11, verified_mapped_tracklets: 3 },
+      },
+      rosterPlayerCount: 11,
+    }),
+    'READY'
+  )
+})
+
+test('ApiError captures status, url, endpoint, and backend detail instead of masking 404/409 as empty', async () => {
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({ detail: 'Roster is empty' }), {
+      status: 409,
+      headers: { 'Content-Type': 'application/json' },
+    })) as typeof fetch
+
+  try {
+    await assert.rejects(
+      () => fetchCanonicalPlayerMapping('match_88443e23', 'job_66c2fc24'),
+      (err: any) =>
+        err instanceof ApiError &&
+        err.status === 409 &&
+        err.detail === 'Roster is empty' &&
+        err.url === '/api/matches/match_88443e23/canonical-players?job_id=job_66c2fc24'
+    )
   } finally {
     globalThis.fetch = originalFetch
   }

@@ -531,48 +531,96 @@ export const VideoProcessingPage: React.FC = () => {
                   {capabilities.hardware.device_name}
                 </div>
                 <div className="text-slate-400 tabular-nums">
-                  VRAM: {capabilities.hardware.vram_total_gb} GB (config cap{' '}
-                  {capabilities.hardware.configured_vram_cap_gb} GB)
+                  VRAM: {capabilities.hardware.vram_total_gb} GB • Effective cap{' '}
+                  {capabilities.hardware.effective_vram_cap_gb ?? capabilities.hardware.configured_vram_cap_gb} GB
+                  {capabilities.hardware.effective_vram_safety_margin_gb != null
+                    ? ` (margin ${capabilities.hardware.effective_vram_safety_margin_gb} GB)`
+                    : ''}
                 </div>
+                {capabilities.hardware.profile_label && (
+                  <div className="text-[11px] text-emerald-300">
+                    Active Profile: {capabilities.hardware.profile_label}
+                  </div>
+                )}
+                {capabilities.effective_runtime && (
+                  <div className="text-[11px] text-slate-400 tabular-nums">
+                    Detect batch {capabilities.effective_runtime.detect_batch_size} • Re-ID batch{' '}
+                    {capabilities.effective_runtime.reid_batch_size} • FP16{' '}
+                    {capabilities.effective_runtime.reid_use_fp16 ? 'enabled' : 'disabled'} •{' '}
+                    {capabilities.effective_runtime.concurrent_tracker_passes ? 'concurrent' : 'sequential'} tracker passes
+                  </div>
+                )}
               </div>
+
+              {capabilities.effective_runtime && (
+                <div className="space-y-1.5">
+                  <div className="text-emerald-300 font-medium">Effective Runtime Checkpoints</div>
+                  <div className="flex items-center justify-between bg-slate-950/60 px-2.5 py-1.5 rounded border border-emerald-500/30">
+                    <span className="truncate text-slate-200 font-mono text-[11px]" title={capabilities.effective_runtime.detector_model_path ?? ''}>
+                      {capabilities.effective_runtime.detector_model_path || 'Not resolved'}
+                    </span>
+                    <span className={capabilities.effective_runtime.detector_model_path ? 'text-emerald-400 font-medium shrink-0 ml-2' : 'text-rose-400 font-medium shrink-0 ml-2'}>
+                      {capabilities.effective_runtime.detector_model_path ? 'Verified' : 'Missing'}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between bg-slate-950/60 px-2.5 py-1.5 rounded border border-emerald-500/30">
+                    <span className="truncate text-slate-200 font-mono text-[11px]" title={capabilities.effective_runtime.reid_model_path ?? ''}>
+                      {capabilities.effective_runtime.reid_model_path || 'Not resolved'}
+                    </span>
+                    <span className={capabilities.effective_runtime.reid_model_path ? 'text-emerald-400 font-medium shrink-0 ml-2' : 'text-rose-400 font-medium shrink-0 ml-2'}>
+                      {capabilities.effective_runtime.reid_model_path ? 'Verified' : 'Missing'}
+                    </span>
+                  </div>
+                </div>
+              )}
 
               {capabilities.hardware.vram_warning && (
                 <div className="bg-amber-500/10 border border-amber-500/30 rounded-lg p-2.5 text-amber-200 flex items-start gap-2">
                   <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400 mt-0.5" />
                   <span>
-                    Host GPU is ≤8.5 GB VRAM; `src/config.py` defaults target larger VRAM headroom.
+                    {capabilities.hardware.vram_warning_message ||
+                      `Host GPU is <=8.5 GB VRAM; static src/config.py cap is ${capabilities.hardware.configured_vram_cap_gb} GB while web runtime enforces ${
+                        capabilities.hardware.effective_vram_cap_gb ?? 7.5
+                      } GB.`}
                   </span>
                 </div>
               )}
 
               <div className="space-y-1.5">
-                <div className="text-slate-400 font-medium">Configured `src/config.py` Defaults</div>
+                <div className="text-slate-400 font-medium flex items-center justify-between">
+                  <span>Configured `src/config.py` Defaults</span>
+                  {capabilities.configured_defaults.active_for_web_jobs === false && (
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">
+                      Inactive in Web UI
+                    </span>
+                  )}
+                </div>
                 <div className="flex items-center justify-between bg-slate-950/60 px-2.5 py-1.5 rounded border border-slate-800">
-                  <span className="truncate text-slate-300">
+                  <span className="truncate text-slate-300 font-mono text-[11px]">
                     {capabilities.configured_defaults.player_model_path}
                   </span>
                   <span
                     className={
                       capabilities.configured_defaults.player_model_exists
-                        ? 'text-emerald-400 font-medium shrink-0'
-                        : 'text-rose-400 font-medium shrink-0'
+                        ? 'text-emerald-400 font-medium shrink-0 ml-2'
+                        : 'text-amber-300 font-medium shrink-0 ml-2'
                     }
                   >
-                    {capabilities.configured_defaults.player_model_exists ? 'Found' : 'Missing'}
+                    {capabilities.configured_defaults.player_model_exists ? 'Found' : 'Missing (Inactive)'}
                   </span>
                 </div>
                 <div className="flex items-center justify-between bg-slate-950/60 px-2.5 py-1.5 rounded border border-slate-800">
-                  <span className="truncate text-slate-300">
+                  <span className="truncate text-slate-300 font-mono text-[11px]">
                     {capabilities.configured_defaults.reid_model_path}
                   </span>
                   <span
                     className={
                       capabilities.configured_defaults.reid_model_exists
-                        ? 'text-emerald-400 font-medium shrink-0'
-                        : 'text-rose-400 font-medium shrink-0'
+                        ? 'text-emerald-400 font-medium shrink-0 ml-2'
+                        : 'text-amber-300 font-medium shrink-0 ml-2'
                     }
                   >
-                    {capabilities.configured_defaults.reid_model_exists ? 'Found' : 'Missing'}
+                    {capabilities.configured_defaults.reid_model_exists ? 'Found' : 'Missing (Inactive)'}
                   </span>
                 </div>
               </div>

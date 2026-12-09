@@ -19,18 +19,29 @@ import {
   X,
 } from 'lucide-react'
 import type {
+  AnalysisSummary,
   CanonicalPlayerCard,
   CanonicalPlayerMappingResponse,
+  EvidenceSamplesResponse,
   ProcessingJob,
   RosterManifest,
   Tracklet,
 } from '@/types'
 import {
+  ApiError,
+  fetchAnalysisSummary,
   fetchCanonicalPlayerMapping,
+  fetchEvidenceSamples,
   fetchTracklets,
+  generateMatchIdentity,
   submitIdentityReview,
 } from '@/services/api'
-import { computePagination, DEFAULT_TRACKLET_PAGE_SIZE } from '@/lib/trackletState'
+import {
+  type CanonicalApiFailureInfo,
+  computePagination,
+  DEFAULT_TRACKLET_PAGE_SIZE,
+  resolveCanonicalMappingViewState,
+} from '@/lib/trackletState'
 import { formatDurationSeconds } from '@/lib/utils'
 import { StatusBadge } from '@/components/ui/StatusBadge'
 
@@ -52,6 +63,24 @@ function formatVideoTimestamp(seconds?: number | null, fallbackFrame?: number | 
   return fallbackFrame != null ? `f${fallbackFrame}` : '—'
 }
 
+function toFailureInfo(endpoint: string, reason: unknown): CanonicalApiFailureInfo {
+  if (reason instanceof ApiError) {
+    return {
+      endpoint,
+      url: reason.url,
+      status: reason.status,
+      detail: reason.detail || reason.message || 'API error',
+    }
+  }
+  const err = reason as { message?: string; status?: number; url?: string } | undefined
+  return {
+    endpoint,
+    url: err?.url,
+    status: err?.status,
+    detail: err?.message || 'Unexpected request failure',
+  }
+}
+
 export const CanonicalPlayerMappingSection: React.FC<CanonicalPlayerMappingSectionProps> = ({
   matchId,
   jobId,
@@ -62,16 +91,23 @@ export const CanonicalPlayerMappingSection: React.FC<CanonicalPlayerMappingSecti
   onReviewCommitted,
 }) => {
   const [mapping, setMapping] = useState<CanonicalPlayerMappingResponse | null>(null)
+  const [analysis, setAnalysis] = useState<AnalysisSummary | null>(null)
+  const [evidenceSamples, setEvidenceSamples] = useState<EvidenceSamplesResponse | null>(null)
   const [selectedPlayerId, setSelectedPlayerId] = useState<string | null>(null)
 
   const [unassigned, setUnassigned] = useState<Tracklet[]>([])
   const [unassignedTotal, setUnassignedTotal] = useState(0)
   const [unassignedOffset, setUnassignedOffset] = useState(0)
+  const [trackletsInitialized, setTrackletsInitialized] = useState(false)
+  const [trackletsEvidenceAvailable, setTrackletsEvidenceAvailable] = useState(false)
   const [selectedTrackletId, setSelectedTrackletId] = useState<number | null>(null)
 
   const [loading, setLoading] = useState(false)
   const [queueLoading, setQueueLoading] = useState(false)
+  const [generatingEvidence, setGeneratingEvidence] = useState(false)
   const [submitting, setSubmitting] = useState(false)
+  const [mappingError, setMappingError] = useState<CanonicalApiFailureInfo | null>(null)
+  const [trackletsError, setTrackletsError] = useState<CanonicalApiFailureInfo | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
 
@@ -97,23 +133,42 @@ export const CanonicalPlayerMappingSection: React.FC<CanonicalPlayerMappingSecti
   const loadCanonicalWorkspace = useCallback(async (targetOffset = unassignedOffset) => {
     if (!matchId || !jobId) {
       setMapping(null)
+      setAnalysis(null)
+      setEvidenceSamples(null)
       setUnassigned([])
       setUnassignedTotal(0)
+      setTrackletsInitialized(false)
+      setTrackletsEvidenceAvailable(false)
+      setMappingError(null)
+      setTrackletsError(null)
       return
     }
-    try {
-      setLoading(true)
-      setQueueLoading(true)
-      setError(null)
-      const [mapRes, queueRes] = await Promise.all([
-        fetchCanonicalPlayerMapping(matchId, jobId),
-        fetchTracklets(matchId, {
-          job_id: jobId,
-          assigned_status: 'unassigned',
-          limit: DEFAULT_TRACKLET_PAGE_SIZE,
-          offset: targetOffset,
-        }),
-      ])
+
+    setLoading(true)
+    setQueueLoading(true)
+    setError(null)
+    setMappingError(null)
+    setTrackletsError(null)
+
+    const canonicalEndpoint = `/api/matches/${matchId}/canonical-players?job_id=${encodeURIComponent(jobId)}`
+    const trackletsEndpoint = `/api/matches/${matchId}/tracklets?job_id=${encodeURIComponent(
+      jobId
+    )}&assigned_status=unassigned&limit=${DEFAULT_TRACKLET_PAGE_SIZE}&offset=${targetOffset}`
+
+    const [mapSettled, queueSettled, evSettled, analysisSettled] = await Promise.allSettled([
+      fetchCanonicalPlayerMapping(matchId, jobId),
+      fetchTracklets(matchId, {
+        job_id: jobId,
+        assigned_status: 'unassigned',
+        limit: DEFAULT_TRACKLET_PAGE_SIZE,
+        offset: targetOffset,
+      }),
+      fetchEvidenceSamples(matchId, jobId, { limit: 1 }),
+      fetchAnalysisSummary(matchId, jobId),
+    ])
+
+    if (mapSettled.status === 'fulfilled') {
+      const mapRes = mapSettled.value
       setMapping(mapRes)
       const activePlayers = mapRes.players || []
       setSelectedPlayerId((prev) => {
@@ -121,21 +176,74 @@ export const CanonicalPlayerMappingSection: React.FC<CanonicalPlayerMappingSecti
         const firstMapped = activePlayers.find((p) => p.associated_tracklets_count > 0)
         return firstMapped?.player_id || activePlayers[0]?.player_id || null
       })
+    } else {
+      setMapping(null)
+      setMappingError(toFailureInfo(canonicalEndpoint, mapSettled.reason))
+    }
 
+    if (queueSettled.status === 'fulfilled') {
+      const queueRes = queueSettled.value
       const queueRows = queueRes.tracklets || []
       setUnassigned(queueRows)
       setUnassignedTotal(queueRes.total ?? queueRows.length)
+      setTrackletsInitialized(Boolean(queueRes.initialized))
+      setTrackletsEvidenceAvailable(Boolean(queueRes.evidence_available))
       setSelectedTrackletId((prev) => {
         if (prev != null && queueRows.some((t) => t.track_id === prev)) return prev
         return queueRows[0]?.track_id ?? null
       })
-    } catch (err: any) {
-      setError(err?.message || 'Failed to load canonical player mapping workspace.')
-    } finally {
-      setLoading(false)
-      setQueueLoading(false)
+    } else {
+      setUnassigned([])
+      setUnassignedTotal(0)
+      setTrackletsInitialized(false)
+      setTrackletsEvidenceAvailable(false)
+      setTrackletsError(toFailureInfo(trackletsEndpoint, queueSettled.reason))
     }
+
+    if (evSettled.status === 'fulfilled') {
+      setEvidenceSamples(evSettled.value)
+    } else {
+      setEvidenceSamples(null)
+    }
+
+    if (analysisSettled.status === 'fulfilled') {
+      setAnalysis(analysisSettled.value)
+    } else {
+      setAnalysis(null)
+    }
+
+    setLoading(false)
+    setQueueLoading(false)
   }, [matchId, jobId, unassignedOffset])
+
+  const handleGenerateEvidence = async () => {
+    if (!matchId || !jobId || generatingEvidence) return
+    try {
+      setGeneratingEvidence(true)
+      setError(null)
+      setNotice(null)
+      const res = await generateMatchIdentity(matchId, {
+        job_id: jobId,
+        extract_crops: true,
+      })
+      const evEligible = res?.manifest?.counts?.crops_extracted ?? 0
+      const tracksIndexed = res?.manifest?.counts?.tracklets ?? res?.tracklets_index?.tracklet_count ?? 0
+      setNotice(
+        `Generated identity index (${tracksIndexed} tracklets) and evidence manifest (${evEligible} eligible sample(s)) for ${jobId}.`
+      )
+      await loadCanonicalWorkspace(0)
+      setUnassignedOffset(0)
+      await onReviewCommitted()
+    } catch (err: any) {
+      setError(
+        err instanceof ApiError
+          ? `${err.url || `/api/matches/${matchId}/identity/generate`} -> HTTP ${err.status}: ${err.detail}`
+          : err?.message || 'Failed to generate tracklet identity evidence.'
+      )
+    } finally {
+      setGeneratingEvidence(false)
+    }
+  }
 
   useEffect(() => {
     setUnassignedOffset(0)
@@ -158,6 +266,30 @@ export const CanonicalPlayerMappingSection: React.FC<CanonicalPlayerMappingSecti
   const pagination = useMemo(
     () => computePagination(unassignedTotal, DEFAULT_TRACKLET_PAGE_SIZE, unassignedOffset),
     [unassignedTotal, unassignedOffset]
+  )
+
+  const rosterPlayerCount = useMemo(
+    () => (roster ? roster.players.filter((p) => p.status === 'active').length : mapping?.summary?.active_roster_players ?? 0),
+    [roster, mapping]
+  )
+
+  const evidenceReady = useMemo(() => {
+    if (mapping && typeof mapping.evidence_available === 'boolean') return mapping.evidence_available
+    if (evidenceSamples?.initialized) return true
+    return trackletsEvidenceAvailable
+  }, [mapping, evidenceSamples, trackletsEvidenceAvailable])
+
+  const viewState = useMemo(
+    () =>
+      resolveCanonicalMappingViewState({
+        mapping,
+        mappingError,
+        trackletsError,
+        trackletsInitialized: mapping ? mapping.initialized : trackletsInitialized,
+        evidenceAvailable: evidenceReady,
+        rosterPlayerCount,
+      }),
+    [mapping, mappingError, trackletsError, trackletsInitialized, evidenceReady, rosterPlayerCount]
   )
 
   // Check if assigning/reassigning `assignDialog.track` overlaps any verified tracklet on targetPlayerId
@@ -342,12 +474,142 @@ export const CanonicalPlayerMappingSection: React.FC<CanonicalPlayerMappingSecti
         </div>
       )}
 
-      {!mapping?.initialized && !loading && (
-        <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-5 text-xs text-amber-100 space-y-1.5">
-          <div className="font-semibold">Tracklet Identity Evidence Not Initialized for {jobId}</div>
-          <p>
-            Click <strong>Extract Crops &amp; Candidates</strong> at the top of Human Review to initialize Stage 9 tracklet crops and enable canonical player mapping.
+      {!loading && viewState === 'MATCH_OR_JOB_NOT_FOUND' && (
+        <div className="bg-rose-500/10 border border-rose-500/30 rounded-xl p-5 text-xs text-rose-100 space-y-2">
+          <div className="font-semibold text-sm flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+            Match or Processing Job Not Found
+          </div>
+          <p className="text-rose-200/90">
+            Selected match <code className="font-mono">{matchId}</code> or job <code className="font-mono">{jobId}</code> does not exist in local storage.
           </p>
+          {(mappingError || trackletsError) && (
+            <div className="font-mono text-[11px] bg-slate-950/70 border border-rose-500/30 rounded p-2.5 text-rose-200">
+              {(mappingError || trackletsError)?.endpoint} • HTTP {(mappingError || trackletsError)?.status ?? 'ERR'} •{' '}
+              {(mappingError || trackletsError)?.detail}
+            </div>
+          )}
+        </div>
+      )}
+
+      {!loading && viewState === 'API_FAILURE' && (
+        <div className="bg-rose-500/10 border border-rose-500/30 rounded-xl p-5 text-xs text-rose-100 space-y-2">
+          <div className="font-semibold text-sm flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+            Canonical Mapping Endpoint Request Failed
+          </div>
+          {mappingError && (
+            <div className="font-mono text-[11px] bg-slate-950/70 border border-rose-500/30 rounded p-2.5 space-y-1">
+              <div>Request URL: {mappingError.url || mappingError.endpoint}</div>
+              <div>HTTP Status: {mappingError.status ?? 'Network Error'}</div>
+              <div>Detail: {mappingError.detail}</div>
+            </div>
+          )}
+          {mappingError?.status === 404 && !trackletsError && (
+            <p className="text-amber-200/90">
+              Match tracklets loaded cleanly while <code className="font-mono">/canonical-players</code> returned HTTP 404. If the backend server was started before Prompt 08/diagnostic updates, restart the FastAPI backend process so the canonical mapping route is registered.
+            </p>
+          )}
+          {trackletsError && (
+            <div className="font-mono text-[11px] bg-slate-950/70 border border-rose-500/30 rounded p-2.5 space-y-1">
+              <div>Tracklets URL: {trackletsError.url || trackletsError.endpoint}</div>
+              <div>HTTP Status: {trackletsError.status ?? 'Network Error'}</div>
+              <div>Detail: {trackletsError.detail}</div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {!loading && viewState === 'TRACKLET_INDEX_UNINITIALIZED' && (
+        <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-5 text-xs text-amber-100 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-1">
+              <div className="font-semibold text-sm">
+                Tracklet Index Not Initialized for {jobId}
+              </div>
+              <p className="text-amber-200/90">
+                {mapping?.canonical_state === 'STAGE_9_MISSING' || mapping?.stage_9_available === false
+                  ? 'Stage 9 final tracking Parquet was not found for this job.'
+                  : `${analysis?.total_tracklets ?? 'Stage 9'} Stage 9 tracklet(s) exist on disk, but identity/tracklets_index.json has not been generated yet.`}
+              </p>
+            </div>
+            {mapping?.stage_9_available !== false && (
+              <button
+                type="button"
+                disabled={generatingEvidence}
+                onClick={handleGenerateEvidence}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-semibold disabled:opacity-50"
+              >
+                {generatingEvidence && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                Generate Tracklet Evidence
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {!loading && viewState === 'EVIDENCE_UNAVAILABLE' && (
+        <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-5 text-xs text-amber-100 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-1">
+              <div className="font-semibold text-sm">
+                Quality-Gated Evidence Manifest Not Initialized ({mapping?.evidence_status || 'NOT_INITIALIZED'})
+              </div>
+              <p className="text-amber-200/90">
+                {unassignedTotal || mapping?.summary?.total_tracklets || 0} Stage 9 tracklet(s) are indexed in <code className="font-mono">tracklets_index.json</code>, so the unassigned queue below is populated, but <code className="font-mono">evidence_samples/manifest.json</code> has not been generated or is {mapping?.evidence_status || 'unavailable'}.
+              </p>
+              {mapping?.evidence_error && (
+                <p className="text-rose-200 font-mono text-[11px]">{mapping.evidence_error}</p>
+              )}
+            </div>
+            <button
+              type="button"
+              disabled={generatingEvidence}
+              onClick={handleGenerateEvidence}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-semibold disabled:opacity-50"
+            >
+              {generatingEvidence && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              Generate / Refresh Tracklet Evidence
+            </button>
+          </div>
+        </div>
+      )}
+
+      {!loading && viewState === 'ROSTER_EMPTY' && (
+        <div className="bg-sky-500/10 border border-sky-500/30 rounded-xl p-4 text-xs text-sky-100 flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-1">
+            <div className="font-semibold text-sm">
+              Roster Empty (0 Active Players Registered)
+            </div>
+            <p className="text-sky-200/90">
+              Tracking and tracklet evidence ({unassignedTotal} unassigned tracklets) are ready, independent of the match roster. Add genuine roster players first so human-verified assignments map to real players.
+            </p>
+          </div>
+          <Link
+            to={`/matches/${matchId}/roster`}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-semibold shrink-0"
+          >
+            Open Match Roster
+          </Link>
+        </div>
+      )}
+
+      {!loading && viewState === 'NO_CANONICAL_ASSIGNMENTS' && (
+        <div className="bg-slate-900/70 border border-slate-700 rounded-xl p-4 text-xs text-slate-200 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="font-semibold">Canonical Mapping Ready — No Verified Assignments Yet</div>
+            <p className="text-slate-400 mt-0.5">
+              {rosterPlayerCount} roster player(s) and {unassignedTotal} unassigned tracklet(s) are ready. Inspect crops in the queue below to submit human-verified assignments.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={generatingEvidence}
+            onClick={handleGenerateEvidence}
+            className="px-3 py-1.5 rounded-lg border border-slate-700 hover:border-slate-600 text-xs text-slate-200"
+          >
+            {generatingEvidence ? 'Refreshing...' : 'Refresh Evidence'}
+          </button>
         </div>
       )}
 
@@ -368,11 +630,16 @@ export const CanonicalPlayerMappingSection: React.FC<CanonicalPlayerMappingSecti
             </Link>
           </div>
 
-          {mapping && mapping.players.length === 0 ? (
+          {rosterPlayerCount === 0 || (mapping && mapping.players.length === 0) ? (
             <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-4 text-xs text-slate-300 space-y-2">
               <div className="font-semibold text-white">No Active Roster Players Registered Yet</div>
               <p className="text-slate-400">
-                Teams ({mapping.teams.map((t) => t.team_name).join(' vs ')}) exist in local storage, but no individual players have been enrolled yet. Add real match roster players on the Roster page to begin canonical mapping.
+                {mapping?.teams?.length
+                  ? `Teams (${mapping.teams.map((t) => t.team_name).join(' vs ')}) exist in local storage, `
+                  : roster?.teams?.length
+                  ? `Teams (${roster.teams.map((t) => t.team_name).join(' vs ')}) exist in local storage, `
+                  : 'No teams or '}
+                but no individual players have been enrolled yet. Add real match roster players on the Roster page to begin canonical mapping.
               </p>
               <Link
                 to={`/matches/${matchId}/roster`}
@@ -593,9 +860,11 @@ export const CanonicalPlayerMappingSection: React.FC<CanonicalPlayerMappingSecti
               </div>
             ) : unassigned.length === 0 ? (
               <div className="bg-slate-950/60 border border-slate-800 rounded-lg p-4 text-xs text-slate-400">
-                {mapping?.initialized
+                {trackletsError
+                  ? `Unable to load unassigned tracklets queue (${trackletsError.status ?? 'error'}: ${trackletsError.detail}).`
+                  : trackletsInitialized
                   ? 'All initialized tracklets currently hold a verified canonical player mapping.'
-                  : 'Initialize tracklet evidence to inspect unassigned tracklets.'}
+                  : 'Tracklet index not initialized yet. Use Generate Tracklet Evidence above to extract Stage 9 tracklets.'}
               </div>
             ) : (
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">

@@ -30,6 +30,8 @@ from src.pipeline import (
     enumerate_detector_checkpoints,
     enumerate_reid_checkpoints,
     get_pipeline_runner,
+    resolve_verified_detector,
+    resolve_verified_reid,
 )
 
 from src.storage import (
@@ -317,10 +319,38 @@ def _inspect_system_capabilities() -> Dict[str, Any]:
                 )
 
     confirmed_weights.sort(key=lambda x: (x["kind"], x["relative_path"]))
-    verified_detectors = enumerate_detector_checkpoints()
-    verified_reid = enumerate_reid_checkpoints()
+    verified_detectors = enumerate_detector_checkpoints(include_sha256=True)
+    verified_reid = enumerate_reid_checkpoints(include_sha256=True)
     hw_profile = detect_hardware_profile().model_dump(mode="json")
     storage_health = get_local_store().get_health_info()
+
+    eff_det = None
+    det_error = None
+    try:
+        eff_det = resolve_verified_detector(None)
+    except FileNotFoundError as exc:
+        det_error = str(exc)
+
+    eff_reid = None
+    reid_error = None
+    try:
+        eff_reid = resolve_verified_reid(None)
+    except FileNotFoundError as exc:
+        reid_error = str(exc)
+
+    vram_warning = bool(
+        cuda_available and vram_total_gb > 0 and cv_cfg.VRAM_CAP_GB > vram_total_gb
+    )
+    eff_cap_gb = hw_profile.get("vram_cap_gb")
+    vram_warning_message = (
+        f"Static CLI default VRAM_CAP_GB ({cv_cfg.VRAM_CAP_GB} GB) exceeds physical {vram_total_gb} GB VRAM, "
+        f"but web jobs automatically apply '{hw_profile.get('profile_label')}' "
+        f"(VRAM_CAP_GB={eff_cap_gb} GB, margin={hw_profile.get('vram_safety_margin_gb')} GB, "
+        f"detect_batch={hw_profile.get('detect_batch_size')}, reid_batch={hw_profile.get('reid_batch_size')}, "
+        f"reid_fp16={hw_profile.get('reid_use_fp16')})."
+        if vram_warning
+        else None
+    )
 
     return {
         "hardware": {
@@ -329,9 +359,11 @@ def _inspect_system_capabilities() -> Dict[str, Any]:
             "vram_total_gb": vram_total_gb,
             "configured_vram_cap_gb": cv_cfg.VRAM_CAP_GB,
             "configured_vram_safety_margin_gb": cv_cfg.VRAM_SAFETY_MARGIN_GB,
-            "vram_warning": bool(
-                cuda_available and vram_total_gb > 0 and cv_cfg.VRAM_CAP_GB > vram_total_gb
-            ),
+            "effective_vram_cap_gb": eff_cap_gb,
+            "effective_vram_safety_margin_gb": hw_profile.get("vram_safety_margin_gb"),
+            "profile_label": hw_profile.get("profile_label"),
+            "vram_warning": vram_warning,
+            "vram_warning_message": vram_warning_message,
         },
         "hardware_profile": hw_profile,
         "configured_defaults": {
@@ -346,7 +378,51 @@ def _inspect_system_capabilities() -> Dict[str, Any]:
             "player_conf": cv_cfg.PLAYER_CONF,
             "nms_iou_thresh": cv_cfg.NMS_IOU_THRESH,
             "nms_conf_thresh": cv_cfg.NMS_CONF_THRESH,
+            "active_for_web_jobs": False,
+            "note": (
+                "Legacy CLI defaults in src/config.py are inactive for web processing jobs unless present on disk "
+                "and explicitly selected; web runs use effective_runtime + hardware_profile."
+            ),
         },
+        "effective_runtime": {
+            "detector_backend": eff_det["backend"] if eff_det else None,
+            "detector_model_path": eff_det["relative_path"] if eff_det else None,
+            "detector_sha256": eff_det.get("sha256") if eff_det else None,
+            "detector_selection_note": eff_det.get("selection_note") if eff_det else det_error,
+            "reid_backend": eff_reid["backend"] if eff_reid else None,
+            "reid_model_path": eff_reid["relative_path"] if eff_reid else None,
+            "reid_sha256": eff_reid.get("sha256") if eff_reid else None,
+            "reid_backbone": eff_reid.get("backbone") if eff_reid else None,
+            "reid_selection_note": eff_reid.get("selection_note") if eff_reid else reid_error,
+            "hardware_profile_label": hw_profile.get("profile_label"),
+            "effective_vram_cap_gb": eff_cap_gb,
+            "effective_vram_safety_margin_gb": hw_profile.get("vram_safety_margin_gb"),
+            "detect_batch_size": hw_profile.get("detect_batch_size"),
+            "reid_batch_size": hw_profile.get("reid_batch_size"),
+            "reid_use_fp16": hw_profile.get("reid_use_fp16"),
+            "concurrent_tracker_passes": hw_profile.get("concurrent_tracker_passes"),
+            "legacy_cli_40gb_cap_active_in_web": False,
+        },
+        "pipeline_selections": [
+            {
+                "pipeline_id": "deep_eiou_swin6",
+                "detector_model_path": eff_det["relative_path"] if eff_det else None,
+                "detector_sha256": eff_det.get("sha256") if eff_det else None,
+                "reid_backend": eff_reid["backend"] if eff_reid else None,
+                "reid_model_path": eff_reid["relative_path"] if eff_reid else None,
+                "reid_sha256": eff_reid.get("sha256") if eff_reid else None,
+                "runtime_ready": bool(eff_det and eff_reid),
+            },
+            {
+                "pipeline_id": "yolo_boosttrack",
+                "detector_model_path": eff_det["relative_path"] if eff_det else None,
+                "detector_sha256": eff_det.get("sha256") if eff_det else None,
+                "reid_backend": None,
+                "reid_model_path": None,
+                "reid_sha256": None,
+                "runtime_ready": bool(eff_det),
+            },
+        ],
         "verified_detectors": verified_detectors,
         "verified_reid": verified_reid,
         "confirmed_local_weights": confirmed_weights,
@@ -1289,7 +1365,7 @@ def _locate_match_outputs(match_id: str) -> tuple[Optional[Path], Optional[Path]
 
 
 @router.get("/matches/{match_id}/analysis")
-def get_match_analysis(match_id: str):
+def get_match_analysis(match_id: str, job_id: Optional[str] = Query(None)):
     store = get_local_store()
     try:
         match_data = store.get_match_enriched(match_id)
@@ -1298,14 +1374,26 @@ def get_match_analysis(match_id: str):
     except StorageError as exc:
         raise _handle_storage_error(exc)
 
-    completed_job = next(
-        (
-            j
-            for j in jobs
-            if j.get("status") == "completed" and j.get("pipeline_id") != "input_analysis"
-        ),
-        None,
-    )
+    completed_job = None
+    if job_id:
+        completed_job = next(
+            (j for j in jobs if j.get("job_id") == job_id),
+            None,
+        )
+        if completed_job is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Job {job_id} not found for match {match_id}.",
+            )
+    else:
+        completed_job = next(
+            (
+                j
+                for j in jobs
+                if j.get("status") == "completed" and j.get("pipeline_id") != "input_analysis"
+            ),
+            None,
+        )
     tracks_jsonl, players_parquet = _locate_match_outputs(match_id)
     if completed_job:
         j_out = store.get_job_output_dir(match_id, completed_job["job_id"])
@@ -1415,12 +1503,35 @@ def get_match_analysis(match_id: str):
     else:
         lifecycle_completed_count = confirmed_count
 
+    runtime_checkpoints: Optional[Dict[str, Any]] = None
+    if completed_job_out_dir is not None:
+        eff_cfg_path = completed_job_out_dir / "effective_config.json"
+        eff_cfg_data: Dict[str, Any] = {}
+        if eff_cfg_path.is_file():
+            try:
+                eff_cfg_data = json.loads(eff_cfg_path.read_text(encoding="utf-8"))
+            except Exception:
+                eff_cfg_data = {}
+        src_meta = eff_cfg_data if eff_cfg_data else (manifest or {})
+        if src_meta:
+            runtime_checkpoints = {
+                "detector_backend": eff_cfg_data.get("detector_backend"),
+                "detector_model_path": src_meta.get("detector_model_path"),
+                "detector_sha256": src_meta.get("detector_sha256"),
+                "reid_backend": src_meta.get("reid_backend"),
+                "reid_model_path": src_meta.get("reid_model_path"),
+                "reid_sha256": src_meta.get("reid_sha256"),
+                "tracker_backend": src_meta.get("tracker_backend"),
+                "hardware_profile": src_meta.get("hardware_profile"),
+            }
+
     return {
         "match_id": match_id,
         "job_id": completed_job["job_id"] if completed_job else None,
         "pipeline_used": completed_job["pipeline_name"] if completed_job else "SportsAlgo CV Pipeline",
         "identity_initialized": identity_initialized,
         "lineage_available": lineage_available,
+        "runtime_checkpoints": runtime_checkpoints,
         "total_detections": total_detections,
         "total_frames": match_data.get("video_frames") or 0,
         "fps": fps_val,
@@ -1481,6 +1592,10 @@ def list_match_tracklets(
         target_job_id = latest_cv["job_id"] if latest_cv else None
 
     if target_job_id:
+        try:
+            store.get_job(target_job_id, match_id=match_id)
+        except StorageError as exc:
+            raise _handle_storage_error(exc)
         enriched = list_enriched_tracklets_for_job(match_id, target_job_id, store=store)
         if enriched.get("initialized"):
             items = enriched.get("tracklets", [])
@@ -1517,6 +1632,10 @@ def list_match_tracklets(
                 "job_id": target_job_id,
                 "initialized": True,
                 "lineage_available": bool(enriched.get("lineage_available", False)),
+                "evidence_available": bool(enriched.get("evidence_available", False)),
+                "evidence_status": enriched.get("evidence_status", "NOT_INITIALIZED"),
+                "evidence_error": enriched.get("evidence_error"),
+                "identity_manifest_available": bool(enriched.get("identity_manifest_available", False)),
                 "staleness": enriched.get("staleness"),
                 "manifest": enriched.get("manifest"),
                 "audit_history": enriched.get("audit_history", []),
@@ -1531,6 +1650,10 @@ def list_match_tracklets(
             "job_id": target_job_id,
             "initialized": False,
             "lineage_available": bool(enriched.get("lineage_available", False)),
+            "evidence_available": False,
+            "evidence_status": enriched.get("evidence_status", "NOT_INITIALIZED"),
+            "evidence_error": enriched.get("evidence_error"),
+            "identity_manifest_available": False,
             "staleness": None,
             "manifest": None,
             "audit_history": [],
@@ -1600,6 +1723,10 @@ def get_tracklet_detail(match_id: str, track_id: int, job_id: Optional[str] = Qu
         target_job_id = latest_cv["job_id"] if latest_cv else None
 
     if target_job_id:
+        try:
+            store.get_job(target_job_id, match_id=match_id)
+        except StorageError as exc:
+            raise _handle_storage_error(exc)
         enriched = list_enriched_tracklets_for_job(match_id, target_job_id, store=store)
         if enriched.get("initialized"):
             item = next((t for t in enriched.get("tracklets", []) if t.get("track_id") == track_id), None)

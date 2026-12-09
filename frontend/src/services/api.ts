@@ -39,12 +39,16 @@ const BASE_URL = import.meta.env?.VITE_API_URL || '/api'
 export class ApiError extends Error {
   status: number
   detail: string
+  url?: string
+  endpoint?: string
 
-  constructor(status: number, detail: string) {
+  constructor(status: number, detail: string, url?: string, endpoint?: string) {
     super(detail)
     this.name = 'ApiError'
     this.status = status
     this.detail = detail
+    this.url = url
+    this.endpoint = endpoint
   }
 }
 
@@ -73,7 +77,12 @@ async function request<T>(endpoint: string, options?: RequestInit): Promise<T> {
     } catch {
       // ignore non-json error bodies
     }
-    throw new ApiError(response.status, errorDetail || `Request failed with status ${response.status}`)
+    throw new ApiError(
+      response.status,
+      errorDetail || `Request failed with status ${response.status}`,
+      url,
+      endpoint
+    )
   }
 
   return response.json()
@@ -407,9 +416,10 @@ export async function deleteReferenceImage(imageId: string): Promise<{ ok: boole
 // 6. Analysis Workspace & Tracklets
 // ---------------------------------------------------------------------------
 
-export async function fetchAnalysisSummary(matchId: string): Promise<AnalysisSummary | null> {
+export async function fetchAnalysisSummary(matchId: string, jobId?: string | null): Promise<AnalysisSummary | null> {
   try {
-    return await request<AnalysisSummary>(`/matches/${matchId}/analysis`)
+    const qs = jobId ? `?job_id=${encodeURIComponent(jobId)}` : ''
+    return await request<AnalysisSummary>(`/matches/${matchId}/analysis${qs}`)
   } catch (err) {
     if (err instanceof ApiError && err.status === 404) {
       return null
@@ -479,6 +489,10 @@ export async function fetchTracklets(
   offset: number
   initialized: boolean
   lineage_available?: boolean
+  identity_manifest_available?: boolean
+  evidence_available?: boolean
+  evidence_status?: string
+  evidence_error?: string | null
   job_id?: string | null
   staleness?: { exists: boolean; is_stale: boolean; stale_reasons: string[] }
   audit_history?: ReviewAuditEvent[]
@@ -517,6 +531,12 @@ export async function fetchTracklets(
     offset: typeof data?.offset === 'number' ? data.offset : (filters?.offset ?? 0),
     initialized: Boolean(data?.initialized),
     lineage_available: Boolean(data?.lineage_available),
+    identity_manifest_available:
+      typeof data?.identity_manifest_available === 'boolean' ? data.identity_manifest_available : undefined,
+    evidence_available:
+      typeof data?.evidence_available === 'boolean' ? data.evidence_available : undefined,
+    evidence_status: typeof data?.evidence_status === 'string' ? data.evidence_status : undefined,
+    evidence_error: typeof data?.evidence_error === 'string' ? data.evidence_error : null,
     job_id: data?.job_id ?? null,
     staleness: data?.staleness,
     audit_history: Array.isArray(data?.audit_history) ? data.audit_history : [],
