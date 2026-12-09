@@ -37,8 +37,22 @@ const STYLE_MAP: Record<string, string> = {
   failed: 'bg-red-950/70 text-red-300 border-red-800/60',
   reject: 'bg-rose-950/70 text-rose-300 border-rose-800/60',
   rejected: 'bg-rose-950/70 text-rose-300 border-rose-800/60',
+  rejected_association: 'bg-rose-950/70 text-rose-300 border-rose-800/60',
   unavailable: 'bg-red-950/50 text-red-300 border-red-900/60',
   manual_assign: 'bg-sky-950/70 text-sky-300 border-sky-800/60',
+  player_reappearance_candidate: 'bg-emerald-950/70 text-emerald-300 border-emerald-800/60',
+  tracklet_reappearance_candidate: 'bg-sky-950/70 text-sky-300 border-sky-800/60',
+  human_confirmed_association: 'bg-emerald-950/70 text-emerald-300 border-emerald-800/60',
+  unresolved_identity: 'bg-slate-900 text-slate-300 border-slate-700',
+  ineligible_evidence: 'bg-amber-950/70 text-amber-300 border-amber-800/60',
+  healthy: 'bg-emerald-950/70 text-emerald-300 border-emerald-800/60',
+  current: 'bg-emerald-950/70 text-emerald-300 border-emerald-800/60',
+  stale: 'bg-amber-950/70 text-amber-300 border-amber-800/60',
+  needs_rebuild: 'bg-amber-950/70 text-amber-300 border-amber-800/60',
+  corrupt: 'bg-red-950/80 text-red-300 border-red-800/70',
+  causal: 'bg-indigo-950/70 text-indigo-300 border-indigo-800/60',
+  retrospective: 'bg-amber-950/70 text-amber-300 border-amber-800/60',
+  all_zero_unavailable: 'bg-amber-950/70 text-amber-300 border-amber-800/60',
 }
 
 export const StatusBadge: React.FC<StatusBadgeProps> = ({ status, className }) => {

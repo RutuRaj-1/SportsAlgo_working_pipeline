@@ -748,6 +748,16 @@ def test_api_endpoints_idempotency_corruption_staleness_and_recovery(tmp_path, m
     cid = c_list["candidates"][0]["candidate_id"]
     assert "embedding" not in json.dumps(c_list)
 
+    # Tracklet-filtered evidence-samples lookup returns single requested tracklet cleanly with crop URLs
+    ev_filtered = client.get(f"/api/matches/{mid}/jobs/{jid}/identity/evidence-samples?tracklet_id=trk_0002").json()
+    assert ev_filtered["initialized"] is True
+    assert ev_filtered["total"] == 1
+    assert [t["tracklet_id"] for t in ev_filtered["tracklets"]] == ["trk_0002"]
+    assert ev_filtered["tracklets"][0]["samples"][0]["url"].startswith(
+        f"/api/matches/{mid}/jobs/{jid}/identity/crop/"
+    )
+    assert client.get(f"/api/matches/{mid}/jobs/{jid}/identity/evidence-samples?tracklet_id=../bad").status_code == 400
+
     c_detail = client.get(f"/api/matches/{mid}/jobs/{jid}/identity/reconciliation/candidates/{cid}").json()
     assert c_detail["candidate"]["candidate_id"] == cid
     assert "embedding" not in json.dumps(c_detail)

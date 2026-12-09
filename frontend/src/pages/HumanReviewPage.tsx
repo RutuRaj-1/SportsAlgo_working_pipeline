@@ -20,6 +20,7 @@ import {
 } from 'lucide-react'
 import {
   fetchMatch,
+  fetchMatchJobs,
   fetchRoster,
   fetchTracklets,
   fetchVerifiedReferences,
@@ -28,12 +29,14 @@ import {
 } from '../services/api'
 import { useMatchStore } from '../store/useMatchStore'
 import { StatusBadge } from '../components/ui/StatusBadge'
+import { ReconciliationWorkspaceSection } from '../components/identity/ReconciliationWorkspaceSection'
 import { cn, formatIsoTimestamp } from '../lib/utils'
 import type {
   CandidateIdentity,
   HumanReviewAction,
   IdentityReviewRecord,
   Match,
+  ProcessingJob,
   ReviewAuditEvent,
   RosterManifest,
   Tracklet,
@@ -52,6 +55,8 @@ export const HumanReviewPage: React.FC = () => {
 
   const [match, setMatch] = useState<Match | null>(null)
   const [roster, setRoster] = useState<RosterManifest | null>(null)
+  const [completedJobs, setCompletedJobs] = useState<ProcessingJob[]>([])
+  const [workspaceTab, setWorkspaceTab] = useState<'reconciliation' | 'tracklets'>('reconciliation')
   const [tracklets, setTracklets] = useState<Tracklet[]>([])
   const [totalTracklets, setTotalTracklets] = useState(0)
   const [offset, setOffset] = useState(0)
@@ -80,19 +85,22 @@ export const HumanReviewPage: React.FC = () => {
   const [manualActionType, setManualActionType] = useState<'manual_assign' | 'reassign'>('manual_assign')
   const [manualPlayerId, setManualPlayerId] = useState('')
 
-  const loadData = async (nextOffset = offset, nextFilter = stateFilter) => {
+  const loadData = async (nextOffset = offset, nextFilter = stateFilter, targetJobOverride?: string | null) => {
     if (!matchId) {
       setLoading(false)
       return
     }
+    const activeJobArg = targetJobOverride !== undefined ? targetJobOverride : jobId
     try {
       setLoading(true)
       setError(null)
       setTrackletsError(null)
-      const [matchResult, rosterResult, trackletsResult, refsResult] = await Promise.allSettled([
+      const [matchResult, jobsResult, rosterResult, trackletsResult, refsResult] = await Promise.allSettled([
         fetchMatch(matchId),
+        fetchMatchJobs(matchId),
         fetchRoster(matchId),
         fetchTracklets(matchId, {
+          job_id: activeJobArg || undefined,
           lifecycle_state: nextFilter !== 'all' ? nextFilter : undefined,
           limit: pageSize,
           offset: nextOffset,
@@ -103,6 +111,13 @@ export const HumanReviewPage: React.FC = () => {
       if (matchResult.status === 'fulfilled') {
         setMatch(matchResult.value)
         setActiveMatch(matchResult.value)
+      }
+      let resolvedCvJobs: ProcessingJob[] = []
+      if (jobsResult.status === 'fulfilled') {
+        resolvedCvJobs = (jobsResult.value || []).filter(
+          (j) => j.status === 'completed' && j.pipeline_id !== 'input_analysis'
+        )
+        setCompletedJobs(resolvedCvJobs)
       }
       if (rosterResult.status === 'fulfilled') {
         setRoster(rosterResult.value)
@@ -121,7 +136,7 @@ export const HumanReviewPage: React.FC = () => {
         setTracklets(list)
         setTotalTracklets(res.total ?? list.length)
         setInitialized(Boolean(res.initialized))
-        setJobId(res.job_id ?? null)
+        setJobId(activeJobArg || res.job_id || resolvedCvJobs[0]?.job_id || null)
         setStaleness(res.staleness ?? null)
         setAuditHistory(res.audit_history || [])
 
@@ -137,6 +152,9 @@ export const HumanReviewPage: React.FC = () => {
         })
       } else {
         setTrackletsError(trackletsResult.reason?.message || 'Failed to load tracklets from backend.')
+        if (!activeJobArg && resolvedCvJobs[0]?.job_id) {
+          setJobId(resolvedCvJobs[0].job_id)
+        }
       }
 
       if (matchResult.status === 'rejected') {
@@ -331,7 +349,52 @@ export const HumanReviewPage: React.FC = () => {
         </div>
       )}
 
-      {trackletsError ? (
+      {/* Workspace Mode Tabs */}
+      <div className="flex flex-wrap items-center gap-2 border-b border-slate-800 pb-3" role="tablist" aria-label="Identity review views">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={workspaceTab === 'reconciliation'}
+          onClick={() => setWorkspaceTab('reconciliation')}
+          className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors ${
+            workspaceTab === 'reconciliation'
+              ? 'bg-emerald-500 text-slate-950'
+              : 'bg-slate-900 border border-slate-800 text-slate-300 hover:text-white'
+          }`}
+        >
+          Reappearance Reconciliation Workspace
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={workspaceTab === 'tracklets'}
+          onClick={() => setWorkspaceTab('tracklets')}
+          className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors ${
+            workspaceTab === 'tracklets'
+              ? 'bg-emerald-500 text-slate-950'
+              : 'bg-slate-900 border border-slate-800 text-slate-300 hover:text-white'
+          }`}
+        >
+          Tracklet Queue ({totalTracklets})
+        </button>
+      </div>
+
+      {workspaceTab === 'reconciliation' ? (
+        <ReconciliationWorkspaceSection
+          matchId={matchId}
+          matchName={match?.name || 'Match'}
+          jobId={jobId}
+          completedJobs={completedJobs}
+          roster={roster}
+          reviewerName={reviewerName}
+          onSelectJob={(nextJobId) => {
+            setJobId(nextJobId)
+            setOffset(0)
+            loadData(0, stateFilter, nextJobId)
+          }}
+          onReviewCommitted={() => loadData(offset, stateFilter)}
+        />
+      ) : trackletsError ? (
         <div className="bg-rose-500/10 border border-rose-500/30 rounded-xl p-6 flex items-center justify-between gap-4">
           <div className="space-y-1">
             <div className="text-sm font-semibold text-rose-300">Failed to Load Identity Review Tracklets</div>

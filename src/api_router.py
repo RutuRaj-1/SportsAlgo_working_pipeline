@@ -1580,17 +1580,23 @@ def get_context_snapshots(match_id: str, job_id: str):
         raise _handle_storage_error(exc)
 
 
-def _paged_evidence(match_id, job_id, kind, offset, limit):
+def _paged_evidence(match_id, job_id, kind, offset, limit, tracklet_id: Optional[str] = None):
     from src.identity.evidence_access import load_evidence
 
+    store = get_local_store()
+    track_filter = tracklet_id if isinstance(tracklet_id, str) and tracklet_id else None
     try:
-        manifest, stale = load_evidence(get_local_store(), match_id, job_id, kind)
+        if track_filter:
+            store.validate_identifier(track_filter, "tracklet_id")
+        manifest, stale = load_evidence(store, match_id, job_id, kind)
         response = {"match_id": match_id, "job_id": job_id, "initialized": manifest is not None,
                     "is_stale": stale, "offset": offset, "limit": limit}
         key = "tracklets" if kind == "samples" else "pages"
         if manifest is None:
             return {**response, "total": 0, key: []}
         items = getattr(manifest, key)
+        if track_filter and kind == "samples":
+            items = [entry for entry in items if entry.tracklet_id == track_filter]
         result = []
         for entry in items[offset:offset + limit]:
             item = entry.model_dump(mode="json")
@@ -1607,9 +1613,14 @@ def _paged_evidence(match_id, job_id, kind, offset, limit):
 
 
 @router.get("/matches/{match_id}/jobs/{job_id}/identity/evidence-samples")
-def get_evidence_samples(match_id: str, job_id: str, offset: int = Query(0, ge=0),
-                         limit: int = Query(50, ge=1, le=200)):
-    return _paged_evidence(match_id, job_id, "samples", offset, limit)
+def get_evidence_samples(
+    match_id: str,
+    job_id: str,
+    offset: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    tracklet_id: Optional[str] = Query(None),
+):
+    return _paged_evidence(match_id, job_id, "samples", offset, limit, tracklet_id=tracklet_id)
 
 
 @router.get("/matches/{match_id}/jobs/{job_id}/identity/evidence-contact-sheets")

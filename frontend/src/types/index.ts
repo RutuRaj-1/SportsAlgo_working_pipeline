@@ -821,3 +821,284 @@ export interface MatchPlayerAnalytics {
     note: string
   }
 }
+
+// ---------------------------------------------------------------------------
+// Prompt 03–06: Evidence Sampling, Memory Diagnostics & Shadow Reconciliation
+// ---------------------------------------------------------------------------
+
+export type ReconciliationModeType = 'CAUSAL' | 'RETROSPECTIVE'
+
+export type ReconciliationCandidateCategory =
+  | 'PLAYER_REAPPEARANCE_CANDIDATE'
+  | 'TRACKLET_REAPPEARANCE_CANDIDATE'
+  | 'HUMAN_CONFIRMED_ASSOCIATION'
+  | 'UNRESOLVED_IDENTITY'
+  | 'REJECTED_ASSOCIATION'
+  | 'INELIGIBLE_EVIDENCE'
+
+export interface IdentityMemorySummary {
+  initialized: boolean
+  memory_scope_id?: string | null
+  memory_health: 'UNINITIALIZED' | 'READY' | 'NEEDS_REBUILD' | 'STALE' | 'CORRUPT' | string
+  staleness_status?: string
+  memory_warnings?: string[]
+  memory_revision?: string | null
+  last_updated?: string | null
+  short_term_window_seconds?: number
+  short_term_entry_count?: number
+  short_term_bytes?: number
+  confirmed_player_count?: number
+  confirmed_prototype_count?: number
+  static_reference_count?: number
+  quarantined_count?: number
+  cannot_link_count?: number
+  visibility_mask_status?: string[]
+  statistics?: Record<string, any>
+}
+
+export interface EvidenceSampleRecord {
+  sample_id: string
+  tracklet_id: string
+  frame_id: number
+  timestamp_seconds?: number | null
+  timestamp_source?: 'decoder_pts' | 'nominal_fps_estimate' | string | null
+  bbox: [number, number, number, number]
+  src_det_idx: number
+  source_track_id: number
+  crop_relative_path: string
+  crop_sha256: string
+  file_size_bytes: number
+  crop_width: number
+  crop_height: number
+  stored_width: number
+  stored_height: number
+  detector_confidence: number
+  bbox_height: number
+  sharpness_measure: number
+  embedding_valid: boolean
+  visibility_mask_status: 'AVAILABLE' | 'ALL_ZERO_UNAVAILABLE' | 'INVALID_UNAVAILABLE' | string
+  slot: string
+  selection_reason: string
+  url?: string | null
+}
+
+export interface TrackletEvidenceRecord {
+  tracklet_id: string
+  source_track_id: number
+  evidence_status: 'READY' | 'NO_GENUINE_OBSERVATIONS' | 'NO_ELIGIBLE_OBSERVATIONS' | string
+  crop_count: number
+  samples: EvidenceSampleRecord[]
+  rejected_observation_counts: Record<string, number>
+}
+
+export interface EvidenceSamplesResponse {
+  match_id: string
+  job_id: string
+  initialized: boolean
+  is_stale: boolean
+  offset: number
+  limit: number
+  total: number
+  tracklets: TrackletEvidenceRecord[]
+}
+
+export interface ContactSheetPageRecord {
+  page_number: number
+  relative_path: string
+  sha256: string
+  file_size_bytes: number
+  tracklet_ids: string[]
+  missing_sample_ids: string[]
+  url?: string | null
+}
+
+export interface EvidenceContactSheetsResponse {
+  match_id: string
+  job_id: string
+  initialized: boolean
+  is_stale: boolean
+  offset: number
+  limit: number
+  total: number
+  pages: ContactSheetPageRecord[]
+}
+
+export interface ContextSnapshotRecord {
+  frame_id: number
+  timestamp_seconds: number
+  timestamp_source: string
+  capture_status: string
+  relative_path?: string | null
+  thumbnail_width?: number | null
+  thumbnail_height?: number | null
+  url?: string | null
+}
+
+export interface ContextSnapshotsResponse {
+  match_id: string
+  job_id: string
+  initialized: boolean
+  is_stale: boolean
+  total: number
+  snapshots: ContextSnapshotRecord[]
+}
+
+export interface ReconciliationRunRequest {
+  reconciliation_mode: ReconciliationModeType
+  as_of_timestamp?: number | null
+  max_short_window_seconds?: number | null
+  top_k?: number
+  tracklet_id?: string | null
+  force_rebuild?: boolean
+}
+
+export interface ReconciliationStatusResponse {
+  initialized: boolean
+  match_id: string
+  job_id: string
+  reconciliation_run_id?: string | null
+  memory_initialized?: boolean
+  memory_health?: string
+  memory_scope_id?: string | null
+  memory_revision?: string | null
+  reconciliation_mode?: ReconciliationModeType | string | null
+  as_of_timestamp?: number | null
+  max_short_window_seconds?: number | null
+  calibration_status: string
+  shadow_mode: boolean
+  candidate_count: number
+  conflict_count: number
+  excluded_candidate_count: number
+  run_health: string
+  staleness_status?: string
+  last_updated?: string | null
+  run_metrics?: {
+    source_tracklets_inspected?: number
+    eligible_source_tracklets?: number
+    recent_tracklets_examined?: number
+    persistent_player_profiles_examined?: number
+    prototype_comparisons_attempted?: number
+    prototype_comparisons_rejected?: number
+    valid_candidates_generated?: number
+    player_candidates_generated?: number
+    tracklet_candidates_generated?: number
+    conflict_exclusions?: number
+    candidate_generation_seconds?: number
+    persistence_seconds?: number
+    persisted_bytes?: number
+    outcome_counts?: Record<string, number>
+  }
+  warnings?: string[]
+}
+
+export interface PrototypeComparisonRecord {
+  collection: 'CONFIRMED_TRACKLET' | 'STATIC_REFERENCE' | 'RECENT_TRACKLET' | string
+  prototype_ref_id: string
+  source_tracklet_id?: string | null
+  frame_id?: number | null
+  similarity: number
+  comparison_mode: string
+  visibility_mask_status?: string | null
+  prototype_selection?: string | null
+  suitability?: string | null
+}
+
+export interface ReconciliationCandidate {
+  candidate_id: string
+  reconciliation_run_id: string
+  match_id: string
+  source_job_id: string
+  source_tracklet_id: string
+  source_track_id: number
+  candidate_type: 'PLAYER_REAPPEARANCE_CANDIDATE' | 'TRACKLET_REAPPEARANCE_CANDIDATE' | string
+  decision_state: string
+  target_player_id?: string | null
+  target_player_name?: string | null
+  target_team_id?: string | null
+  target_team_name?: string | null
+  target_tracklet_id?: string | null
+  target_tracklet_source_id?: number | null
+  target_tracklet_review_state?: string | null
+  canonical_player_id?: string | null
+  source_gallery_type: 'CONFIRMED_TRACKLET' | 'STATIC_REFERENCE' | 'HYBRID_CONFIRMED_AND_STATIC' | 'RECENT_ROLLING_MEMORY' | string
+  temporal_gap_seconds?: number | null
+  retrieved_after_short_window_expiry?: boolean
+  appearance_similarity: number
+  best_exemplar_similarity?: number | null
+  median_pair_similarity?: number | null
+  medoid_similarity?: number | null
+  confirmed_prototype_similarity?: number | null
+  static_reference_similarity?: number | null
+  comparison_method: string
+  comparison_modes: string[]
+  valid_comparison_count: number
+  valid_sample_count: number
+  prototype_count: number
+  confirmed_prototype_count: number
+  static_reference_count: number
+  evidence_quality_status: string
+  visibility_mask_status: string
+  used_unmasked_fallback: boolean
+  model_provenance?: {
+    backend?: string
+    checkpoint_sha256?: string
+    evidence_manifest_sha256?: string
+  }
+  evidence_sample_refs: Array<{
+    sample_id: string
+    frame_id: number
+    src_det_idx: number
+    crop_sha256: string
+    timestamp_seconds?: number | null
+  }>
+  prototype_comparisons: PrototypeComparisonRecord[]
+  conflict_flags: string[]
+  cannot_link_blocked: boolean
+  eligible: boolean
+  ambiguity_flag: boolean
+  calibration_status: string
+  shadow_mode: boolean
+  human_review_required: boolean
+  reconciliation_mode: string
+  review_status: string
+  human_review_event_id?: string | null
+  inclusion_reasons: string[]
+  warnings: string[]
+  candidate_rank: number
+  created_at: string
+}
+
+export interface ReconciliationExclusion {
+  source_tracklet_id?: string | null
+  target_type?: string | null
+  target_id?: string | null
+  exclusion_reason: string
+  decision_state?: string | null
+  suppressed_similarity?: number | null
+  conflicts?: Array<Record<string, any>>
+  temporal_check?: Record<string, any>
+}
+
+export interface ReconciliationCandidatesResponse extends ReconciliationStatusResponse {
+  total: number
+  limit: number
+  offset: number
+  candidates: ReconciliationCandidate[]
+  exclusions: ReconciliationExclusion[]
+}
+
+export interface ReconciliationCandidateDetailResponse {
+  match_id: string
+  job_id: string
+  reconciliation_run_id: string
+  candidate: ReconciliationCandidate
+  comparisons: Array<Record<string, any>>
+  related_exclusions: ReconciliationExclusion[]
+}
+
+export interface ReconciliationRunResponse {
+  ok: boolean
+  idempotent_reuse: boolean
+  manifest: Record<string, any>
+  run_metrics: Record<string, any>
+}

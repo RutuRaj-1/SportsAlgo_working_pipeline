@@ -2,7 +2,7 @@
 
 > **Scope:** Identity contracts, track lineage, and evidence sampling on branch `semiautomated-workflow`
 > **Baseline Reference:** [`SPORTSALGO_IDENTITY_BASELINE_AUDIT.md`](./SPORTSALGO_IDENTITY_BASELINE_AUDIT.md) (`a5fa78f`)  
-> **Status:** Prompts 02–05 are implemented (`REAL_MATCH_REID_ACCURACY = NOT_MEASURED`). Rich memory UI (Prompt 06) and ground-truth evaluation (Prompt 07) remain planned.
+> **Status:** Prompts 02–06 are implemented (`REAL_MATCH_REID_ACCURACY = NOT_MEASURED`). Ground-truth evaluation & benchmark curation (Prompt 07) remain planned.
 
 ---
 
@@ -127,7 +127,7 @@ Generated atomically alongside `stage_6_tracks_stitched.parquet` inside `stage_6
 | Ground-truth evaluation curation and quantitative IDF1/HOTA/purity benchmarks | **Deferred to Prompt 07** | Enables measured tracking and identity accuracy reporting |
 | Media-time rolling cache and persistent multi-exemplar player memory | **Implemented (Prompt 04)** | Consumes compatible, verified evidence samples and human review events |
 | Long-gap tracklet reconciliation & shadow-mode candidate matching | **Implemented (Prompt 05)** | Short-term recent cache + persistent gallery candidate proposals (human confirmation required) |
-| Rich candidate comparison & memory UI visualization | **Deferred to Prompt 06** | Frontend timeline, gallery cards & reappearance visualization |
+| Rich candidate comparison & memory UI visualization | **Implemented (Prompt 06)** | Reconciliation Overview, CAUSAL/RETROSPECTIVE controls, Candidate Queue, Split Crop Evidence Comparison & Human Review Bar |
 | Unified analytics export | **Deferred to Prompt 06–07** | Annotated video and report export |
 
 ## 9. Prompt 03 context thumbnails
@@ -214,3 +214,17 @@ Implemented in [`src/identity/reconciliation.py`](./src/identity/reconciliation.
   - `GET /api/matches/{match_id}/jobs/{job_id}/identity/reconciliation/candidates`
   - `GET /api/matches/{match_id}/jobs/{job_id}/identity/reconciliation/candidates/{candidate_id}`
 - **Resource & Metric Honesty:** Reuses Stage 2b vectors via bounded streaming reads once per run and records inspection/comparison counts, latency, and byte sizes in `run_metrics.json`. Real-match Re-ID accuracy remains **unmeasured (`REAL_MATCH_REID_ACCURACY = NOT_MEASURED`)** pending Prompt 07 ground-truth annotation evaluation (Recall@1/5/10, Top-1 accuracy, false merge/split, IDF1/HOTA). Prompt 06 will consume `/identity/reconciliation/*` endpoints to render candidate timelines and memory inspector cards.
+
+---
+
+## 17. Prompt 06 Semi-Automated Identity Review Workspace
+
+Integrated directly into [`HumanReviewPage.tsx`](./frontend/src/pages/HumanReviewPage.tsx) (`Reappearance Reconciliation Workspace` tab alongside the paginated `Tracklet Queue`):
+
+1. **Components & State Separation:**
+   - [`ReconciliationOverviewPanel.tsx`](./frontend/src/components/identity/ReconciliationOverviewPanel.tsx): Match/job selector across completed CV jobs, active `reconciliation_run_id` & health status (`UNINITIALIZED`, `HEALTHY`, `STALE`, `CORRUPT`), read-only Prompt 04 **Identity Memory Summary** (confirmed players, prototypes, static references, rolling cache entries, quarantined samples, cannot-link count, `memory_revision`), explicit `CAUSAL` (default, no future leakage) vs `RETROSPECTIVE` mode selector, window/top-K/`as_of_timestamp` inputs, and explicit run button (never triggered automatically on mount or filter changes).
+   - [`CandidateReviewTable.tsx`](./frontend/src/components/identity/CandidateReviewTable.tsx): Server-paginated (`limit=50`) candidate review table with filters (`tracklet_id`, `candidate_type`, `review_status`, `eligible_only`, `has_conflict`), preserved backend ordering, uncalibrated cosine/best/medoid metrics (never presented as `%` probabilities), ambiguity/conflict badges, and explicit distinct empty/uninitialized/stale/corrupt/error UI states.
+   - [`CandidateComparisonPanel.tsx`](./frontend/src/components/identity/CandidateComparisonPanel.tsx): Side-by-side split evidence viewer comparing Prompt 03 quality-gated query crops (`GET .../identity/evidence-samples?tracklet_id=...`) against retrieved candidate evidence (`STATIC_REFERENCE` photos via `/api/reference-images/{id}/file` and `CONFIRMED_TRACKLET`/`RECENT_TRACKLET` samples via `evidence-samples`), lazy loading with zoom lightbox and explicit missing-image fallbacks, dedicated `ALL_ZERO_UNAVAILABLE` unmasked-fallback disclosure, conflict/exclusion explanation panel, lazy-loaded **Tracklet Contact Sheets**, and strictly non-identity **Match Context Snapshots**.
+   - [`reconciliationState.ts`](./frontend/src/lib/reconciliationState.ts) & [`api.ts`](./frontend/src/services/api.ts): Pure state machine & capability gating ensuring `TRACKLET_REAPPEARANCE_CANDIDATE` (`target_player_id=null`) never exposes a direct canonical `Confirm Association` button and cannot-link blocked pairs keep confirm disabled until overridden via explicit roster actions.
+2. **Backend Contract Addition (`src/api_router.py`):** Added optional `tracklet_id` query filter to `GET /api/matches/{match_id}/jobs/{job_id}/identity/evidence-samples` for O(1) crop lookup across large 500+ tracklet jobs without changing default full pagination behavior.
+3. **Human Review Flow & Limitations:** Consequential `Confirm Association` and `Reject Candidate` actions require `ConfirmModal` confirmation, block duplicate submission, update authoritatively on the server (`POST /api/matches/{match_id}/reviews`), and reload candidate list, detail, memory summary, and immutable audit logs after server response. Real-match UI verification and Re-ID accuracy remain **unmeasured (`REAL_MATCH_REID_ACCURACY = NOT_MEASURED`)** pending Prompt 07 ground-truth evaluation.

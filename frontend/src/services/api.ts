@@ -21,6 +21,15 @@ import type {
   TeamRecord,
   ReviewAuditEvent,
   MatchPlayerAnalytics,
+  IdentityMemorySummary,
+  ReconciliationRunRequest,
+  ReconciliationRunResponse,
+  ReconciliationStatusResponse,
+  ReconciliationCandidatesResponse,
+  ReconciliationCandidateDetailResponse,
+  EvidenceSamplesResponse,
+  EvidenceContactSheetsResponse,
+  ContextSnapshotsResponse,
 } from '@/types'
 
 const BASE_URL = import.meta.env?.VITE_API_URL || '/api'
@@ -522,9 +531,13 @@ export async function submitIdentityReview(
 ): Promise<{
   ok: boolean
   review_id: string
+  job_id?: string
   track_id: number
+  tracklet_id?: string
   action: string
+  lifecycle_state?: string
   assigned_player?: string | null
+  identity_memory?: IdentityMemorySummary
   message: string
 }> {
   return request(`/matches/${matchId}/reviews`, {
@@ -693,6 +706,124 @@ export async function generateMatchIdentity(
 
 export async function fetchJobLineage(matchId: string, jobId: string): Promise<any> {
   return request<any>(`/matches/${matchId}/jobs/${jobId}/lineage`)
+}
+
+export async function fetchIdentityMemorySummary(matchId: string): Promise<IdentityMemorySummary> {
+  return request<IdentityMemorySummary>(`/matches/${matchId}/identity-memory`)
+}
+
+export async function fetchPlayerIdentityMemorySummary(
+  matchId: string,
+  playerId: string
+): Promise<Record<string, any>> {
+  return request<Record<string, any>>(`/matches/${matchId}/identity-memory/players/${playerId}`)
+}
+
+export async function runJobReconciliation(
+  matchId: string,
+  jobId: string,
+  payload: ReconciliationRunRequest
+): Promise<ReconciliationRunResponse> {
+  return request<ReconciliationRunResponse>(`/matches/${matchId}/jobs/${jobId}/identity/reconciliation`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function fetchReconciliationStatus(
+  matchId: string,
+  jobId: string,
+  runId?: string
+): Promise<ReconciliationStatusResponse> {
+  const qs = runId ? `?run_id=${encodeURIComponent(runId)}` : ''
+  return request<ReconciliationStatusResponse>(
+    `/matches/${matchId}/jobs/${jobId}/identity/reconciliation/status${qs}`
+  )
+}
+
+export async function fetchReconciliationCandidates(
+  matchId: string,
+  jobId: string,
+  params?: {
+    run_id?: string
+    tracklet_id?: string
+    candidate_type?: string
+    review_status?: string
+    eligible_only?: boolean
+    has_conflict?: boolean
+    limit?: number
+    offset?: number
+  }
+): Promise<ReconciliationCandidatesResponse> {
+  const search = new URLSearchParams()
+  if (params?.run_id) search.set('run_id', params.run_id)
+  if (params?.tracklet_id) search.set('tracklet_id', params.tracklet_id)
+  if (params?.candidate_type && params.candidate_type !== 'all') {
+    search.set('candidate_type', params.candidate_type)
+  }
+  if (params?.review_status && params.review_status !== 'all') {
+    search.set('review_status', params.review_status)
+  }
+  if (typeof params?.eligible_only === 'boolean') {
+    search.set('eligible_only', String(params.eligible_only))
+  }
+  if (typeof params?.has_conflict === 'boolean') {
+    search.set('has_conflict', String(params.has_conflict))
+  }
+  if (typeof params?.limit === 'number') search.set('limit', String(params.limit))
+  if (typeof params?.offset === 'number') search.set('offset', String(params.offset))
+  const qs = search.toString() ? `?${search.toString()}` : ''
+  return request<ReconciliationCandidatesResponse>(
+    `/matches/${matchId}/jobs/${jobId}/identity/reconciliation/candidates${qs}`
+  )
+}
+
+export async function fetchReconciliationCandidateDetail(
+  matchId: string,
+  jobId: string,
+  candidateId: string,
+  runId?: string
+): Promise<ReconciliationCandidateDetailResponse> {
+  const qs = runId ? `?run_id=${encodeURIComponent(runId)}` : ''
+  return request<ReconciliationCandidateDetailResponse>(
+    `/matches/${matchId}/jobs/${jobId}/identity/reconciliation/candidates/${encodeURIComponent(candidateId)}${qs}`
+  )
+}
+
+export async function fetchEvidenceSamples(
+  matchId: string,
+  jobId: string,
+  params?: { tracklet_id?: string; offset?: number; limit?: number }
+): Promise<EvidenceSamplesResponse> {
+  const search = new URLSearchParams()
+  if (params?.tracklet_id) search.set('tracklet_id', params.tracklet_id)
+  if (typeof params?.offset === 'number') search.set('offset', String(params.offset))
+  if (typeof params?.limit === 'number') search.set('limit', String(params.limit))
+  const qs = search.toString() ? `?${search.toString()}` : ''
+  return request<EvidenceSamplesResponse>(
+    `/matches/${matchId}/jobs/${jobId}/identity/evidence-samples${qs}`
+  )
+}
+
+export async function fetchEvidenceContactSheets(
+  matchId: string,
+  jobId: string,
+  params?: { offset?: number; limit?: number }
+): Promise<EvidenceContactSheetsResponse> {
+  const search = new URLSearchParams()
+  if (typeof params?.offset === 'number') search.set('offset', String(params.offset))
+  if (typeof params?.limit === 'number') search.set('limit', String(params.limit))
+  const qs = search.toString() ? `?${search.toString()}` : ''
+  return request<EvidenceContactSheetsResponse>(
+    `/matches/${matchId}/jobs/${jobId}/identity/evidence-contact-sheets${qs}`
+  )
+}
+
+export async function fetchContextSnapshots(
+  matchId: string,
+  jobId: string
+): Promise<ContextSnapshotsResponse> {
+  return request<ContextSnapshotsResponse>(`/matches/${matchId}/jobs/${jobId}/context-snapshots`)
 }
 
 export async function fetchReviewHistory(matchId: string, jobId?: string): Promise<ReviewAuditEvent[]> {
