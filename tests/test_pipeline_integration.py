@@ -416,6 +416,14 @@ class TestLiveGpuPipelineE2E(unittest.TestCase):
                 job_detail = client.get(f"/api/jobs/{job_id}").json()
                 self.assertEqual(job_detail["status"], "completed", msg=job_detail.get("error_message"))
 
+                context_resp = client.get(f"/api/matches/{m_id}/jobs/{job_id}/context-snapshots")
+                self.assertEqual(context_resp.status_code, 200)
+                context = context_resp.json()
+                self.assertTrue(context["initialized"])
+                self.assertEqual(context["total"], 1)
+                self.assertEqual(context["snapshots"][0]["frame_id"], 0)
+                self.assertEqual(client.get(context["snapshots"][0]["url"]).status_code, 200)
+
                 ev_resp = client.get(f"/api/matches/{m_id}/jobs/{job_id}/events")
                 self.assertEqual(ev_resp.status_code, 200)
                 self.assertGreaterEqual(len(ev_resp.json()), 8)

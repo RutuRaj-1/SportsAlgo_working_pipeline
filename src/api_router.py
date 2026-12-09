@@ -15,6 +15,7 @@ import datetime
 import json
 import logging
 from pathlib import Path
+from threading import Lock
 from typing import Any, Dict, List, Optional
 
 import pandas as pd
@@ -44,6 +45,7 @@ from src.storage.schemas import JobStatus
 logger = logging.getLogger("sportsalgo.api")
 
 router = APIRouter(prefix="/api", tags=["SportsAlgo Match Analysis"])
+_identity_generation_lock = Lock()
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -136,7 +138,7 @@ class PlayerReferenceAssocRequest(BaseModel):
 class IdentityGenerateRequest(BaseModel):
     job_id: Optional[str] = None
     extract_crops: bool = True
-    max_crops_per_track: int = Field(3, ge=1, le=5)
+    max_crops_per_track: int = Field(5, ge=1, le=5)
     min_appearance_similarity: float = Field(-1.0, ge=-1.0, le=1.0)
 
 
@@ -1511,14 +1513,19 @@ def generate_match_identity(match_id: str, payload: Optional[IdentityGenerateReq
                     detail="No completed CV job with stage_9_final.parquet found for this match. Run CV processing first.",
                 )
             target_job_id = latest["job_id"]
-        return run_identity_generation(
-            match_id,
-            target_job_id,
-            store=store,
-            extract_crops=req.extract_crops,
-            max_crops_per_track=req.max_crops_per_track,
-            min_appearance_similarity=req.min_appearance_similarity,
-        )
+        if not _identity_generation_lock.acquire(blocking=False):
+            raise HTTPException(status_code=409, detail="Identity generation is already running.")
+        try:
+            return run_identity_generation(
+                match_id,
+                target_job_id,
+                store=store,
+                extract_crops=req.extract_crops,
+                max_crops_per_track=req.max_crops_per_track,
+                min_appearance_similarity=req.min_appearance_similarity,
+            )
+        finally:
+            _identity_generation_lock.release()
     except StorageError as exc:
         raise _handle_storage_error(exc)
     except ValueError as exc:
@@ -1545,14 +1552,79 @@ def get_job_identity_overview(match_id: str, job_id: str):
         raise _handle_storage_error(exc)
 
 
+@router.get("/matches/{match_id}/jobs/{job_id}/context-snapshots")
+def get_context_snapshots(match_id: str, job_id: str):
+    from src.identity.evidence_access import load_evidence
+
+    try:
+        manifest, stale = load_evidence(get_local_store(), match_id, job_id, "context")
+        response = {"match_id": match_id, "job_id": job_id, "initialized": manifest is not None, "is_stale": stale}
+        if manifest is None:
+            return {**response, "total": 0, "snapshots": []}
+        data = manifest.model_dump(mode="json")
+        for item in data["snapshots"]:
+            path = item["relative_path"]
+            item["url"] = f"/api/media/matches/{match_id}/outputs/{job_id}/{path}" if path and not stale else None
+        return {**response, **data, "total": manifest.successful_snapshots}
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+def _paged_evidence(match_id, job_id, kind, offset, limit):
+    from src.identity.evidence_access import load_evidence
+
+    try:
+        manifest, stale = load_evidence(get_local_store(), match_id, job_id, kind)
+        response = {"match_id": match_id, "job_id": job_id, "initialized": manifest is not None,
+                    "is_stale": stale, "offset": offset, "limit": limit}
+        key = "tracklets" if kind == "samples" else "pages"
+        if manifest is None:
+            return {**response, "total": 0, key: []}
+        items = getattr(manifest, key)
+        result = []
+        for entry in items[offset:offset + limit]:
+            item = entry.model_dump(mode="json")
+            prefix = f"/api/matches/{match_id}/jobs/{job_id}/identity/crop/"
+            if kind == "samples":
+                for sample in item["samples"]:
+                    sample["url"] = prefix + sample["crop_relative_path"] if not stale else None
+            else:
+                item["url"] = prefix + item["relative_path"] if not stale else None
+            result.append(item)
+        return {**response, **manifest.model_dump(mode="json", exclude={key}), "total": len(items), key: result}
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/identity/evidence-samples")
+def get_evidence_samples(match_id: str, job_id: str, offset: int = Query(0, ge=0),
+                         limit: int = Query(50, ge=1, le=200)):
+    return _paged_evidence(match_id, job_id, "samples", offset, limit)
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/identity/evidence-contact-sheets")
+def get_evidence_contact_sheets(match_id: str, job_id: str, offset: int = Query(0, ge=0),
+                                limit: int = Query(20, ge=1, le=100)):
+    return _paged_evidence(match_id, job_id, "contacts", offset, limit)
+
+
 @router.get("/matches/{match_id}/jobs/{job_id}/identity/crop/{crop_rel_path:path}")
 def serve_tracklet_crop(match_id: str, job_id: str, crop_rel_path: str):
+    from src.identity.evidence_access import managed_image, managed_image_kind, validate_image_path
+
     store = get_local_store()
     try:
-        resolved = store.resolve_job_output_artifact(match_id, job_id, f"identity/{crop_rel_path}")
-        if resolved.suffix.lower() not in {".jpg", ".jpeg", ".png"}:
-            raise HTTPException(status_code=403, detail="Only image crops may be retrieved here.")
-        return FileResponse(str(resolved), media_type="image/jpeg")
+        store.get_job(job_id, match_id=match_id)
+        validate_image_path(crop_rel_path)
+        relative = f"identity/{crop_rel_path}"
+        kind = managed_image_kind(relative)
+        if kind:
+            resolved = managed_image(store, match_id, job_id, kind, relative)
+        else:
+            resolved = store.resolve_job_output_artifact(match_id, job_id, relative)
+            if not resolved.is_relative_to(store.get_job_output_dir(match_id, job_id).resolve() / "identity"):
+                raise StorageValidationError("Crop escapes the identity output directory.")
+        return FileResponse(str(resolved))
     except StorageError as exc:
         raise _handle_storage_error(exc)
 
@@ -1710,9 +1782,19 @@ def get_verified_references(match_id: str):
 
 @router.get("/media/{file_path:path}")
 def serve_media_file(file_path: str):
+    from src.identity.evidence_access import managed_image, managed_image_kind
+
     store = get_local_store()
     try:
         resolved = store.safe_resolve(file_path)
+        canonical = resolved.relative_to(store.root.resolve()).parts
+        for parts in (tuple(file_path.replace("\\", "/").split("/")), canonical):
+            if len(parts) >= 6 and parts[0] == "matches" and parts[2] == "outputs":
+                relative = "/".join(parts[4:])
+                kind = managed_image_kind(relative)
+                if kind:
+                    resolved = managed_image(store, parts[1], parts[3], kind, relative)
+                    break
     except StorageError as exc:
         raise _handle_storage_error(exc)
 

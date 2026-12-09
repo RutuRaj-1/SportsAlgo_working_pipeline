@@ -109,6 +109,7 @@ class PipelineRunner:
                 "config_version": effective_config.config_version,
                 "pipeline_id": pipeline_id,
                 "input_analysis_id": effective_config.input_analysis_id,
+                "source_video_sha256": effective_config.source_video_sha256,
                 "input_analysis_status": input_analysis_status,
                 "acknowledge_warnings": acknowledge_warnings,
                 "detector_backend": effective_config.detector_backend,

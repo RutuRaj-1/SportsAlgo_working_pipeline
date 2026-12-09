@@ -1,8 +1,8 @@
 # SportsAlgo Semi-Automated Identity & Track Lineage Architecture
 
-> **Scope:** Foundational Architecture Implemented in **Prompt 02** on branch `semiautomated-workflow`  
+> **Scope:** Identity contracts, track lineage, and evidence sampling on branch `semiautomated-workflow`
 > **Baseline Reference:** [`SPORTSALGO_IDENTITY_BASELINE_AUDIT.md`](./SPORTSALGO_IDENTITY_BASELINE_AUDIT.md) (`a5fa78f`)  
-> **Status Distinction:** This document clearly distinguishes **Implemented in Prompt 02** components from **Planned (Prompts 03–07)** components.
+> **Status:** Prompts 02–03 are implemented. Memory, reconciliation, and benchmark curation remain planned.
 
 ---
 
@@ -115,7 +115,7 @@ Generated atomically alongside `stage_6_tracks_stitched.parquet` inside `stage_6
 
 ---
 
-## 8. Roadmap Boundaries: Prompt 02 vs Planned Prompts 03–07
+## 8. Roadmap
 
 | Capability | Status | Notes |
 |---|---|---|
@@ -123,7 +123,44 @@ Generated atomically alongside `stage_6_tracks_stitched.parquet` inside `stage_6
 | `UNIQUE(track_id, frame_id)` enforcement in AFLink, Multicut, Stage 6 & Stage 7 | **Implemented (Prompt 02)** | Rejects overlapping clusters before writing Stage 6 Parquet |
 | Formal `DetectionRef`, `TrackletRef`, `CanonicalPlayerRef`, `IdentityAssociationContract` | **Implemented (Prompt 02)** | Attached via `/tracklets` and `/tracklets/{track_id}` |
 | Paginated (`limit=50`), filter-aligned Analysis & Human Review UI + API error/init state separation | **Implemented (Prompt 02)** | Works across 513+ tracklets |
-| Ground-truth evaluation curation & quantitative IDF1/HOTA/purity benchmarks | **Planned (Prompt 03)** | Enables calibrated precision/recall reporting |
-| Short-term `frame_id`-window appearance memory & re-identification | **Planned (Prompt 04)** | Will consume `TrackletRef` & verified Swin6 quality gates |
+| Periodic Stage 1 context snapshots and quality-gated evidence | **Implemented (Prompt 03)** | Job-scoped thumbnails, crop manifests, and paginated contact sheets |
+| Ground-truth evaluation curation and quantitative IDF1/HOTA/purity benchmarks | **Planned** | Enables measured tracking and identity accuracy reporting |
+| Short-term `frame_id`-window appearance memory & re-identification | **Planned (Prompt 04)** | Will consume job-scoped, verified evidence samples |
 | Long-term persistent multi-exemplar `IdentityMemoryBank` gallery (`confirmed_gallery`) | **Planned (Prompt 05)** | Will anchor long-gap (`15–30s`) recovery strictly to human confirmations |
-| Periodic `20s` Stage 1 visual snapshots & unified analytics export | **Planned (Prompts 06–07)** | Zero-redecode Stage 1 hooks + annotated video/report export |
+| Unified analytics export | **Planned** | Annotated video and report export |
+
+## 9. Prompt 03 context thumbnails
+
+The local CV worker passes a callback into the Stage 1 detector. It consumes frames from the existing bounded prefetch queue before inference, resize, or mutation by the detector. It opens no additional decode stream. The callback writes only scheduled frames and retains no extra full-resolution frames. Each file is written atomically as a JPEG at quality 85 and at most 480 px wide while preserving aspect ratio without upscaling.
+
+The validated `context_snapshot_interval_seconds` job parameter defaults to 20. Starting at frame 0, the sampler uses `floor(k × interval_seconds × fps + 0.5)` while the computed frame is below the verified frame count. Sub-frame intervals sample each frame once. The schedule never adds an end-of-video frame. At 30 FPS with 9,049 frames it schedules 16 thumbnails at frames 0 through 9000 in increments of 600.
+
+OpenCV provides nominal FPS and decoder presentation positions. The manifest labels timestamps as `decoder_pts` where available or `nominal_fps_estimate` otherwise. Variable-frame-rate video still uses nominal FPS for the frame schedule, so its presentation-time intervals can vary. Manifest duration is the nominal frame count divided by FPS. Missing decodes and failed JPEG writes are recorded individually. The worker reports failures as diagnostic events.
+
+`context_snapshots/manifest.json` records scope, video SHA-256, schedule, image dimensions, image checksums, counts, and elapsed capture time. The pipeline manifest records its checksum. Full-frame thumbnails support match navigation and scene inspection. Identity reference indexing only uses the separate player reference library.
+
+## 10. Prompt 03 tracklet evidence
+
+Identity generation replaces the old early/middle/late crop selection with the following policy.
+
+1. Group Stage 9 rows by their original track ID. Exclude synthetic rows before planning and record `NO_GENUINE_OBSERVATIONS` for tracks containing only synthetic rows.
+2. Keep genuine, in-bounds boxes with at least 2 px width, the job's configured Re-ID minimum height (96 px by default), confidence of at least 0.35, and a valid source detection index. Join existing Stage 2b rows by exact `(frame_id, src_det_idx) = (frame_id, det_idx)`. Reject ambiguous keys, invalid flags, malformed vectors, non-finite values, and zero vectors. The sampler performs no appearance inference. Reference indexing retains its existing behavior for roster photos.
+3. Require the job's recorded source video hash and matching Stage 9, Stage 2b, and checkpoint provenance before selecting embedding-backed evidence. Older jobs with insufficient provenance and jobs without embeddings yield explicit feature status and no new evidence crops. An all-zero visibility mask is recorded as `ALL_ZERO_UNAVAILABLE` while the valid 3,072-element vector remains eligible. Malformed masks are recorded separately. No model or visibility-head behavior is changed.
+4. Split the genuine frame range into thirds. Pre-rank by confidence, height, and stable frame/detection IDs. Keep at most four valid candidates per region by default. Seek to shortlisted original frames, verify decoder position and the pixel bounds, and reject images below a Laplacian variance of 50 by default. The remainder are ordered by sharpness, confidence, size, and stable IDs. Prefer one early, middle, and late crop, with at least five frames between samples by default. Two additional crops require separation and a minimum cosine distance of 0.10 from every selected crop. Cosine distance is used for crop diversity and carries no identity decision. Identical encoded images are skipped.
+5. Publish up to five checksummed crops under the existing review crop tree. The versioned `identity/evidence_samples/manifest.json` records hashes for input artifacts, timings, bytes, examined crop counts, per-tracklet status, rejected observation counts, and each selected sample's Stage 2b key, original box, timestamp source, image dimensions, confidence, sharpness, visibility status, and selection reason. The existing tracklet index exposes the selected images to the review UI. Stage 9 and Stage 2b files remain immutable during extraction.
+
+The sampler scans Stage 2b in batches, retaining feature vectors only for bounded regional shortlists. JPEG buffers are limited to one tracklet at a time. Contact sheets render one page at a time, defaulting to 40 original tracklets per page, with frame IDs, quality status, and visibility flags. Missing crop tiles are marked explicitly. `identity/tracklet_contact_sheets/manifests/<evidence-sha256>.json` binds pages to the corresponding evidence manifest. The evidence manifest is published after the contact manifest, so a failed replacement leaves the previous collection available. Content-addressed images are reused on repeated generation with identical inputs.
+
+## 11. Artifact access and consumption
+
+Under `GET /api/matches/{match_id}/jobs/{job_id}` the suffixes are:
+
+| Suffix | Result |
+|---|---|
+| `/context-snapshots` | Context manifest, counts, frame timestamps, and existing media URLs |
+| `/identity/evidence-samples` | Evidence manifest metadata and paginated tracklets, each with selected crop URLs |
+| `/identity/evidence-contact-sheets` | Contact sheet manifest metadata and paginated pages with image URLs |
+
+Evidence and contact sheets accept `offset` and `limit` and return `total` for the full collection. Missing historical manifests return `initialized: false`. Changed video, Stage 9, Stage 2b, or checkpoint provenance marks affected evidence stale. Stale manifests omit image URLs and the existing media and crop handlers reject stale image requests. Image access also requires job ownership, a confined path, a manifest entry, and a matching file digest.
+
+Prompt 04 can load a fresh `EvidenceManifest`, require `VERIFIED` feature provenance, and follow each sample's composite detection key back to the versioned Stage 2b artifact. Player identity and review state continue to come from the existing identity contracts. Prompt 03 produces job-scoped evidence with local tracklet IDs.

@@ -418,6 +418,24 @@ def evaluate_tracking_outputs(
         }
     )
 
+    context_manifest = output_dir / "context_snapshots" / "manifest.json"
+    try:
+        if context_manifest.is_file():
+            artifacts.append({
+                "artifact_type": "context_snapshot_manifest",
+                "stage": "stage_1",
+                "relative_path": "context_snapshots/manifest.json",
+                "size_bytes": context_manifest.stat().st_size,
+                "sha256": compute_sha256(context_manifest),
+                "row_count": None,
+                "columns": None,
+                "schema_valid": True,
+                "schema_error": None,
+            })
+    except OSError:
+        # Snapshot generation is optional. The worker reports thumbnail write failures.
+        pass
+
     manifest: Dict[str, Any] = {
         "schema_version": "1.0.0",
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -426,6 +444,7 @@ def evaluate_tracking_outputs(
         "exp_id": exp_id,
         "pipeline_id": (effective_config or {}).get("pipeline_id"),
         "config_version": (effective_config or {}).get("config_version"),
+        "source_video_sha256": (effective_config or {}).get("source_video_sha256"),
         "detector_model_path": (effective_config or {}).get("detector_model_path"),
         "detector_sha256": (effective_config or {}).get("detector_sha256"),
         "reid_backend": (effective_config or {}).get("reid_backend"),

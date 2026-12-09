@@ -7,8 +7,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from src.exp_det_track.postprocess.lineage import load_job_lineage
-from src.pipeline.model_registry import compute_sha256
-from src.storage.local_store import LocalStorageService, StorageNotFoundError, _utc_now, get_local_store
+from src.storage.local_store import LocalStorageService, StorageConflictError, _utc_now, get_local_store
+from .evidence_access import load_evidence
+from .evidence_provenance import artifact_hash, read_job_sources
 from .candidate_ranker import generate_candidates_for_job, inspect_calibrator_safety
 from .contracts import build_tracklet_contract
 from .human_review import (
@@ -20,7 +21,7 @@ from .human_review import (
 from .player_analytics import compute_player_analytics
 from .reference_index import FeatureExtractorFn, build_reference_embedding_index
 from .roster_manager import RosterManager
-from .tracklet_crops import extract_tracklet_crops
+from .tracklet_crops import extract_tracklet_crops, update_tracklet_crop_metadata
 from .tracklet_layer import build_tracklet_representations
 
 IDENTITY_MANIFEST_SCHEMA_VERSION = "1.0.0"
@@ -66,14 +67,15 @@ def check_identity_staleness(
     reasons: List[str] = []
 
     video_meta = st.get_video_metadata(match_id)
-    cur_vid_sha = video_meta.sha256 if video_meta else None
-    if man.get("source_video_sha256") and cur_vid_sha and man["source_video_sha256"] != cur_vid_sha:
+    video_path = st.get_match_video_abs_path(match_id)
+    cur_vid_sha = artifact_hash(video_path) if video_meta and video_path else None
+    if man.get("source_video_sha256") and man["source_video_sha256"] != cur_vid_sha:
         reasons.append("Match source video changed after identity artifacts were generated.")
 
-    s9_path = out_dir / "stage_9_final.parquet"
-    if s9_path.is_file() and man.get("stage_9_sha256"):
-        if compute_sha256(s9_path) != man["stage_9_sha256"]:
-            reasons.append("Tracking Parquet stage_9_final.parquet changed after identity generation.")
+    for key, filename in (("stage_9_sha256", "stage_9_final.parquet"),
+                          ("stage_2b_sha256", "stage_2b_embeddings.parquet")):
+        if man.get(key) != artifact_hash(out_dir / filename):
+            reasons.append(f"Tracking Parquet {filename} changed after identity generation.")
 
     cur_refs = _compute_ref_checksums(st, match_id)
     if cur_refs != (man.get("reference_checksums") or {}):
@@ -98,7 +100,7 @@ def run_identity_generation(
     store: Optional[LocalStorageService] = None,
     feature_extractor: Optional[FeatureExtractorFn] = None,
     extract_crops: bool = True,
-    max_crops_per_track: int = 3,
+    max_crops_per_track: int = 5,
     min_appearance_similarity: float = -1.0,
 ) -> Dict[str, Any]:
     """
@@ -111,6 +113,9 @@ def run_identity_generation(
     if job.get("pipeline_id") == "input_analysis":
         raise ValueError(f"Job '{job_id}' is input_analysis; provide a completed CV job_id.")
 
+    if job.get("status") != "completed":
+        raise StorageConflictError("Identity generation requires a completed CV job.")
+    sources = read_job_sources(st, match_id, job_id, allow_missing_legacy_video=not extract_crops)
     out_dir = st.get_job_output_dir(match_id, job_id)
     tracklets_idx = build_tracklet_representations(match_id, job_id, store=st)
 
@@ -124,6 +129,11 @@ def run_identity_generation(
         )
         # Reload enriched index containing extracted crops provenance
         tracklets_idx = json.loads((out_dir / "identity" / "tracklets_index.json").read_text(encoding="utf-8"))
+    else:
+        evidence, stale = load_evidence(st, match_id, job_id, "samples")
+        if evidence and not stale:
+            update_tracklet_crop_metadata(out_dir, evidence)
+            tracklets_idx = json.loads((out_dir / "identity" / "tracklets_index.json").read_text(encoding="utf-8"))
 
     ref_manifest = build_reference_embedding_index(
         match_id,
@@ -145,6 +155,8 @@ def run_identity_generation(
     roster = RosterManager(st).get_roster(match_id)
     video_meta = st.get_video_metadata(match_id)
     job_manifest = st.get_job_output_manifest(match_id, job_id) or {}
+    if read_job_sources(st, match_id, job_id, allow_missing_legacy_video=not extract_crops) != sources:
+        raise StorageConflictError("Identity sources changed during generation.")
 
     identity_manifest = {
         "schema_version": IDENTITY_MANIFEST_SCHEMA_VERSION,
@@ -170,6 +182,7 @@ def run_identity_generation(
             "ambiguous_tracklets": cand_summary["ambiguous_tracklets"],
             "verified_players": analytics["summary"]["verified_players_count"],
         },
+        "evidence_sampling": crop_stats,
         "is_stale": False,
         "stale_reasons": [],
     }
@@ -215,6 +228,10 @@ def list_enriched_tracklets_for_job(
     teams_by_id = {t.team_id: t for t in roster.teams}
     players_by_id = {p.player_id: p for p in roster.players}
     staleness = check_identity_staleness(match_id, job_id, store=st)
+    _, evidence_stale = load_evidence(st, match_id, job_id, "samples")
+    if evidence_stale:
+        staleness["is_stale"] = True
+        staleness["stale_reasons"].append("Tracklet evidence source artifacts changed.")
     refs_list = {r["image_id"]: r for r in st.list_reference_images(match_id)}
 
     enriched: List[Dict[str, Any]] = []
@@ -235,7 +252,7 @@ def list_enriched_tracklets_for_job(
 
         # Build API-safe crop list with retrieval URL
         crops_api = []
-        for c in trk.get("crops", []):
+        for c in (trk.get("crops", []) if not evidence_stale else []):
             rel = c.get("relative_path")
             crops_api.append(
                 {

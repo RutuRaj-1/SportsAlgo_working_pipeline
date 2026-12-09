@@ -41,6 +41,7 @@ class PipelineParametersInput(BaseModel):
     """
 
     model_config = ConfigDict(extra="forbid")
+    context_snapshot_interval_seconds: float = Field(20.0, ge=1.0, le=3600.0)
 
     # Model selection (explicit paths or registry keys)
     detector_model_path: Optional[str] = None
@@ -91,6 +92,7 @@ class EffectiveJobConfig(BaseModel):
     input_analysis_id: str
     active_video_relative_path: str
     source_video_sha256: Optional[str] = None
+    context_snapshot_interval_seconds: float = Field(20.0, ge=1.0, le=3600.0)
     detector_backend: str
     detector_model_path: str
     detector_sha256: str
@@ -305,6 +307,7 @@ def build_effective_job_config(
     }
 
     snapshot = {
+        "context_snapshot_interval_seconds": params.context_snapshot_interval_seconds,
         "conf_threshold": eff_nms_conf,
         "player_conf": eff_player_conf,
         "nms_iou": eff_nms_iou,
@@ -340,6 +343,7 @@ def build_effective_job_config(
         input_analysis_id=input_analysis_id,
         active_video_relative_path=active_video_relative_path,
         source_video_sha256=source_video_sha256,
+        context_snapshot_interval_seconds=params.context_snapshot_interval_seconds,
         detector_backend=str(det_info["backend"]),
         detector_model_path=str(det_info["relative_path"]),
         detector_sha256=str(det_info["sha256"]),

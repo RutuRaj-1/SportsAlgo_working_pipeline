@@ -224,10 +224,11 @@ class _FrameDecodeThread(threading.Thread):
 
     _SENTINEL = None  # typed sentinel for end-of-stream
 
-    def __init__(self, video_path: str, q: queue.Queue):
+    def __init__(self, video_path: str, q: queue.Queue, include_timestamp: bool = False):
         super().__init__(daemon=True, name="FrameDecodeThread")
         self.video_path = video_path
         self.q = q
+        self.include_timestamp = include_timestamp
         self._stop_event = threading.Event()
 
     def stop(self):
@@ -249,7 +250,8 @@ class _FrameDecodeThread(threading.Thread):
                 if not ret:
                     break
                 # Block if queue is full — this naturally rate-limits decode
-                self.q.put((frame_idx, frame.copy()))
+                timestamp = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000 if self.include_timestamp else None
+                self.q.put((frame_idx, frame.copy(), timestamp))
                 frame_idx += 1
         finally:
             cap.release()
@@ -349,6 +351,7 @@ def detect_video_batched(
     iou: float = 0.5,
     imgsz: int = 1280,
     classes: Optional[List[int]] = None,
+    on_frame=None,
 ) -> Iterator[Tuple[int, List[DetectorOutput]]]:
     """Batch-capable video inference without tracker.
 
@@ -358,10 +361,11 @@ def detect_video_batched(
     Yields (frame_idx, [DetectorOutput, ...]) per frame.
     """
     q: queue.Queue = queue.Queue(maxsize=prefetch_qsize)
-    decode_thread = _FrameDecodeThread(source, q)
+    decode_thread = _FrameDecodeThread(source, q, include_timestamp=on_frame is not None)
     decode_thread.start()
 
     buffer: List[Tuple[int, np.ndarray]] = []
+    last_timestamp = -1.0
 
     try:
         while True:
@@ -380,7 +384,16 @@ def detect_video_batched(
                         yield fi, dets
                 break
 
-            buffer.append(item)
+            frame_id, frame, timestamp = item
+            if on_frame is not None:
+                valid_timestamp = None
+                if (timestamp is not None and np.isfinite(timestamp) and timestamp >= 0
+                        and timestamp > last_timestamp and (timestamp > 0 or frame_id == 0)):
+                    valid_timestamp = timestamp
+                if valid_timestamp is not None:
+                    last_timestamp = valid_timestamp
+                on_frame(frame_id, frame, valid_timestamp)
+            buffer.append((frame_id, frame))
 
             # Process batch when full
             if len(buffer) >= batch_size:

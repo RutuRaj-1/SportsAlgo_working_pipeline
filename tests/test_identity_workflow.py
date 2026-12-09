@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -44,6 +45,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 TEST_VIDEO_SRC = REPO_ROOT / "Video Testing (Yolo Versions)" / "Video_Testing_Day.mp4"
 TEST_DETECTOR = REPO_ROOT / "Video Testing (Yolo Versions)" / "Models" / "YOLO26m" / "yolo26m.pt"
 TEST_SWIN6 = REPO_ROOT / "models" / "reid" / "swin6_from_test2_220294995.pth.tar"
+TEST_CHECKPOINT_SHA = "a" * 64
 
 
 def _make_jpeg_bytes(w: int = 80, h: int = 180, color=(40, 120, 200)) -> bytes:
@@ -86,7 +88,7 @@ def _make_synthetic_completed_job(
         match_id,
         pipeline_id="deep_eiou_swin6",
         pipeline_name="SportsAlgo Deep-EIoU + Swin6 BPBReID",
-        configuration={"reid_backend": "bpbreid_swin6_candidate", "reid_sha256": "ckpt_sha_test"},
+        configuration={"reid_backend": "bpbreid_swin6_candidate", "reid_sha256": TEST_CHECKPOINT_SHA},
         job_id=job_id,
         status=JobStatus.COMPLETED,
         current_stage="Completed",
@@ -101,10 +103,16 @@ def _make_synthetic_completed_job(
     (out_dir / "pipeline_manifest.json").write_text(
         json.dumps(
             {
+                "match_id": match_id,
+                "job_id": job_id,
                 "pipeline_id": "deep_eiou_swin6",
                 "reid_backend": "bpbreid_swin6_candidate",
-                "reid_sha256": "ckpt_sha_test",
-                "artifacts": [],
+                "reid_sha256": TEST_CHECKPOINT_SHA,
+                "source_video_sha256": store.get_video_metadata(match_id).sha256,
+                "artifacts": [
+                    {"relative_path": name, "sha256": hashlib.sha256((out_dir / name).read_bytes()).hexdigest()}
+                    for name in ("stage_2b_embeddings.parquet", "stage_9_final.parquet")
+                ],
             }
         ),
         encoding="utf-8",
@@ -228,7 +236,7 @@ class TestTrackletsCropsReferencesCandidatesReviewAnalytics(unittest.TestCase):
     def test_shuffled_parquet_join_crops_bounds_and_isolation(self):
         emb_p1 = _unit_parts(101)
         rows_s9 = [
-            # Track 1 spans frames 0..4 with a gap at frame 2 and valid emb at f0,f1,f4 + out-of-bounds box clipping check
+            # Track 1 spans frames 0..4 with a gap and a box extending outside the image.
             {"frame_id": 0, "track_id": 1, "x1": -10.0, "y1": 20.0, "x2": 50.0, "y2": 180.0, "conf": 0.9, "box_source": "original", "is_synthetic": False, "track_confidence": 0.9, "src_det_idx": 0},
             {"frame_id": 1, "track_id": 1, "x1": 25.0, "y1": 25.0, "x2": 75.0, "y2": 175.0, "conf": 0.85, "box_source": "original", "is_synthetic": False, "track_confidence": 0.88, "src_det_idx": 0},
             {"frame_id": 4, "track_id": 1, "x1": 30.0, "y1": 30.0, "x2": 80.0, "y2": 180.0, "conf": 0.82, "box_source": "original", "is_synthetic": False, "track_confidence": 0.86, "src_det_idx": 1},
@@ -254,8 +262,9 @@ class TestTrackletsCropsReferencesCandidatesReviewAnalytics(unittest.TestCase):
         self.assertEqual(t2["embedding_provenance"]["appearance_status"], "APPEARANCE_STARVED")
 
         crop_res = extract_tracklet_crops(self.match.match_id, jid, store=self.store)
-        self.assertGreaterEqual(crop_res["crops_extracted"], 3)
-        self.assertEqual(crop_res["crops_failed"], 1)  # tiny 0.5x0.5 box cleanly rejected
+        self.assertEqual(crop_res["crops_extracted"], 1)
+        self.assertEqual(crop_res["rejected_observation_counts"]["CROP_OUT_OF_BOUNDS"], 1)
+        self.assertEqual(crop_res["rejected_observation_counts"]["LOW_RESOLUTION"], 1)
 
     def test_reference_suitability_invalidation_and_checkpoint_mismatch(self):
         plr = self.roster.create_player(self.match.match_id, team_id=self.team_a.team_id, player_name="Lucas")
@@ -299,7 +308,7 @@ class TestTrackletsCropsReferencesCandidatesReviewAnalytics(unittest.TestCase):
             self.match.match_id,
             jid,
             store=self.store,
-            expected_checkpoint_sha256="ckpt_sha_test",
+            expected_checkpoint_sha256=TEST_CHECKPOINT_SHA,
             feature_extractor=lambda _img: (_unit_parts(77), np.zeros(6, dtype=np.float32)),
         )
         by_asset = {r["asset_id"]: r for r in man["records"]}
@@ -320,7 +329,7 @@ class TestTrackletsCropsReferencesCandidatesReviewAnalytics(unittest.TestCase):
             self.match.match_id,
             jid,
             store=self.store,
-            expected_checkpoint_sha256="ckpt_sha_test",
+            expected_checkpoint_sha256=TEST_CHECKPOINT_SHA,
             feature_extractor=lambda _img: (_unit_parts(88), np.zeros(6, dtype=np.float32)),
         )
         self.assertGreaterEqual(man2["invalidated_stale_count"], 1)

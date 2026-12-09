@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import math
 import os
 import sys
 import time
@@ -125,11 +126,16 @@ def main() -> int:
         stage_9_emit,
     )
     from src.pipeline.evaluator import evaluate_tracking_outputs
+    from src.pipeline.context_snapshots import ContextSampler
+    from src.pipeline.model_registry import compute_sha256
 
     # Preflight video & detector verification
     v_path = Path(video_path)
     if not v_path.is_file() or v_path.stat().st_size == 0:
         raise FileNotFoundError(f"Match video file missing or empty: {video_path}")
+    source_sha = effective_cfg.get("source_video_sha256")
+    if source_sha and compute_sha256(v_path) != source_sha:
+        raise RuntimeError("The source video changed after the job was submitted.")
 
     cap = cv2.VideoCapture(str(v_path))
     if not cap.isOpened():
@@ -203,6 +209,12 @@ def main() -> int:
         return out_path
 
     # Stage 1: Detection
+    sampler = None
+    if math.isfinite(fps) and fps > 0 and source_sha:
+        sampler = ContextSampler(output_dir, match_id, job_id, source_sha,
+                                 fps, frame_count, effective_cfg.get("context_snapshot_interval_seconds", 20))
+    else:
+        emit_event("context_snapshots_warning", message="Snapshots require source FPS and a video checksum.")
     emit_event(
         "model_loading_started",
         stage="stage_1",
@@ -211,9 +223,21 @@ def main() -> int:
     run_stage(
         "stage_1",
         "Stage 1: Detection",
-        lambda: stage_1_detect.run(video_path=str(v_path), exp_id=exp_id, force_rerun=True),
+        lambda: stage_1_detect.run(video_path=str(v_path), exp_id=exp_id, force_rerun=True, on_frame=sampler),
         gpu_heavy=True,
     )
+
+    if sampler is not None:
+        try:
+            snapshots = sampler.finish()
+        except OSError:
+            emit_event("context_snapshots_warning", message="Context snapshot manifest could not be written.")
+        else:
+            emit_event(
+                "context_snapshots_warning" if snapshots.failed_snapshots else "context_snapshots_completed",
+                message=f"Saved {snapshots.successful_snapshots} context thumbnails; {snapshots.failed_snapshots} failed.",
+                details=snapshots.model_dump(exclude={"snapshots"}),
+            )
 
     # Stage 2: NMS
     run_stage(

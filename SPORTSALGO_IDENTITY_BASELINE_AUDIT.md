@@ -395,3 +395,10 @@ The baseline defects documented above were addressed as foundational guarantees 
 - **P1 — `UNIQUE(track_id, frame_id)` Integrity Enforced:** `aflink.py`, `multicut.py`, `stage_6_aflink.py` (Gate 6), and `stage_7_backfill.py` block frame-overlapping merges (`DUPLICATE_TRACK_FRAME_CONFLICT`), while `evaluator.py` surfaces duplicate groups/excess rows and `part_visibility_all_zero_warning`.
 - **Identity Contracts Formalized:** `DetectionRef`, `TrackletRef`, `CanonicalPlayerRef`, and `IdentityAssociationContract` (`src/identity/contracts.py`) enforce strict `canonical_player_id = None` for unverified tracklets while preserving full lineage provenance.
 - **Next Prompts (03–07):** Ground-truth evaluation curation (`NOT_MEASURED` -> `MEASURED`), short-term `frame_id`-window memory, persistent confirmed-player `IdentityMemoryBank`, and periodic `20s` snapshot sampling remain scoped to Prompts 03–07.
+
+## 22. Prompt 03 implementation addendum
+
+- Stage 1 now captures periodic context thumbnails from decoded frames already entering detector batching. The 9,049-frame reference duration at 30 FPS schedules 16 frames with the default 20-second interval.
+- Identity generation now selects quality-gated genuine tracklet crops using verified Stage 9 and Stage 2b provenance. Versioned artifact manifests preserve frame and detection keys, source and image checksums, visibility-mask status, and rejection counts.
+- The read-only job API exposes context thumbnails, evidence samples, and paginated contact sheets. Historical jobs can report uninitialized evidence and stale sources suppress image access.
+- Prompt 04 can use verified evidence manifests as input to future memory work. The original tracking-accuracy and long-gap Re-ID observations above remain the baseline.
