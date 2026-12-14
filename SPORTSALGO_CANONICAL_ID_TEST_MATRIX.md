@@ -98,7 +98,7 @@ metrics and algorithm version do not exist). F2 was shown to fail with only the 
 | T-2.1j | I `test_i_sweep_state_equals_fresh_replay` (4 parametrisations × 5 seeds × 40 cutoffs, incl. eviction) | Sweep state equals a fresh replay at every cutoff; a decreasing cutoff rebuilds | Pass |
 | T-2.4 | Expiry anchored on the genuine tracklet end | See Task 2.2 table below | Pass (Task 2.2) |
 | T-2.6 | Incremental refresh equals full rebuild | Same `memory_revision` | Open (Task 2.4) |
-| T-2.7 | Tracklet↔tracklet cannot-link projected | Appears in `get_cannot_link_history` | Open (Task 2.3) |
+| T-2.7 | Tracklet↔tracklet cannot-link projected | Appears in `get_cannot_link_history` | Pass (Task 2.3, `test_c_cannot_link_history_t27`) |
 
 ### 2.1 Real-match benchmark (scratch copy of `match_5e40ba80/job_e9f2f4b9`, RETROSPECTIVE, window 30 s, top-K 5)
 
@@ -133,6 +133,32 @@ optional `synthetic_frames` spec (Stage 9 rows with `is_synthetic=True`, include
 2,371 candidates from 477 queries (unchanged totals; top-5 was already saturated); 74 candidates in 71 queries
 recovered by the genuine anchor, all with genuine gaps of 20–30 s; 0 co-present; 20.5 s wall clock; full table
 in audit §12.
+
+### Phase 2: Memory — Task 2.3 implemented
+
+File: `tests/test_identity_event_projection.py` (17 tests). Fixture events are appended to the audit log of a
+temporary store only. `tests/test_genuine_retention.py` test L now asserts the current algorithm version
+(>= 2.2.0) instead of the literal "2.2.0"; its retention assertions are unchanged.
+
+| ID | Test | Pass condition | Result |
+|---|---|---|---|
+| T-2.3a | A `test_a_l_legacy_reviews_project_exactly_as_before`, `test_a_manifest_written_before_task_2_3_still_verifies` | Legacy cannot-links equal the unchanged `_decision_projection`; gallery from roster bindings only; a pre-2.3 manifest stays READY | Pass |
+| T-2.3b | B/K `test_b_k_accepted_link_is_annotated_but_never_a_roster_identity` | Link projected; no prototype admitted for the linked tracklet; RETRO `ACCEPTED_LINK`, CAUSAL `NOT_EVALUATED_IN_CAUSAL` | Pass |
+| T-2.7 | C `test_c_cannot_link_history_t27` | Pair record in `get_cannot_link_history`, filterable by `constraint_type` | Pass |
+| T-2.3d | D `test_d_cannot_link_blocks_in_both_modes` + demo | `TRACKLET_CANNOT_LINK` exclusion, no candidate | Pass |
+| T-2.3e | E `test_e_pair_symmetry` | A→B and B→A one relation | Pass |
+| T-2.3f | F revocation (+ edge cases: missing / out-of-order / subject / scope / roster target / duplicate) | Only the referenced event withdrawn; issues explicit | Pass |
+| T-2.3g | G `test_g_independent_supporting_events` | Second supporting event keeps the constraint | Pass |
+| T-2.3h | H unit + `test_h_conflict_blocks_without_assignment` | `CONFLICT` regardless of order; blocked as `TRACKLET_DECISION_CONFLICT`; no assignment | Pass |
+| T-2.3i | I unit + `test_i_other_job_and_unresolved_references_do_not_apply` | Same local ids in other jobs never share constraints | Pass |
+| T-2.3j | J `test_j_deterministic_replay_and_duplicate_ids` | Identical projection on replay; duplicate IDs reported | Pass |
+| T-2.3m | M `test_m_causal_cutoff_and_label_withholding` | Nothing after `as_of` affects CAUSAL; positive labels withheld | Pass |
+| T-2.3n | N (in demo) | Appended event → memory STALE → rebuilt → old run `STALE_MEMORY_REVISION` | Pass |
+| T-2.3p | P `test_p_projection_does_not_modify_sources` | `reviews/`, `roster/`, `knowledge/`, `preprocessing/` byte- and mtime-identical | Pass |
+| Demo | `test_demo_cannot_link_and_revoke_lifecycle` (§14) | Candidate → blocked → revoked → candidate; no prototype or roster identity | Pass |
+
+Real-match regression (scratch copy): 2.2 and 2.3 code produce identical ordered candidates (2,371) and
+exclusions (4,035) in both modes; audit §13.
 
 ### Phase 3: Evidence orchestration
 

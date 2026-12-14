@@ -329,3 +329,134 @@ class CanonicalIdentityLedger:
         alloc.retired_by_event_id = event_id
         alloc.history.append({"op": "retire", "event_id": event_id})
         return alloc
+
+
+# ---------------------------------------------------------------------------
+# Task 2.3: pairwise tracklet decision projection (reader side; events are written from Phase 6)
+# ---------------------------------------------------------------------------
+PAIRWISE_EVENT_TYPES = {IdentityEventType.LINK_TRACKLETS, IdentityEventType.CANNOT_LINK_TRACKLETS}
+TRACKLET_PAIR_CONSTRAINT = "TRACKLET_TRACKLET"
+
+
+def tracklet_pair_key(a: TrackletRef, b: TrackletRef) -> tuple:
+    """Order-independent, job-scoped identity of a tracklet pair: A->B and B->A are the same pair."""
+    return tuple(sorted(((a.job_id, a.tracklet_id), (b.job_id, b.tracklet_id))))
+
+
+@dataclass
+class TrackletRelationProjection:
+    """Active pairwise decisions derived from the event log. Rebuildable; never authoritative by itself.
+
+    ``links``         pairs with >= 1 active link_tracklets event and no active cannot_link_tracklets event
+    ``cannot_links``  pairs with >= 1 active cannot_link_tracklets event and no active link event
+    ``conflicts``     pairs with both kinds active (never resolved by event order; needs a human)
+    ``issues``        events that could not be applied, with an explicit reason
+    """
+
+    links: List[Dict[str, Any]]
+    cannot_links: List[Dict[str, Any]]
+    conflicts: List[Dict[str, Any]]
+    issues: List[Dict[str, Any]]
+    revoked_event_ids: List[str]
+
+    def as_manifest_collections(self) -> Dict[str, Any]:
+        return {"tracklet_links": self.links, "decision_conflicts": self.conflicts,
+                "decision_projection_issues": self.issues}
+
+
+def project_tracklet_relations(
+    events: List[IdentityEvent],
+    match_id: str,
+    resolve: Optional[Any] = None,
+) -> TrackletRelationProjection:
+    """Project link / cannot-link / revoke events into active pairwise relations.
+
+    Rules: events are applied in log order; the first occurrence of an event_id wins. A pair is job-scoped
+    (cross-job pairs are not supported and are reported). ``revoke`` withdraws exactly one earlier pairwise
+    event of the same match and job whose pair includes the revoke's subject; repeated revokes are no-ops.
+    Independent supporting events keep a relation active. Contradictory active relations become conflicts.
+    ``resolve(ref) -> bool`` optionally verifies that a TrackletRef exists in the job's evidence.
+    """
+    seen: Dict[str, IdentityEvent] = {}
+    order: Dict[str, int] = {}
+    support: Dict[tuple, Dict[str, List[str]]] = {}
+    revoked: Dict[str, str] = {}
+    issues: List[Dict[str, Any]] = []
+
+    def issue(event: IdentityEvent, reason: str, **extra: Any) -> None:
+        issues.append({"event_id": event.event_id, "event_type": event.event_type.value, "job_id": event.job_id,
+                       "reason": reason, **extra})
+
+    for position, event in enumerate(events):
+        if event.event_id in seen:
+            issue(event, "DUPLICATE_EVENT_ID")
+            continue
+        seen[event.event_id] = event
+        order[event.event_id] = position
+        if event.match_id != match_id:
+            issue(event, "MATCH_SCOPE_MISMATCH")
+            continue
+        if event.event_type in PAIRWISE_EVENT_TYPES:
+            obj = event.object_tracklet
+            if obj.job_id != event.job_id:
+                issue(event, "UNSUPPORTED_CROSS_JOB_PAIR")
+                continue
+            if resolve is not None and not (resolve(event.subject) and resolve(obj)):
+                issue(event, "UNRESOLVED_TRACKLET_REFERENCE")
+                continue
+            pair = tracklet_pair_key(event.subject, obj)
+            kind = "link" if event.event_type == IdentityEventType.LINK_TRACKLETS else "cannot_link"
+            support.setdefault(pair, {"link": [], "cannot_link": []})[kind].append(event.event_id)
+        elif event.event_type == IdentityEventType.REVOKE:
+            target_id = event.revokes_event_id
+            target = seen.get(target_id) if target_id != event.event_id else None
+            if target is None or order[target_id] >= position:
+                issue(event, "REVOKE_TARGET_NOT_FOUND", revokes_event_id=target_id)
+                continue
+            if target.event_type not in PAIRWISE_EVENT_TYPES:
+                issue(event, "REVOKE_TARGET_NOT_SUPPORTED_IN_TASK_2_3", revokes_event_id=target_id,
+                      target_event_type=target.event_type.value)
+                continue
+            if target.match_id != event.match_id or target.job_id != event.job_id:
+                issue(event, "REVOKE_SCOPE_MISMATCH", revokes_event_id=target_id)
+                continue
+            target_pair = tracklet_pair_key(target.subject, target.object_tracklet)
+            if (event.subject.job_id, event.subject.tracklet_id) not in target_pair:
+                issue(event, "REVOKE_SUBJECT_MISMATCH", revokes_event_id=target_id)
+                continue
+            if target_id in revoked:
+                issue(event, "REVOKE_DUPLICATE", revokes_event_id=target_id, first_revoked_by=revoked[target_id])
+                continue
+            kind = "link" if target.event_type == IdentityEventType.LINK_TRACKLETS else "cannot_link"
+            entry = support.get(target_pair, {}).get(kind, [])
+            if target_id in entry:
+                entry.remove(target_id)
+            revoked[target_id] = event.event_id
+        elif event.event_type in {IdentityEventType.MERGE_IDENTITIES, IdentityEventType.SPLIT_IDENTITY,
+                                  IdentityEventType.ASSIGN_IDENTITY_TO_ROSTER}:
+            issue(event, "DEFERRED_TO_CANONICAL_STORE_PHASE_5")
+        elif event.source_schema_version.split(".")[0] != "1":
+            # Schema-2 roster decisions have no writer yet (Phase 6) and are not projected here.
+            issue(event, "SCHEMA2_ROSTER_EVENT_NOT_PROJECTED")
+
+    def describe(pair: tuple, ids: List[str]) -> Dict[str, Any]:
+        (job_a, trk_a), (job_b, trk_b) = pair
+        first = seen[ids[0]]
+        return {"constraint_type": TRACKLET_PAIR_CONSTRAINT, "job_id": job_a, "tracklet_id": trk_a,
+                "other_job_id": job_b, "other_tracklet_id": trk_b, "event_ids": list(ids),
+                "review_id": first.event_id, "timestamp": first.timestamp, "reviewer": first.reviewer,
+                "reason": first.notes}
+
+    links, cannot_links, conflicts = [], [], []
+    for pair in sorted(support):
+        link_ids = sorted(support[pair]["link"], key=order.__getitem__)
+        cannot_ids = sorted(support[pair]["cannot_link"], key=order.__getitem__)
+        if link_ids and cannot_ids:
+            conflicts.append({**describe(pair, link_ids + cannot_ids), "relation": "CONFLICT",
+                              "link_event_ids": link_ids, "cannot_link_event_ids": cannot_ids})
+        elif link_ids:
+            links.append({**describe(pair, link_ids), "relation": "ACCEPTED_LINK"})
+        elif cannot_ids:
+            cannot_links.append({**describe(pair, cannot_ids), "relation": "CANNOT_LINK"})
+    return TrackletRelationProjection(links=links, cannot_links=cannot_links, conflicts=conflicts,
+                                      issues=issues, revoked_event_ids=sorted(revoked, key=order.__getitem__))

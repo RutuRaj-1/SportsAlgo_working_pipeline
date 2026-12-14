@@ -21,6 +21,7 @@ from .evidence_access import output_directory
 from .evidence_contracts import EVIDENCE_MANIFEST
 from .evidence_provenance import artifact_hash
 from .human_review import PLAYER_ASSIGNING_ACTIONS, REVIEW_MEMORY_LOCK, list_review_audit_history
+from .identity_events import TRACKLET_PAIR_CONSTRAINT, project_tracklet_relations, read_identity_events
 from .memory_sources import (
     REFERENCE_INDEX, confined_artifact, evidence_jobs, feature_space, load_static_references, load_tracklet_evidence,
 )
@@ -30,6 +31,24 @@ from .roster_manager import RosterManager
 LOGGER = logging.getLogger(__name__)
 RESEARCH_POLICY = IdentityMemoryConfig()
 COLLECTIONS = ("static_references", "confirmed_prototypes", "quarantine", "cannot_link", "replay_samples")
+# Task 2.3 pairwise decision collections. Always written by new rebuilds; included in the revision digest only
+# when present, so manifests written before Task 2.3 still verify (they hold no such decisions).
+RELATION_COLLECTIONS = ("tracklet_links", "decision_conflicts", "decision_projection_issues")
+
+
+def _collections_for_digest(manifest):
+    return {**{key: manifest[key] for key in COLLECTIONS},
+            **{key: manifest[key] for key in RELATION_COLLECTIONS if key in manifest}}
+
+
+def decision_state_revision(manifest):
+    """Digest of the effective identity decision state (all cannot-links, accepted links, conflicts).
+
+    Independent of appearance-gallery content, so a changed constraint is visible even when no prototype moves.
+    """
+    return _digest({"cannot_link": manifest.get("cannot_link", []),
+                    "tracklet_links": manifest.get("tracklet_links", []),
+                    "decision_conflicts": manifest.get("decision_conflicts", [])})
 
 
 def _digest(value):
@@ -221,7 +240,19 @@ class PlayerIdentityMemory:
                       and candidate[2].sources.source_video_sha256 == inputs["video"]]
         active_jobs = {job[0] for job in compatible}
         history = list_review_audit_history(self.match_id, store=self.store, append_order=True)
-        confirmed, cannot_link, events = _decision_projection(history)
+        # Schema-1 review rows keep the original projection unchanged; schema-2 identity events are projected
+        # separately (Task 2.3) and can never enter the roster-backed gallery path.
+        legacy_history = [row for row in history if str(row.get("schema_version", "1.0.0")).split(".")[0] == "1"]
+        confirmed, cannot_link, events = _decision_projection(legacy_history)
+        known_tracklets = {(job, track.tracklet_id): track.source_track_id
+                           for job, _, evidence, _ in candidates for track in evidence.tracklets}
+        event_log = read_identity_events(self.store, self.match_id)
+        relations = project_tracklet_relations(
+            event_log.events, self.match_id,
+            resolve=lambda ref: known_tracklets.get((ref.job_id, ref.tracklet_id)) == ref.source_track_id,
+        )
+        cannot_link = cannot_link + relations.cannot_links
+        relation_issues = relations.issues + [dict(item) for item in event_log.skipped]
         if previous and (
             any(previous["inputs"].get(key) != inputs[key] for key in ("roster", "references", "jobs"))
             or not self._dependencies_current(previous["dependencies"])
@@ -283,9 +314,12 @@ class PlayerIdentityMemory:
             "confirmed_prototypes": [pair[0] for pair in confirmed_gallery],
             "quarantine": quarantine, "cannot_link": cannot_link,
             "replay_samples": samples,
+            "tracklet_links": relations.links, "decision_conflicts": relations.conflicts,
+            "decision_projection_issues": relation_issues,
         }
         for key, kind in (("static_references", "REFERENCE_IMPORTED"), ("confirmed_prototypes", "PROTOTYPE_ADMITTED"),
-                          ("quarantine", "QUARANTINED"), ("cannot_link", "CANNOT_LINK")):
+                          ("quarantine", "QUARANTINED"), ("cannot_link", "CANNOT_LINK"),
+                          ("tracklet_links", "TRACKLET_LINK"), ("decision_conflicts", "DECISION_CONFLICT")):
             events.extend(self._event(kind, item) for item in collections[key])
         cache = replay_evidence(samples, self.match_id, jid, policy, None, "RETROSPECTIVE")
         arrays = [pair[1] for pair in (*references.values(), *confirmed_gallery)]
@@ -313,12 +347,14 @@ class PlayerIdentityMemory:
         manifest = {
             "schema_version": "1.0.0", "match_id": self.match_id, "source_video_sha256": inputs["video"],
             "memory_scope_id": scope, "memory_revision": revision, "feature_space": space, "policy": policy.model_dump(),
-            "last_review_id": history[-1]["review_id"] if history else None, "active_job_id": jid,
+            "last_review_id": (history[-1].get("review_id") or history[-1].get("event_id")) if history else None,
+            "active_job_id": jid,
             "compatible_job_ids": sorted(active_jobs),
             "created_at": previous["created_at"] if previous else _utc_now(), "last_updated": _utc_now(),
             "inputs": inputs, "dependencies": dependencies, "gallery_sha256": blob_hash,
             "statistics": statistics, "short_term": cache.snapshot_state(), **collections,
         }
+        manifest["decision_state_revision"] = decision_state_revision(manifest)
         atomic_write(directory / "manifest.json", json_bytes(manifest))
         atomic_write(self.active, json_bytes({"memory_scope_id": scope, "memory_revision": revision}))
         atomic_write(self.root / "rebuild_needed.json", json_bytes({"revision": revision}))
@@ -344,7 +380,7 @@ class PlayerIdentityMemory:
             raise StorageConflictError("Identity memory manifest scope or version is invalid.")
         revision = _digest([directory.name, manifest["active_job_id"], manifest["inputs"], manifest["dependencies"],
                             manifest["policy"], manifest["gallery_sha256"],
-                            {key: manifest[key] for key in COLLECTIONS}])
+                            _collections_for_digest(manifest)])
         if revision != manifest["memory_revision"]:
             raise StorageConflictError("Identity memory projection checksum failed.")
         return manifest
@@ -387,6 +423,12 @@ class PlayerIdentityMemory:
             "confirmed_player_count": len({item["player_id"] for item in gallery}),
             "confirmed_prototype_count": len(gallery), "static_reference_count": len(manifest["static_references"]),
             "quarantined_count": len(manifest["quarantine"]), "cannot_link_count": len(manifest["cannot_link"]),
+            "tracklet_cannot_link_count": sum(item.get("constraint_type") == TRACKLET_PAIR_CONSTRAINT
+                                              for item in manifest["cannot_link"]),
+            "tracklet_link_count": len(manifest.get("tracklet_links", [])),
+            "decision_conflict_count": len(manifest.get("decision_conflicts", [])),
+            "decision_projection_issue_count": len(manifest.get("decision_projection_issues", [])),
+            "decision_state_revision": decision_state_revision(manifest),
             "visibility_mask_status": sorted({item["visibility_mask_status"]
                                               for item in gallery + manifest["static_references"]}),
             "statistics": manifest["statistics"],
@@ -455,8 +497,25 @@ class PlayerIdentityMemory:
                  **item, "embedding": embeddings[idx], "part_visibility": visibility[idx]}
                 for idx, item in enumerate(references + confirmed) if item["player_id"] == player_id]
 
-    def get_cannot_link_history(self):
-        return self._ready()["cannot_link"]
+    def get_cannot_link_history(self, constraint_type=None):
+        """All cannot-link records. Tracklet->roster-player records (legacy rejects) carry ``player_id`` and no
+        ``constraint_type``; tracklet<->tracklet records carry ``constraint_type == "TRACKLET_TRACKLET"``."""
+        records = self._ready()["cannot_link"]
+        if constraint_type is None:
+            return records
+        return [item for item in records if item.get("constraint_type", "TRACKLET_PLAYER") == constraint_type]
+
+    def get_tracklet_relations(self):
+        """Active pairwise decisions projected from identity events (read-only, rebuildable)."""
+        manifest = self._ready()
+        return {
+            "tracklet_links": manifest.get("tracklet_links", []),
+            "tracklet_cannot_links": [item for item in manifest["cannot_link"]
+                                      if item.get("constraint_type") == TRACKLET_PAIR_CONSTRAINT],
+            "decision_conflicts": manifest.get("decision_conflicts", []),
+            "decision_projection_issues": manifest.get("decision_projection_issues", []),
+            "decision_state_revision": decision_state_revision(manifest),
+        }
 
 
 def refresh_player_memory(store, match_id, job_id, *, review_id=None):

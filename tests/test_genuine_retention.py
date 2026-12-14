@@ -382,7 +382,8 @@ def test_l_determinism_signature_and_historical_runs(tmp_path: Path, monkeypatch
     assert first["manifest"]["reconciliation_run_id"] == second["manifest"]["reconciliation_run_id"]
     assert order(first) == order(second) and order(first)
     sig = first["manifest"]["input_signature"]
-    assert sig["reconciliation_algorithm_version"] == recon_mod.RECONCILIATION_ALGORITHM_VERSION == "2.2.0"
+    assert sig["reconciliation_algorithm_version"] == recon_mod.RECONCILIATION_ALGORITHM_VERSION
+    assert tuple(int(x) for x in sig["reconciliation_algorithm_version"].split(".")) >= (2, 2, 0)
     assert sig["rolling_retention_anchor"] == "GENUINE_TRACKLET_OBSERVATION"
     assert sig["rolling_retention_status"] == "AVAILABLE"
     assert first["run_metrics"]["rolling_retention_status"] == "AVAILABLE"

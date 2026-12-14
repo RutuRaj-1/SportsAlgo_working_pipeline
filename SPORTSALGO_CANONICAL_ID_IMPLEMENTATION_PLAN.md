@@ -89,7 +89,7 @@ membership on top of this ledger.
 
 ---
 
-## Phase 2: Hierarchical identity memory — 2.1 and 2.2 DONE, 2.3–2.4 open
+## Phase 2: Hierarchical identity memory — 2.1, 2.2 and 2.3 DONE, 2.4 open
 
 **Objective.** Make the rolling and persistent memory correct for completed-match (RETROSPECTIVE) use and
 cheaper to refresh. Do not redesign it.
@@ -124,8 +124,18 @@ cheaper to refresh. Do not redesign it.
   overlap checks from 2.1 are unchanged (they include synthetic rows, which is conservative). Algorithm
   `2.2.0`; the run signature records `rolling_retention_anchor` and `rolling_retention_status`. The legacy path
   (`retention=None`) is unchanged, so identity-memory snapshots and revisions do not move.
-- **2.3** Project `link_tracklets`, `cannot_link_tracklets` and `revoke` events into memory: cannot-link becomes
-  tracklet↔tracklet as well as tracklet↔player. A confirmed gallery is still admitted only via a roster binding.
+- **2.3 (DONE)** Project identity events into memory (reader side). Schema-1 review rows still go through the
+  unchanged `_decision_projection` (legacy records byte-identical). Schema-2 events go through
+  `identity_events.project_tracklet_relations`: per job-scoped unordered pair, the active `link_tracklets` and
+  `cannot_link_tracklets` events; `revoke` withdraws exactly one earlier pairwise event (same match/job, subject
+  in the pair; duplicates idempotent); both kinds active = `CONFLICT` (never last-write-wins); cross-job pairs,
+  unresolved tracklet refs, other matches, duplicate IDs, revokes of roster events and merge/split/assign events
+  are reported in `decision_projection_issues`, not applied. Pair cannot-links join `cannot_link`
+  (`constraint_type: TRACKLET_TRACKLET`); accepted links and conflicts are new collections, included in the
+  revision only when present so pre-2.3 manifests stay valid. `decision_state_revision` digests the effective
+  decisions independently of gallery content. Anonymous links never admit prototypes. Reconciliation `2.3.0`
+  blocks `TRACKLET_CANNOT_LINK` / `TRACKLET_DECISION_CONFLICT` in both modes and annotates accepted links in
+  RETROSPECTIVE only.
 - **2.4** Incremental refresh (R1): skip the rebuild when the event delta touches no gallery-affecting fields.
   The full rebuild stays the recovery path.
 
@@ -370,8 +380,9 @@ roster; a confirm action on a cannot-link pair stays disabled.
 
 ---
 
-## Next task (Phase 2, Task 2.3, not started)
+## Next task (Phase 2, Task 2.4, not started)
 
-Phase 1 and Tasks 2.1–2.2 are complete. The next task is **Task 2.3**: project the Phase 1 identity events
-(`link_tracklets`, `cannot_link_tracklets`, `revoke`) into identity memory, with tests T-2.7. Nothing writes those
-events yet (Phase 6), so 2.3 is reader-side only and needs fixtures. Do not start it without approval.
+Phase 1 and Tasks 2.1–2.3 are complete. The next task is **Task 2.4**: incremental memory refresh (R1), so a
+review does not trigger a full rebuild (video hash, all evidence) when the event delta cannot change the gallery;
+the full rebuild stays the recovery path and must produce the same revision (T-2.6). Do not start it without
+approval.

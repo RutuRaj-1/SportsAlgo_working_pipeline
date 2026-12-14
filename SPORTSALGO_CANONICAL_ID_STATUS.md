@@ -1,12 +1,17 @@
 # SportsAlgo Canonical Player Identity Backend: Status
 
-Last updated: 2026-12-15 (Phase 2, Task 2.2). Branch `semiautomated-workflow`; Phase 0 baseline `07cb9ed`.
+Last updated: 2026-12-15 (Phase 2, Task 2.3). Branch `semiautomated-workflow`; Phase 0 baseline `07cb9ed`.
 Update this file whenever a plan task lands: task ID, commit, tests run, and result.
 
 ## Current phase
 
-**Phase 1: complete** (`ac645b3`, pushed). **Phase 2 Tasks 2.1 (`e815d45`) and 2.2: complete**; Tasks 2.3–2.4
-not started. Next task: **Task 2.3** (identity-event projection into memory), awaiting approval.
+**Phase 1: complete** (`ac645b3`, pushed). **Phase 2 Tasks 2.1 (`e815d45`), 2.2 (`aa1186d`) and 2.3: complete**;
+Task 2.4 not started. Next task: **Task 2.4** (incremental memory refresh, R1), awaiting approval.
+
+Task 2.3 delivered: identity memory now projects `link_tracklets`, `cannot_link_tracklets` and `revoke` events
+(job-scoped pairs, explicit conflicts and issues), and reconciliation `2.3.0` blocks cannot-linked and conflicting
+pairs. Verified with fixture events in temporary stores: no real match has identity events, and on the real night
+match the candidates are identical to 2.2 (audit §13).
 
 Task 2.2 delivered: rolling-cache expiry anchored on each tracklet's last *genuine* Stage 9 observation instead
 of its last evidence-crop time (R6), synthetic rows excluded, explicit fallback when unavailable, algorithm
@@ -36,6 +41,7 @@ D2, D3, D6, D10 and the newly found D13. No canonical store, no new write paths 
 - `REAL_MATCH_REID_ACCURACY = NOT_MEASURED`.
 - Visibility masks: 1,450 of 1,450 evidence samples are `ALL_ZERO_UNAVAILABLE` (unmasked fallback, flagged).
 - Tests at Phase 0 baseline: Python 315 passed; frontend 15 passed; `tsc -b` exit 0.
+- Tests after Task 2.3: Python 388 passed (371 + 17 new), 0 failed; frontend 15 passed; `tsc -b` exit 0; `git diff --check` clean.
 - Tests after Task 2.2: Python 371 passed (352 + 19 new), 0 failed; frontend 15 passed; `tsc -b` exit 0; `git diff --check` clean. A, B and C failed on the Task 2.1 code with the premature-expiry symptom.
 - Tests after Phase 2.1: Python 352 passed (338 + 14 new), 0 failed; frontend 15 passed; `tsc -b` exit 0; `git diff --check` clean. A, B and D failed on the original reconciliation code; F2 failed with only the span correction disabled.
 - Tests after Phase 1: Python 338 passed (315 + 23 new), 0 failed; frontend 15 passed; `tsc -b` exit 0; `git diff --check` clean. The D2, D3 and D6 regression tests failed on unmodified `07cb9ed`, and the D13 assertion failed without the import.
@@ -45,7 +51,7 @@ D2, D3, D6, D10 and the newly found D13. No canonical store, no new write paths 
 | # | Component | Status | Blocking defects |
 |---|---|---|---|
 | 1 | Evidence Management | VERIFIED (reliability gaps) | D7 |
-| 2 | Hierarchical Identity Memory | PARTIAL (2.1, 2.2 done) | R1 |
+| 2 | Hierarchical Identity Memory | PARTIAL (2.1–2.3 done) | R1 |
 | 3 | Persistent Identity Gallery | PARTIAL (match scope only) | — |
 | 4 | Candidate Generation | PARTIAL (appearance + time only) | — |
 | 5 | Candidate Ranking | PARTIAL (single cue, uncalibrated) | — |
@@ -83,7 +89,7 @@ Disconnected research implementations to reuse: `exp_det_track/candidate_generat
 |---|---|---|---|
 | 0 | Audit and blueprint | Done | This file + audit, plan, test matrix, `CLAUDE.md` |
 | 1 | Domain models and persistence contracts | Done | T-1.1–T-1.7 pass; commit `ac645b3` (pushed) |
-| 2 | Hierarchical memory fixes | 2.1 (`e815d45`), 2.2 done; 2.3–2.4 not started | 2.1: 14 tests, audit §11; 2.2: 19 tests, audit §12 |
+| 2 | Hierarchical memory fixes | 2.1 (`e815d45`), 2.2 (`aa1186d`), 2.3 done; 2.4 not started | 2.1: 14 tests, audit §11; 2.2: 19 tests, §12; 2.3: 17 tests, §13 |
 | 3 | Evidence and gallery orchestration | Not started | — |
 | 4 | Candidate generation and ranking | Not started | — |
 | 5 | Canonical store and reconciliation | Not started | — |

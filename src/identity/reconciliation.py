@@ -40,7 +40,8 @@ from .evidence_contracts import EVIDENCE_MANIFEST
 from .evidence_provenance import STAGE2B, STAGE9, artifact_hash
 from .human_review import IdentityDecisionState, get_job_decision_state_map, list_review_audit_history
 from .memory_sources import feature_space, load_tracklet_evidence
-from .player_memory import PlayerIdentityMemory, _digest
+from .player_memory import PlayerIdentityMemory, _digest, decision_state_revision
+from .identity_events import TRACKLET_PAIR_CONSTRAINT
 from .rolling_memory import ChronologicalRollingReplay, GenuineRetentionIndex, MemoryPolicy, json_bytes
 from .tracklet_layer import make_tracklet_id
 from .roster_manager import RosterManager
@@ -53,7 +54,9 @@ RECONCILIATION_SCHEMA_VERSION = "1.0.0"
 #          Temporal validity (gap/overlap/co-presence) uses the full tracklet-index extent, not crop times.
 #   2.2.0: Rolling-cache expiry is anchored on the tracklet's last genuine (non-synthetic) Stage 9 observation,
 #          not on its last evidence-crop capture time (R6). Falls back to crop time, reported, when unavailable.
-RECONCILIATION_ALGORITHM_VERSION = "2.2.0"
+#   2.3.0: Path 1 applies projected tracklet<->tracklet decisions: active cannot-links and link/cannot-link
+#          conflicts are excluded (both modes); accepted links are annotated (RETROSPECTIVE only).
+RECONCILIATION_ALGORITHM_VERSION = "2.3.0"
 DEFAULT_AMBIGUITY_MARGIN = 0.04
 
 
@@ -789,6 +792,7 @@ class ShadowReconciliationService:
             "target_tracklet_ids": sorted(config.target_tracklet_ids) if config.target_tracklet_ids else None,
             "rolling_retention_anchor": "GENUINE_TRACKLET_OBSERVATION",
             "rolling_retention_status": retention_status,
+            "decision_state_revision": decision_state_revision(mem_manifest),
         }
         digest = _digest(input_sig)
         return f"recon_{digest[:16]}", input_sig
@@ -917,6 +921,17 @@ class ShadowReconciliationService:
         conflicted_jerseys = {(c.team_id, c.jersey_number): c for c in roster.jersey_conflicts}
         decisions_by_trk = get_job_decision_state_map(self.match_id, job_id, store=self.store)
         cannot_link_records = self.memory.get_cannot_link_history()
+        # Task 2.3: job-scoped, order-independent pairwise decisions from the memory projection.
+        pair_decisions: Dict[Tuple[Tuple[str, str], Tuple[str, str]], Dict[str, Any]] = {}
+        for rec_pair in (
+            [r for r in mem_manifest["cannot_link"] if r.get("constraint_type") == TRACKLET_PAIR_CONSTRAINT]
+            + list(mem_manifest.get("tracklet_links", []))
+            + list(mem_manifest.get("decision_conflicts", []))
+        ):
+            if rec_pair["job_id"] == job_id and rec_pair["other_job_id"] == job_id:
+                pair_key = tuple(sorted(((job_id, rec_pair["tracklet_id"]), (job_id, rec_pair["other_tracklet_id"]))))
+                pair_decisions[pair_key] = rec_pair
+        pair_blocks = 0
 
         # Build spans of already-confirmed tracklets grouped by player_id (for temporal overlap checks)
         confirmed_spans_by_player: Dict[str, List[TrackletSpanSummary]] = {}
@@ -1331,6 +1346,30 @@ class ShadowReconciliationService:
                     )
                     continue
 
+                # Human pairwise decisions (Task 2.3). Negative decisions block in both modes, like tracklet->player
+                # cannot-links; a link/cannot-link conflict is never resolved by event order.
+                pair_decision = pair_decisions.get(tuple(sorted(((job_id, trk_id), (job_id, prev_trk_id)))))
+                pair_relation = (pair_decision or {}).get("relation")
+                if pair_relation in {"CANNOT_LINK", "CONFLICT"}:
+                    pair_blocks += 1
+                    exclusions_out.append(
+                        {
+                            "schema_version": RECONCILIATION_SCHEMA_VERSION,
+                            "reconciliation_run_id": run_id,
+                            "match_id": self.match_id,
+                            "job_id": job_id,
+                            "source_tracklet_id": trk_id,
+                            "target_type": ReconciliationCandidateType.TRACKLET_REAPPEARANCE_CANDIDATE.value,
+                            "target_id": prev_trk_id,
+                            "exclusion_reason": (
+                                "TRACKLET_CANNOT_LINK" if pair_relation == "CANNOT_LINK" else "TRACKLET_DECISION_CONFLICT"
+                            ),
+                            "decision_event_ids": list(pair_decision["event_ids"]),
+                            "temporal_check": t_check,
+                        }
+                    )
+                    continue
+
                 # True when the pre-2.2 crop-time rule would already have expired this entry at the query cutoff.
                 retained_by_anchor = bool(
                     float(recent_cutoff) - float(rec.get("last_evidence_timestamp", rec.get("last_seen_timestamp")))
@@ -1406,6 +1445,15 @@ class ShadowReconciliationService:
                             else None
                         ),
                         "retained_by_genuine_observation_anchor": retained_by_anchor,
+                        # Positive review labels are withheld in CAUSAL mode (existing contract).
+                        "pair_decision_state": (
+                            "NOT_EVALUATED_IN_CAUSAL" if cfg.reconciliation_mode == "CAUSAL"
+                            else ("ACCEPTED_LINK" if pair_relation == "ACCEPTED_LINK" else "UNREVIEWED")
+                        ),
+                        "pair_decision_event_ids": (
+                            list(pair_decision["event_ids"])
+                            if pair_relation == "ACCEPTED_LINK" and cfg.reconciliation_mode != "CAUSAL" else []
+                        ),
                         "retrieved_after_short_window_expiry": False,
                         "appearance_similarity": cmp_trk["appearance_similarity"],
                         "best_exemplar_similarity": cmp_trk["best_exemplar_similarity"],
@@ -1522,6 +1570,8 @@ class ShadowReconciliationService:
             "rolling_memory_replay": rolling_sweep.get_statistics(),
             "rolling_retention_status": retention_status,
             "candidates_recovered_by_genuine_retention": int(recovered_by_retention),
+            "tracklet_pair_decisions_blocked": int(pair_blocks),
+            "decision_state_revision": decision_state_revision(mem_manifest),
             "candidate_generation_seconds": gen_duration,
             "persistence_seconds": 0.0,
             "persisted_bytes": 0,
@@ -1577,6 +1627,7 @@ class ShadowReconciliationService:
             "ambiguity_margin": float(cfg.ambiguity_margin),
             "input_signature": input_sig,
             "reconciliation_algorithm_version": RECONCILIATION_ALGORITHM_VERSION,
+            "decision_state_revision": decision_state_revision(mem_manifest),
             "calibration_status": safety["calibration_status"],
             "shadow_mode": True,
             "auto_confirm_enabled": False,
@@ -1695,6 +1746,7 @@ class ShadowReconciliationService:
             "max_short_window_seconds": man.get("max_short_window_seconds"),
             "reconciliation_algorithm_version": run_algorithm,
             "current_reconciliation_algorithm_version": RECONCILIATION_ALGORITHM_VERSION,
+            "decision_state_revision": man.get("decision_state_revision"),
             "calibration_status": man["calibration_status"],
             "shadow_mode": man["shadow_mode"],
             "candidate_count": man["candidate_count"],

@@ -479,3 +479,70 @@ unmasked fallback, and all passed full-extent overlap checks.
 - Genuine-observation times use frame / FPS while crop times use decoder PTS; equal for this constant-frame-rate
   video, not verified for variable-frame-rate input.
 - R1 / Task 2.4 (full memory rebuild per review), Task 2.3 (identity-event projection), D7 (synchronous HTTP).
+
+---
+
+## 13. Task 2.3 result (2026-12-15): identity-event projection into memory
+
+### 13.1 Starting point
+
+`PlayerIdentityMemory._decision_projection` consumed only schema-1 review rows (latest event per
+`(job_id, tracklet_id)`; `reject` → tracklet→player cannot-link). The Phase 1 reader was unused, and a schema-2
+row would have crashed the projection (`review_id` missing). Reconciliation Path 1 applied no human decisions.
+CAUSAL withholds positive review labels but applies player cannot-links; review wall-clock time is never used.
+
+### 13.2 Implemented projection
+
+- Schema-1 rows: unchanged projection, legacy records byte-identical. Schema-2 rows: `project_tracklet_relations`.
+- Pairs are job-scoped and unordered. Active = supporting events not revoked. `revoke` withdraws one earlier
+  pairwise event of the same match/job whose pair contains the revoke's subject; repeats are no-ops. Link and
+  cannot-link both active = `CONFLICT`, blocked, never resolved by order.
+- Reported, never applied: other match, cross-job pair, tracklet not in that job's evidence, duplicate event
+  ID, revoke target missing/out of order/out of scope/not pairwise, merge/split/assign (Phase 5), schema-2
+  roster events (no writer until Phase 6).
+- Memory: pair cannot-links in `cannot_link` (`constraint_type: TRACKLET_TRACKLET`, no `player_id`); new
+  `tracklet_links`, `decision_conflicts`, `decision_projection_issues` (digested only when present, so pre-2.3
+  manifests remain valid); `decision_state_revision`; `get_tracklet_relations()`,
+  `get_cannot_link_history(constraint_type=...)`. Anonymous links never enter the roster-backed gallery.
+- Reconciliation `2.3.0`: Path 1 excludes `TRACKLET_CANNOT_LINK` and `TRACKLET_DECISION_CONFLICT` in both modes;
+  candidates gain `pair_decision_state` (`ACCEPTED_LINK`/`UNREVIEWED` in RETROSPECTIVE,
+  `NOT_EVALUATED_IN_CAUSAL` in CAUSAL) and `pair_decision_event_ids`. Run signature and manifest record
+  `decision_state_revision`.
+- Staleness: an appended event makes memory `STALE` (review-log checksum); after rebuild the memory revision
+  changes and earlier runs report `STALE_MEMORY_REVISION`. 2.2 runs report `STALE_ALGORITHM_VERSION`.
+
+### 13.3 Controlled demonstration (temporary store, empty active roster, A 100–120 s, B 138–150 s)
+
+| Step | Memory | Decision revision | Pair cannot-links | B→A |
+|---|---|---|---|---|
+| 1 initial run | READY | `8e3cbc3e…` | 0 | candidate, `UNREVIEWED` |
+| 2 cannot-link event appended | STALE | unchanged | 0 | (run 1 no longer HEALTHY) |
+| 3 rebuilt | READY | `bed8c714…` | 1 | run 1 `STALE_MEMORY_REVISION` |
+| 4 re-run | READY | `bed8c714…` | 1 | excluded `TRACKLET_CANNOT_LINK` (event `evt_cl_1`) |
+| 9 revoke + rebuild + run | READY | `8e3cbc3e…` (same effective state as step 1) | 0 | candidate again; memory revision new; both events still in the log |
+
+Confirmed prototypes and roster-bound players: 0 at every step.
+
+### 13.4 Real-match regression (scratch copy of `match_5e40ba80/job_e9f2f4b9`, no identity events)
+
+Task 2.2 code (`aa1186d`, exported with `git archive`) and Task 2.3 code on the same copy:
+
+| Mode | Ordered candidates identical | Exclusions identical | Outcomes identical | Only differences |
+|---|---|---|---|---|
+| RETROSPECTIVE | yes (2,371) | yes (4,035) | yes | new fields (`UNREVIEWED` ×2,371), run ID |
+| CAUSAL | yes (2,371) | yes (4,035) | yes | new fields (`NOT_EVALUATED_IN_CAUSAL` ×2,371), run ID |
+
+All §12 aggregates are unchanged (477 queries, 97.5% coverage, 804 ambiguous, 0 co-present, 15–20 s: 370,
+20–30 s: 632). Wall clock (single runs, same machine): RETROSPECTIVE 2.2 31.8 s / 2.3 28.5 s; CAUSAL 2.2 29.9 s
+/ 2.3 17.5 s. That is 17.5–31.8 s for identical work, so the variance is too large to attribute any difference.
+The real memory manifest (pre-2.3) stayed READY without a rebuild. This benchmark cannot test the projection's
+accuracy; the controlled fixtures are the functional evidence.
+
+### 13.5 Remaining limitations
+
+- No media-time availability exists for review events: CAUSAL applies negative pairwise decisions about
+  tracklets observed by the cutoff and withholds positive labels (the same policy as for player decisions); it is
+  not a live guarantee.
+- No connected components or transitive propagation (Phase 5); `revoke` of roster decisions is not projected
+  (reported) — roster changes still use `reassign` / `reject` / `mark_unknown`.
+- Every event still triggers a full memory rebuild (Task 2.4). No event writer exists yet (Phase 6).
