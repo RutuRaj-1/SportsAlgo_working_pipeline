@@ -89,7 +89,7 @@ membership on top of this ledger.
 
 ---
 
-## Phase 2: Hierarchical identity memory — 2.1, 2.2 and 2.3 DONE, 2.4 open
+## Phase 2: Hierarchical identity memory — COMPLETE (2.1–2.4)
 
 **Objective.** Make the rolling and persistent memory correct for completed-match (RETROSPECTIVE) use and
 cheaper to refresh. Do not redesign it.
@@ -136,8 +136,17 @@ cheaper to refresh. Do not redesign it.
   decisions independently of gallery content. Anonymous links never admit prototypes. Reconciliation `2.3.0`
   blocks `TRACKLET_CANNOT_LINK` / `TRACKLET_DECISION_CONFLICT` in both modes and annotates accepted links in
   RETROSPECTIVE only.
-- **2.4** Incremental refresh (R1): skip the rebuild when the event delta touches no gallery-affecting fields.
-  The full rebuild stays the recovery path.
+- **2.4 (DONE)** Incremental refresh (R1). `PlayerIdentityMemory.refresh_from_review_history` classifies each
+  refresh: `UNCHANGED` (inputs current, dependencies verified, pointer/marker consistent; nothing written),
+  `DECISION_ONLY_REFRESH` (only the review log changed, the previous log is a verified byte prefix — sha256 against
+  the checksummed `inputs.review` — and no schema-1 row was appended; static references, confirmed prototypes,
+  quarantine, replay samples and the NPZ are reused, decisions re-projected from the whole log), else
+  `FULL_REBUILD` with a reason. Both writing paths publish through one `_publish` (revision, source re-check,
+  atomic manifest → pointer → marker), so identical inputs give the identical revision (T-2.6).
+  `refresh_player_memory` uses the classifier; `rebuild_from_review_history` stays the full reference path.
+  New manifest fields `event_log_bytes` and `refresh` are outside the digest; older manifests take the full path
+  when they must change. Fixed D14 (revision depended on whether a previous manifest existed). Reconciliation
+  algorithm unchanged (`2.3.0`): Task 2.4 does not alter candidate semantics.
 
 **Acceptance criteria**
 
@@ -380,9 +389,8 @@ roster; a confirm action on a cannot-link pair stays disabled.
 
 ---
 
-## Next task (Phase 2, Task 2.4, not started)
+## Next task (Phase 3, not started)
 
-Phase 1 and Tasks 2.1–2.3 are complete. The next task is **Task 2.4**: incremental memory refresh (R1), so a
-review does not trigger a full rebuild (video hash, all evidence) when the event delta cannot change the gallery;
-the full rebuild stays the recovery path and must produce the same revision (T-2.6). Do not start it without
-approval.
+Phase 1 and Phase 2 (Tasks 2.1–2.4) are complete. The next phase is **Phase 3**: evidence/reconciliation as
+tracked background jobs (D7), the backlog evidence runs, and a cross-process file lock (R2). Do not start it
+without approval.

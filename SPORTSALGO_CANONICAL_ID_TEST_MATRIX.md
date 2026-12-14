@@ -97,7 +97,7 @@ metrics and algorithm version do not exist). F2 was shown to fail with only the 
 | T-2.1i | I `test_i_single_sweep_no_per_query_replay` | `replay_evidence`/`retrieve_recent_tracklets` never called; advance calls = eligible queries; each sample applied ≤1×; memory verification ≤6 calls | Pass |
 | T-2.1j | I `test_i_sweep_state_equals_fresh_replay` (4 parametrisations × 5 seeds × 40 cutoffs, incl. eviction) | Sweep state equals a fresh replay at every cutoff; a decreasing cutoff rebuilds | Pass |
 | T-2.4 | Expiry anchored on the genuine tracklet end | See Task 2.2 table below | Pass (Task 2.2) |
-| T-2.6 | Incremental refresh equals full rebuild | Same `memory_revision` | Open (Task 2.4) |
+| T-2.6 | Incremental refresh equals full rebuild | Same `memory_revision` | Pass (Task 2.4, `test_a_t26_*`) |
 | T-2.7 | Tracklet↔tracklet cannot-link projected | Appears in `get_cannot_link_history` | Pass (Task 2.3, `test_c_cannot_link_history_t27`) |
 
 ### 2.1 Real-match benchmark (scratch copy of `match_5e40ba80/job_e9f2f4b9`, RETROSPECTIVE, window 30 s, top-K 5)
@@ -159,6 +159,32 @@ temporary store only. `tests/test_genuine_retention.py` test L now asserts the c
 
 Real-match regression (scratch copy): 2.2 and 2.3 code produce identical ordered candidates (2,371) and
 exclusions (4,035) in both modes; audit §13.
+
+### Phase 2: Memory — Task 2.4 implemented
+
+File: `tests/test_memory_refresh.py` (26 tests). The fixture holds a non-empty trusted gallery (roster-confirmed
+prototypes and a static reference). Gallery work is counted by wrapping `load_tracklet_evidence`,
+`_select_prototypes` and `load_static_references`. "Semantic projection" = manifest minus `created_at`,
+`last_updated`, `statistics`, `refresh` (operational).
+
+| ID | Test | Pass condition | Result |
+|---|---|---|---|
+| T-2.6 | A `test_a_t26_incremental_equals_full_rebuild` × 5 sequences (cannot-link, link, revoke, conflict, duplicate+unresolved) | Incremental path takes no gallery work; full rebuild of the same inputs gives the same memory revision, decision revision, canonical semantic bytes and NPZ bytes | Pass |
+| T-2.4b | B/F `test_b_f_decision_only_cannot_link_reuses_nonempty_gallery` | Decision-only; 0 gallery calls; prototypes, static refs, quarantine, replay samples, gallery hash, NPZ bytes and mtime unchanged | Pass |
+| T-2.4c | C anonymous link | No prototype admitted for the linked tracklet (incremental and full agree) | Pass |
+| T-2.4d | D revocation | Eligibility restored; decision revision equals the initial one; memory revision new; history kept | Pass |
+| T-2.4e | E multiple supporters | Remaining event keeps the block | Pass |
+| T-2.4g | G reassignment via `submit_identity_decision` | `FULL_REBUILD` / `ROSTER_DECISION_APPENDED`; prototypes move to the new player | Pass |
+| T-2.4h | H reference added / job provenance changed / crop tampered | `SOURCE_INPUTS_CHANGED:references`, `…:jobs`, `SOURCE_DEPENDENCIES_CHANGED`; tampered crop quarantined | Pass |
+| T-2.4i | I duplicate ID, unresolved ref, revoke of nothing | Decision-only, 0 gallery calls, 0 relationship changes, decision revision unchanged, issues reported | Pass |
+| T-2.4j | J modified / truncated / reordered log | `EVENT_LOG_PREFIX_MISMATCH` → full; equals a fresh full rebuild | Pass |
+| T-2.4k | K pointer missing / manifest corrupt / NPZ corrupt | Not READY before; full rebuild recovers the reference revision | Pass |
+| T-2.4l | L crash before publish / writing manifest / writing pointer | `NEEDS_REBUILD`, never READY; next refresh recovers | Pass |
+| T-2.4m | M event appended mid-refresh | `StorageConflictError`, nothing published as current; retry includes both events | Pass |
+| T-2.4n/q | N/Q restart with fresh service objects; no-change refresh | Same revision; `UNCHANGED`; every memory file byte- and mtime-identical | Pass |
+| T-2.4o | O reconciliation | Gallery hash unchanged, old run `STALE_MEMORY_REVISION`, new run blocks the pair, old run kept | Pass |
+| T-2.4p | P manifest without refresh provenance | READY; no-change → `UNCHANGED`; change → `MISSING_REFRESH_PROVENANCE` full; next change decision-only | Pass |
+| D14 | `test_d14_revision_independent_of_previous_projection` | Rebuild from nothing reproduces the revision; policy window serialised as 30.0 (failed before the fix: test K[manifest]) | Pass |
 
 ### Phase 3: Evidence orchestration
 

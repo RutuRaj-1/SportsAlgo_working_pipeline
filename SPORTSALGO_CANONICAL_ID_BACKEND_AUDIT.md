@@ -232,7 +232,7 @@ Identifier levels in practice:
 
 | ID | Risk |
 |---|---|
-| R1 | Every review triggers a full memory rebuild (re-reads all evidence, hashes the video). Review latency grows with match size. |
+| R1 | Every review triggers a full memory rebuild (re-reads all evidence, hashes the video). Review latency grows with match size. **Addressed 2026-12-15 (Task 2.4, §14).** |
 | R2 | All locks are `threading` locks; the CV worker is a separate process. Single-API-process deployment is an unstated assumption. |
 | R3 | Reconciliation loads up to 200 candidates per page in `canonical_mapping` for every GET; all canonical views recompute per request. |
 | R4 | Path 1 calls `retrieve_recent_tracklets` (a full replay) once per query tracklet: O(tracklets × samples). Measured: 838 s for 513 tracklets with an empty roster. |
@@ -546,3 +546,80 @@ accuracy; the controlled fixtures are the functional evidence.
 - No connected components or transitive propagation (Phase 5); `revoke` of roster decisions is not projected
   (reported) — roster changes still use `reassign` / `reject` / `mark_unknown`.
 - Every event still triggers a full memory rebuild (Task 2.4). No event writer exists yet (Phase 6).
+
+---
+
+## 14. Task 2.4 result (2026-12-15): incremental memory refresh (R1)
+
+### 14.1 Root cause
+
+`refresh_player_memory` (called after every review, including idempotent replays, and after identity
+generation) always ran the full rebuild. That meant hashing the video twice, re-reading every evidence manifest,
+streaming Stage 2b embeddings for the gallery, re-selecting prototypes, rebuilding the NPZ and re-hashing every
+dependency, even when the change was a tracklet decision that cannot affect the gallery.
+
+### 14.2 Refresh classification (`refresh_from_review_history`)
+
+Gallery content (static references, confirmed prototypes, quarantine, replay samples, NPZ) depends only on:
+schema-1 review rows; roster, references and job artifact hashes; source dependency hashes; target job, scope and
+policy. Schema-2 identity events affect only the decision collections.
+
+| Path | Condition | Work |
+|---|---|---|
+| `UNCHANGED` | Previous projection verifies; pointer and marker consistent; target, scope and policy equal; all inputs equal; dependencies verified | None written |
+| `DECISION_ONLY_REFRESH` | As above, but only `inputs.review` differs; the previous log is a byte prefix of the current one (sha256 of the prefix equals the checksummed previous `inputs.review`); no schema-1 row in the appended part | Gallery collections and NPZ reused; decisions re-projected from the whole log |
+| `FULL_REBUILD` | Anything else, with a reason: `NO_PREVIOUS_PROJECTION`, `PREVIOUS_PROJECTION_INVALID`, `GALLERY_BLOB_INVALID`, `REBUILD_MARKER_SET`, `SCOPE_OR_TARGET_CHANGED`, `POLICY_CHANGED`, `SOURCE_INPUTS_CHANGED:<keys>`, `SOURCE_DEPENDENCIES_CHANGED`, `MISSING_REFRESH_PROVENANCE`, `EVENT_LOG_PREFIX_MISMATCH`, `EVENT_LOG_UNREADABLE`, `ROSTER_DECISION_APPENDED`, `TARGET_JOB_NOT_VERIFIED` | Reference rebuild |
+
+Both writing paths publish through one `_publish`: compute the revision, re-verify sources (a concurrent append
+raises `StorageConflictError`, so nothing stale is published as current), then write NPZ → manifest → pointer
+→ marker atomically. A crash at any point leaves memory `STALE` or `NEEDS_REBUILD`, never `READY`.
+Malformed log lines raise in both paths; they are never skipped. `event_log_bytes` and `refresh` are new
+manifest fields outside the digest, and `event_log_bytes` is only trusted together with the checksummed
+`inputs.review`. Diagnostics (`refresh` in the summary and manifest) report the path, reason, events inspected,
+relationship changes, reuse flags, previous/new decision and memory revisions, and seconds.
+
+**Revision semantics.** The memory revision = digest(scope, job, inputs incl. review-log hash, dependencies,
+policy, gallery hash, semantic collections). Operational fields (`created_at`, `last_updated`, `statistics`,
+`refresh`, the operational `memory_events.jsonl`) are excluded. Restored effective decisions restore the
+`decision_state_revision` but not the memory revision (the event history differs).
+
+**D14 (found and fixed).** `MemoryPolicy` did not validate defaults, so a fresh policy serialised the window as
+`30` and a re-read one as `30.0`. The memory revision therefore depended on whether a previous manifest existed;
+recovery after a corrupt manifest produced a different revision for identical inputs. Fix:
+`validate_default=True`. Existing manifests still verify, because verification uses their stored policy as written.
+
+### 14.3 Controlled benchmark (temporary fixture: 40 tracklets, 6 roster-assigned, 3 prototypes, 1 static ref; 3 reps)
+
+| Scenario | Path | Median (range) s | Evidence loads | Prototype selections | Static-ref loads | `_state` / dependency verifications |
+|---|---|---|---|---|---|---|
+| A full rebuild | FULL_REBUILD | 0.337 (0.333–0.358) | 1 | 1 | 1 | 2 / 2 |
+| B after cannot-link | DECISION_ONLY_REFRESH | 0.238 (0.234–0.241) | 0 | 0 | 0 | 2 / 2 |
+| C after revoke | DECISION_ONLY_REFRESH | 0.243 (0.243–0.244) | 0 | 0 | 0 | 2 / 2 |
+| D no change | UNCHANGED | 0.110 (0.108–0.112) | 0 | 0 | 0 | 1 / 1 |
+| E after reassign | FULL_REBUILD (`ROSTER_DECISION_APPENDED`) | 0.520 (0.511–0.529) | 1 | 1 | 1 | 3 / 3 |
+
+The gallery hash was identical in every run. Final check: a decision-only refresh and a full rebuild of the same
+inputs gave the same memory revision, semantic projection and gallery hash. Source verification is kept on every
+path and dominates this small fixture, so the decision-only saving here is modest (about 29%). E includes the
+review write.
+
+### 14.4 Real-match regression (scratch copy of `match_5e40ba80`, no review events)
+
+- Existing (pre-2.3) memory loads `READY`. The classifier returns `UNCHANGED` (1.13–1.14 s × 3) and leaves every
+  `identity_memory/` file byte- and mtime-identical; a full rebuild (what every refresh did before) takes
+  7.04–7.37 s. Five consecutive full rebuilds gave one revision (D14).
+- Reconciliation with Task 2.3 code (`0da00f6`) and Task 2.4 code: identical run IDs and identical candidates,
+  exclusions and comparisons (wall-clock `created_at` ignored), 2,371 candidates in both modes. The decision-only
+  path was not exercised on real data: no events exist and none were fabricated.
+
+### 14.5 Remaining limitations
+
+- Concurrency: locks are in-process (`REVIEW_MEMORY_LOCK`). The source re-check before publishing prevents
+  publishing a stale projection after a concurrent append, but two API processes could still interleave writes;
+  cross-process locking is Phase 3 (R2).
+- Source verification (video hash, dependency hashes) runs on every path by design and bounds the speed-up.
+- **CAUSAL limitation (follow-up for Phase 7).** CAUSAL applies negative human decisions (player and tracklet
+  cannot-links) and hides positive labels. This is *review-constrained offline replay*, not strict
+  review-independent causal evaluation: a decision recorded later in wall-clock time can constrain an earlier
+  media-time query, and hiding labels does not remove every form of future information. Phase 7 must evaluate
+  a strict mode (no review-derived information) separately from review-constrained replay.

@@ -183,17 +183,9 @@ class IdentityEventLog:
     total_lines: int
 
 
-def read_identity_events(store: LocalStorageService, match_id: str) -> IdentityEventLog:
-    """Read ``reviews/audit_history.jsonl`` in append order without modifying it.
-
-    Rows with an unknown event type or unsupported schema major are skipped and reported (forward
-    compatibility); an incomplete trailing line from an interrupted append is reported, not fatal.
-    """
-    clean = store.validate_identifier(match_id, "match_id")
-    path = store.safe_resolve(Path("matches") / clean / "reviews" / "audit_history.jsonl")
-    if not path.is_file():
-        return IdentityEventLog(events=[], skipped=[], digest=hashlib.sha256(b"").hexdigest(), total_lines=0)
-    raw = path.read_bytes()
+def parse_identity_event_log(raw: bytes) -> IdentityEventLog:
+    """Parse identity-event-log bytes (append order). Unknown types, unsupported schema majors and an incomplete
+    trailing line are reported in ``skipped`` rather than silently dropped."""
     events: List[IdentityEvent] = []
     skipped: List[Dict[str, Any]] = []
     lines = raw.split(b"\n")
@@ -212,6 +204,15 @@ def read_identity_events(store: LocalStorageService, match_id: str) -> IdentityE
                 "error": f"{type(exc).__name__}: {exc}"[:300],
             })
     return IdentityEventLog(events=events, skipped=skipped, digest=hashlib.sha256(raw).hexdigest(), total_lines=total)
+
+
+def read_identity_events(store: LocalStorageService, match_id: str) -> IdentityEventLog:
+    """Read ``reviews/audit_history.jsonl`` in append order without modifying it (see parse_identity_event_log)."""
+    clean = store.validate_identifier(match_id, "match_id")
+    path = store.safe_resolve(Path("matches") / clean / "reviews" / "audit_history.jsonl")
+    if not path.is_file():
+        return IdentityEventLog(events=[], skipped=[], digest=hashlib.sha256(b"").hexdigest(), total_lines=0)
+    return parse_identity_event_log(path.read_bytes())
 
 
 # ---------------------------------------------------------------------------

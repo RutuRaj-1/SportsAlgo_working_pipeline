@@ -6,10 +6,15 @@ import math
 from collections import OrderedDict
 from typing import Dict, List, Literal, Optional, Sequence, Tuple
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class MemoryPolicy(BaseModel):
+    # Validate defaults so the float window always serialises as 30.0. Without this a fresh policy dumped 30 while a
+    # policy re-read from a manifest dumped 30.0, making the memory revision depend on whether a previous manifest
+    # existed (D14, found by the Task 2.4 equivalence tests).
+    model_config = ConfigDict(validate_default=True)
+
     identity_memory_short_window_seconds: float = Field(30, gt=0, le=600, allow_inf_nan=False)
     max_short_entries: int = Field(256, ge=1, le=5000)
     short_term_max_bytes: int = Field(1_048_576, ge=256, le=16_777_216)

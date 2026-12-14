@@ -20,8 +20,8 @@ from src.storage.local_store import _utc_now
 from .evidence_access import output_directory
 from .evidence_contracts import EVIDENCE_MANIFEST
 from .evidence_provenance import artifact_hash
-from .human_review import PLAYER_ASSIGNING_ACTIONS, REVIEW_MEMORY_LOCK, list_review_audit_history
-from .identity_events import TRACKLET_PAIR_CONSTRAINT, project_tracklet_relations, read_identity_events
+from .human_review import PLAYER_ASSIGNING_ACTIONS, REVIEW_MEMORY_LOCK
+from .identity_events import TRACKLET_PAIR_CONSTRAINT, parse_identity_event_log, project_tracklet_relations
 from .memory_sources import (
     REFERENCE_INDEX, confined_artifact, evidence_jobs, feature_space, load_static_references, load_tracklet_evidence,
 )
@@ -205,12 +205,23 @@ class PlayerIdentityMemory:
             os.fsync(stream.fileno())
 
     def rebuild_from_review_history(self, job_id=None, *, policy=None):
+        """Full rebuild: the authoritative reference and recovery path (recomputes the whole gallery)."""
         with REVIEW_MEMORY_LOCK:
-            return self._rebuild(job_id, policy)
+            return self._rebuild(job_id, policy, reason="EXPLICIT_FULL_REBUILD")
 
-    def _rebuild(self, job_id, policy):
-        start = perf_counter()
-        players, assets, inputs = self._state()
+    def refresh_from_review_history(self, job_id=None, *, policy=None):
+        """Refresh memory, reusing the appearance gallery when the change provably cannot affect it (Task 2.4).
+
+        Paths: ``UNCHANGED`` (current and valid, nothing written), ``DECISION_ONLY_REFRESH`` (only schema-2 identity
+        events were appended to a verified prefix of the review log; gallery reused, decisions re-projected from
+        the whole log), or ``FULL_REBUILD`` (anything else, with the reason). Both writing paths publish through
+        ``_publish`` so identical inputs give the identical memory revision (T-2.6).
+        """
+        with REVIEW_MEMORY_LOCK:
+            return self._refresh(job_id, policy)
+
+    # -- shared building blocks ----------------------------------------------------------------------------
+    def _resolve_target(self, job_id, inputs):
         jobs = evidence_jobs(self.store, self.match_id)
         if job_id is not None:
             self.store.get_job(job_id, match_id=self.match_id)
@@ -219,40 +230,219 @@ class PlayerIdentityMemory:
         target = next((candidate for candidate in reversed(candidates)
                        if candidate[0] == job_id or (job_id is None and candidate[3])), None)
         if target is None or target[3] is None or inputs["video"] != target[2].sources.source_video_sha256:
-            if target is not None:
-                self._append_events([{"type": "INCOMPATIBLE_OR_STALE_SOURCE", "job_id": target[0]}], None)
-            return {"initialized": False, "memory_health": "UNVERIFIED_FEATURE_SPACE" if target else "UNINITIALIZED"}
+            return {"candidates": candidates, "target": target, "valid": False}
         jid, _, _, space = target
         scope = _digest({"match_id": self.match_id, "video": inputs["video"], "feature_space": space})
-        directory = self._directory(scope)
-        try:
-            previous = self._load_manifest(directory)
-        except (OSError, ValueError, KeyError, StorageConflictError):
-            previous = None
-        if policy is None:
-            settings = dict(previous["policy"]) if previous else {}
-            configured = self.store.get_job(jid, match_id=self.match_id)["configuration_snapshot"] or {}
-            window = configured.get("identity_memory_short_window_seconds")
-            if window is not None:
-                settings["identity_memory_short_window_seconds"] = window
-            policy = MemoryPolicy.model_validate(settings)
         compatible = [candidate for candidate in candidates if candidate[3] == space
                       and candidate[2].sources.source_video_sha256 == inputs["video"]]
-        active_jobs = {job[0] for job in compatible}
-        history = list_review_audit_history(self.match_id, store=self.store, append_order=True)
+        return {"candidates": candidates, "target": target, "valid": True, "jid": jid, "space": space,
+                "scope": scope, "directory": self._directory(scope), "compatible": compatible,
+                "active_jobs": {job[0] for job in compatible}}
+
+    def _effective_policy(self, previous, jid, policy):
+        if policy is not None:
+            return policy
+        settings = dict(previous["policy"]) if previous else {}
+        configured = self.store.get_job(jid, match_id=self.match_id)["configuration_snapshot"] or {}
+        window = configured.get("identity_memory_short_window_seconds")
+        if window is not None:
+            settings["identity_memory_short_window_seconds"] = window
+        return MemoryPolicy.model_validate(settings)
+
+    def _read_review_log(self, inputs):
+        """Review-log bytes whose SHA-256 equals ``inputs['review']``; raises if the log changed meanwhile."""
+        audit = self.store.safe_resolve(self.relative.parent / "reviews" / "audit_history.jsonl")
+        raw = audit.read_bytes() if audit.is_file() else b""
+        expected = inputs["review"]
+        if (expected is None and raw) or (expected is not None and hashlib.sha256(raw).hexdigest() != expected):
+            raise StorageConflictError("Review history changed while identity memory was being refreshed.")
+        return raw
+
+    @staticmethod
+    def _parse_history(raw):
+        """Same parsing as list_review_audit_history(append_order=True): malformed lines raise, never skipped."""
+        return [json.loads(line) for line in raw.decode("utf-8").splitlines() if line.strip()]
+
+    @staticmethod
+    def _legacy_rows(history):
+        return [row for row in history if str(row.get("schema_version", "1.0.0")).split(".")[0] == "1"]
+
+    def _project_decisions(self, candidates, raw, history):
         # Schema-1 review rows keep the original projection unchanged; schema-2 identity events are projected
         # separately (Task 2.3) and can never enter the roster-backed gallery path.
-        legacy_history = [row for row in history if str(row.get("schema_version", "1.0.0")).split(".")[0] == "1"]
-        confirmed, cannot_link, events = _decision_projection(legacy_history)
+        confirmed, cannot_link, events = _decision_projection(self._legacy_rows(history))
         known_tracklets = {(job, track.tracklet_id): track.source_track_id
                            for job, _, evidence, _ in candidates for track in evidence.tracklets}
-        event_log = read_identity_events(self.store, self.match_id)
+        event_log = parse_identity_event_log(raw)
         relations = project_tracklet_relations(
             event_log.events, self.match_id,
             resolve=lambda ref: known_tracklets.get((ref.job_id, ref.tracklet_id)) == ref.source_track_id,
         )
-        cannot_link = cannot_link + relations.cannot_links
-        relation_issues = relations.issues + [dict(item) for item in event_log.skipped]
+        decision_collections = {
+            "cannot_link": cannot_link + relations.cannot_links,
+            "tracklet_links": relations.links, "decision_conflicts": relations.conflicts,
+            "decision_projection_issues": relations.issues + [dict(item) for item in event_log.skipped],
+        }
+        return confirmed, events, decision_collections, event_log
+
+    def _publish(self, ctx, *, inputs, dependencies, policy, blob, blob_hash, collections, history, previous,
+                 events, statistics, short_term, log_bytes, refresh):
+        """Compute the revision, re-verify sources, and publish blob -> manifest -> pointer -> marker atomically."""
+        scope, jid, directory = ctx["scope"], ctx["jid"], ctx["directory"]
+        revision = _digest([scope, jid, inputs, dependencies, policy.model_dump(), blob_hash, collections])
+        if self._state()[2] != inputs or not self._dependencies_current(dependencies):
+            raise StorageConflictError("Identity memory sources changed during rebuild.")
+        blob_path = directory / f"{blob_hash}.npz"
+        if artifact_hash(blob_path) != blob_hash:
+            if blob is None:
+                raise StorageConflictError("Reusable identity gallery blob is missing or corrupt.")
+            atomic_write(blob_path, blob)
+        events.append({"type": "REBUILT" if refresh["gallery_rebuilt"] else "DECISIONS_REFRESHED",
+                       "job_id": jid, "memory_revision": revision})
+        self._append_events(events, revision)
+        refresh = {**refresh, "new_memory_revision": revision, "refresh_seconds": perf_counter() - refresh["_start"]}
+        refresh.pop("_start", None)
+        manifest = {
+            "schema_version": "1.0.0", "match_id": self.match_id, "source_video_sha256": inputs["video"],
+            "memory_scope_id": scope, "memory_revision": revision, "feature_space": ctx["space"],
+            "policy": policy.model_dump(),
+            "last_review_id": (history[-1].get("review_id") or history[-1].get("event_id")) if history else None,
+            "active_job_id": jid,
+            "compatible_job_ids": sorted(ctx["active_jobs"]),
+            "created_at": previous["created_at"] if previous else _utc_now(), "last_updated": _utc_now(),
+            "inputs": inputs, "dependencies": dependencies, "gallery_sha256": blob_hash,
+            "statistics": statistics, "short_term": short_term, **collections,
+            # Outside the revision digest (operational / provenance). event_log_bytes is only trusted together
+            # with the checksummed inputs["review"], which must equal sha256 of that log prefix.
+            "event_log_bytes": log_bytes,
+        }
+        manifest["decision_state_revision"] = decision_state_revision(manifest)
+        refresh["new_decision_state_revision"] = manifest["decision_state_revision"]
+        manifest["refresh"] = refresh
+        atomic_write(directory / "manifest.json", json_bytes(manifest))
+        atomic_write(self.active, json_bytes({"memory_scope_id": scope, "memory_revision": revision}))
+        atomic_write(self.root / "rebuild_needed.json", json_bytes({"revision": revision}))
+        return {**self._summary(manifest, "READY"), "refresh": refresh}
+
+    @staticmethod
+    def _relation_set(collections):
+        rows = [*(r for r in collections.get("cannot_link", []) if r.get("constraint_type")),
+                *collections.get("tracklet_links", []), *collections.get("decision_conflicts", [])]
+        return {json_bytes([r.get("relation"), r["job_id"], r["tracklet_id"], r["other_tracklet_id"]]) for r in rows}
+
+    def _refresh_info(self, path, reason, start, previous, event_count, **extra):
+        return {"refresh_path": path, "reason": reason, "_start": start, "events_inspected": event_count,
+                "previous_memory_revision": previous["memory_revision"] if previous else None,
+                "previous_decision_state_revision": decision_state_revision(previous) if previous else None,
+                **extra}
+
+    # -- refresh classifier --------------------------------------------------------------------------------
+    def _refresh(self, job_id, policy):
+        start = perf_counter()
+        players, assets, inputs = self._state()
+        ctx = self._resolve_target(job_id, inputs)
+        if not ctx["valid"]:
+            return self._rebuild(job_id, policy, reason="TARGET_JOB_NOT_VERIFIED", start=start)
+        previous, invalid = None, None
+        try:
+            pointer = _read(confined_artifact(self.root, "active.json")) if self.active.is_file() else None
+            if pointer is None:
+                invalid = "NO_PREVIOUS_PROJECTION"
+            elif pointer.get("memory_scope_id") != ctx["scope"]:
+                invalid = "SCOPE_OR_TARGET_CHANGED"
+            else:
+                previous = self._load_manifest(ctx["directory"])
+                if previous is None or pointer.get("memory_revision") != previous["memory_revision"]:
+                    invalid, previous = "PREVIOUS_PROJECTION_INVALID", None
+                elif artifact_hash(confined_artifact(ctx["directory"], previous["gallery_sha256"] + ".npz")) \
+                        != previous["gallery_sha256"]:
+                    invalid, previous = "GALLERY_BLOB_INVALID", None
+        except (OSError, KeyError, ValueError, StorageConflictError):
+            invalid, previous = "PREVIOUS_PROJECTION_INVALID", None
+        if previous is None:
+            return self._rebuild(job_id, policy, reason=invalid, start=start)
+        marker = self.root / "rebuild_needed.json"
+        try:
+            marker_ok = (not marker.is_file()) or _read(marker).get("revision") == previous["memory_revision"]
+        except (OSError, ValueError):
+            marker_ok = False
+        if not marker_ok:
+            return self._rebuild(job_id, policy, reason="REBUILD_MARKER_SET", start=start)
+        if previous["active_job_id"] != ctx["jid"] or sorted(ctx["active_jobs"]) != previous["compatible_job_ids"]:
+            return self._rebuild(job_id, policy, reason="SCOPE_OR_TARGET_CHANGED", start=start)
+        effective_policy = self._effective_policy(previous, ctx["jid"], policy)
+        if effective_policy.model_dump() != previous["policy"]:
+            return self._rebuild(job_id, policy, reason="POLICY_CHANGED", start=start)
+        changed = sorted(key for key in inputs if previous["inputs"].get(key) != inputs[key])
+        if [key for key in changed if key != "review"]:
+            return self._rebuild(job_id, policy, reason="SOURCE_INPUTS_CHANGED:" + ",".join(changed), start=start)
+        if not self._dependencies_current(previous["dependencies"]):
+            return self._rebuild(job_id, policy, reason="SOURCE_DEPENDENCIES_CHANGED", start=start)
+        if not changed:
+            summary = self._summary(previous, "READY")
+            info = self._refresh_info("UNCHANGED", "INPUTS_CURRENT", start, previous, None,
+                                      gallery_rebuilt=False, confirmed_prototypes_reused=True,
+                                      static_references_reused=True, relationship_changes=0,
+                                      new_memory_revision=previous["memory_revision"],
+                                      new_decision_state_revision=decision_state_revision(previous))
+            info["refresh_seconds"] = perf_counter() - info.pop("_start")
+            return {**summary, "refresh": info}
+
+        # Only the review log changed: prove it is append-only and that no schema-1 (roster) row was appended.
+        prefix_len = previous.get("event_log_bytes")
+        if not isinstance(prefix_len, int) or prefix_len < 0:
+            return self._rebuild(job_id, policy, reason="MISSING_REFRESH_PROVENANCE", start=start)
+        raw = self._read_review_log(inputs)
+        prefix = raw[:prefix_len]
+        previous_review = previous["inputs"]["review"]
+        prefix_ok = hashlib.sha256(prefix).hexdigest() == previous_review or (prefix_len == 0 and previous_review is None)
+        if len(raw) < prefix_len or not prefix_ok:
+            return self._rebuild(job_id, policy, reason="EVENT_LOG_PREFIX_MISMATCH", start=start)
+        try:
+            history = self._parse_history(raw)
+            prefix_history = self._parse_history(prefix)
+        except (ValueError, UnicodeDecodeError):
+            return self._rebuild(job_id, policy, reason="EVENT_LOG_UNREADABLE", start=start)
+        if self._legacy_rows(history) != self._legacy_rows(prefix_history):
+            return self._rebuild(job_id, policy, reason="ROSTER_DECISION_APPENDED", start=start)
+
+        _, events, decision_collections, event_log = self._project_decisions(ctx["candidates"], raw, history)
+        collections = {key: previous[key] for key in ("static_references", "confirmed_prototypes", "quarantine",
+                                                      "replay_samples")}
+        collections.update(decision_collections)
+        for key, kind in (("cannot_link", "CANNOT_LINK"), ("tracklet_links", "TRACKLET_LINK"),
+                          ("decision_conflicts", "DECISION_CONFLICT")):
+            events.extend(self._event(kind, item) for item in collections[key])
+        info = self._refresh_info(
+            "DECISION_ONLY_REFRESH", "IDENTITY_EVENTS_APPENDED", start, previous,
+            len(event_log.events) + len(event_log.skipped),
+            gallery_rebuilt=False, confirmed_prototypes_reused=True, static_references_reused=True,
+            relationship_changes=len(self._relation_set(previous) ^ self._relation_set(collections)),
+        )
+        return self._publish(ctx, inputs=inputs, dependencies=previous["dependencies"], policy=effective_policy,
+                             blob=None, blob_hash=previous["gallery_sha256"], collections=collections,
+                             history=history, previous=previous, events=events, statistics=previous["statistics"],
+                             short_term=previous["short_term"], log_bytes=len(raw), refresh=info)
+
+    # -- full rebuild (reference) --------------------------------------------------------------------------
+    def _rebuild(self, job_id, policy, *, reason="EXPLICIT_FULL_REBUILD", start=None):
+        start = perf_counter() if start is None else start
+        players, assets, inputs = self._state()
+        ctx = self._resolve_target(job_id, inputs)
+        if not ctx["valid"]:
+            target = ctx["target"]
+            if target is not None:
+                self._append_events([{"type": "INCOMPATIBLE_OR_STALE_SOURCE", "job_id": target[0]}], None)
+            return {"initialized": False, "memory_health": "UNVERIFIED_FEATURE_SPACE" if target else "UNINITIALIZED"}
+        jid, candidates, compatible, active_jobs = ctx["jid"], ctx["candidates"], ctx["compatible"], ctx["active_jobs"]
+        try:
+            previous = self._load_manifest(ctx["directory"])
+        except (OSError, ValueError, KeyError, StorageConflictError):
+            previous = None
+        policy = self._effective_policy(previous, jid, policy)
+        raw = self._read_review_log(inputs)
+        history = self._parse_history(raw)
+        confirmed, events, decision_collections, event_log = self._project_decisions(candidates, raw, history)
         if previous and (
             any(previous["inputs"].get(key) != inputs[key] for key in ("roster", "references", "jobs"))
             or not self._dependencies_current(previous["dependencies"])
@@ -295,7 +485,7 @@ class PlayerIdentityMemory:
                                        "reason": track.evidence_status if not track.samples else "NO_VALID_SOURCE_SAMPLE",
                                        "evidence_rejections": track.rejected_observation_counts})
             for record, feature in load_static_references(
-                self.store, output, self.match_id, other, players, assets, space, dependencies,
+                self.store, output, self.match_id, other, players, assets, ctx["space"], dependencies,
             ):
                 references[record["asset_id"]] = (record, feature)
         for other, _, evidence, _ in candidates:
@@ -312,10 +502,7 @@ class PlayerIdentityMemory:
         collections = {
             "static_references": [pair[0] for pair in references.values()],
             "confirmed_prototypes": [pair[0] for pair in confirmed_gallery],
-            "quarantine": quarantine, "cannot_link": cannot_link,
-            "replay_samples": samples,
-            "tracklet_links": relations.links, "decision_conflicts": relations.conflicts,
-            "decision_projection_issues": relation_issues,
+            "quarantine": quarantine, "replay_samples": samples, **decision_collections,
         }
         for key, kind in (("static_references", "REFERENCE_IMPORTED"), ("confirmed_prototypes", "PROTOTYPE_ADMITTED"),
                           ("quarantine", "QUARANTINED"), ("cannot_link", "CANNOT_LINK"),
@@ -329,14 +516,6 @@ class PlayerIdentityMemory:
         blob = npz.getvalue()
         blob_hash = hashlib.sha256(blob).hexdigest()
         dependencies = {path.relative_to(self.store.root).as_posix(): digest for path, digest in dependencies.items()}
-        revision = _digest([scope, jid, inputs, dependencies, policy.model_dump(), blob_hash, collections])
-        if self._state()[2] != inputs or not self._dependencies_current(dependencies):
-            raise StorageConflictError("Identity memory sources changed during rebuild.")
-        blob_path = directory / f"{blob_hash}.npz"
-        if artifact_hash(blob_path) != blob_hash:
-            atomic_write(blob_path, blob)
-        events.append({"type": "REBUILT", "job_id": jid, "memory_revision": revision})
-        self._append_events(events, revision)
         statistics = {
             **cache.get_memory_statistics(), "stored_feature_count": len(arrays),
             "short_term_feature_reference_count": cache.get_memory_statistics()["stored_feature_count"],
@@ -344,21 +523,16 @@ class PlayerIdentityMemory:
             "persistent_gallery_bytes": len(blob), "quarantine_bytes": len(json_bytes(quarantine)),
             "rebuild_seconds": perf_counter() - start,
         }
-        manifest = {
-            "schema_version": "1.0.0", "match_id": self.match_id, "source_video_sha256": inputs["video"],
-            "memory_scope_id": scope, "memory_revision": revision, "feature_space": space, "policy": policy.model_dump(),
-            "last_review_id": (history[-1].get("review_id") or history[-1].get("event_id")) if history else None,
-            "active_job_id": jid,
-            "compatible_job_ids": sorted(active_jobs),
-            "created_at": previous["created_at"] if previous else _utc_now(), "last_updated": _utc_now(),
-            "inputs": inputs, "dependencies": dependencies, "gallery_sha256": blob_hash,
-            "statistics": statistics, "short_term": cache.snapshot_state(), **collections,
-        }
-        manifest["decision_state_revision"] = decision_state_revision(manifest)
-        atomic_write(directory / "manifest.json", json_bytes(manifest))
-        atomic_write(self.active, json_bytes({"memory_scope_id": scope, "memory_revision": revision}))
-        atomic_write(self.root / "rebuild_needed.json", json_bytes({"revision": revision}))
-        return self._summary(manifest, "READY")
+        info = self._refresh_info(
+            "FULL_REBUILD", reason, start, previous, len(event_log.events) + len(event_log.skipped),
+            gallery_rebuilt=True, confirmed_prototypes_reused=False, static_references_reused=False,
+            relationship_changes=len((self._relation_set(previous) if previous else set())
+                                     ^ self._relation_set(collections)),
+        )
+        return self._publish(ctx, inputs=inputs, dependencies=dependencies, policy=policy, blob=blob,
+                             blob_hash=blob_hash, collections=collections, history=history, previous=previous,
+                             events=events, statistics=statistics, short_term=cache.snapshot_state(),
+                             log_bytes=len(raw), refresh=info)
 
     @staticmethod
     def _event(kind, item):
@@ -523,7 +697,7 @@ def refresh_player_memory(store, match_id, job_id, *, review_id=None):
     started = perf_counter()
     try:
         memory = PlayerIdentityMemory(match_id, store=store)
-        summary = memory.rebuild_from_review_history(job_id)
+        summary = memory.refresh_from_review_history(job_id)
         summary["update_seconds"] = perf_counter() - started
         return summary
     except Exception:
