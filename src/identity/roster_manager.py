@@ -204,9 +204,53 @@ class RosterManager:
         return self._sync_manifest_and_knowledge(match_id)
 
     def get_roster(self, match_id: str, *, auto_init_teams: bool = True) -> RosterManifest:
+        """Authorised roster entry point: may initialise default teams and re-sync roster.json/knowledge.
+
+        Identity read paths must use :meth:`read_roster`, which never writes.
+        """
         if auto_init_teams:
             return self.ensure_default_teams(match_id)
         return self._sync_manifest_and_knowledge(match_id)
+
+    def read_roster(self, match_id: str) -> RosterManifest:
+        """Side-effect-free roster view for read paths.
+
+        Never creates directories, team records, roster.json or operator knowledge, and never marks
+        preprocessing stale. When no team records exist yet, the default Team A / Team B records that
+        :meth:`ensure_default_teams` would create are returned in memory only (same deterministic IDs).
+        """
+        match = self.store.get_match(match_id)
+        clean = self.store.validate_identifier(match_id, "match_id")
+        r_dir = self.store.safe_resolve(Path("matches") / clean / "roster")
+
+        def _records(sub: str, cls: type[BaseModel]) -> List[Any]:
+            root = r_dir / sub
+            if not root.is_dir():
+                return []
+            return [
+                self._read_model(path, cls)
+                for path in sorted(root.glob("*.json"))
+                if path.resolve().is_relative_to(root.resolve())
+            ]
+
+        teams: List[TeamRecord] = _records("teams", TeamRecord)
+        players: List[PlayerRecord] = _records("players", PlayerRecord)
+        if not teams:
+            created = match.created_at
+            teams = [
+                TeamRecord(team_id=f"team_a_{_slug(match.team_a)}", match_id=match_id, team_name=match.team_a,
+                           side="team_a", created_at=created, updated_at=created),
+                TeamRecord(team_id=f"team_b_{_slug(match.team_b)}", match_id=match_id, team_name=match.team_b,
+                           side="team_b", created_at=created, updated_at=created),
+            ]
+        updated_at = max([r.updated_at for r in (*teams, *players)] or [_utc_now()])
+        return RosterManifest(
+            match_id=match_id,
+            updated_at=updated_at,
+            teams=teams,
+            players=players,
+            jersey_conflicts=self._compute_jersey_conflicts(teams, players),
+        )
 
     def list_teams(self, match_id: str) -> List[TeamRecord]:
         return self.get_roster(match_id).teams

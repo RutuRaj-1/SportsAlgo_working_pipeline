@@ -1,0 +1,67 @@
+# CLAUDE.md — SportsAlgo football_vision_worktree
+
+Permanent instructions for agents working in this repository. Keep this file short; detail lives in the
+`SPORTSALGO_CANONICAL_ID_*.md` documents.
+
+## Repository facts
+
+- Working branch for identity work: `semiautomated-workflow` (main branch: `main`). Do not create branches,
+  reset, clean, rebase or force-push unless the user asks.
+- Python 3.11 venv: `.venv_sportsalgo/` (the `python` on PATH in Git Bash resolves to it).
+- Backend: FastAPI in `src/api_router.py` + `src/server.py`. CV pipeline: `src/exp_det_track/` stages 1–9,
+  launched as a subprocess by `src/pipeline/cv_runner.py` → `src/pipeline/worker_entry.py`.
+- Production identity layer: the `src/identity/` package. `src/identity.py` is a legacy face-embedding module
+  that is shadowed by the package and unreachable; do not extend it.
+- Research identity code lives in `src/exp_det_track/` (`identity_reconciliation.py`, `candidate_generator.py`,
+  `multi_cue_fusion.py`, `postprocess/identity_memory.py`, `evaluation/`, `annotation/`). Production imports a
+  few helpers from it (masked cosine, exemplar peer scores, `MatchCalibrator`). Reuse these; do not fork them.
+- Storage: local filesystem via `src/storage/local_store.py`, root `data/sportsalgo_local/` (override with
+  `SPORTSALGO_DATA_ROOT`). Locks are in-process `threading` locks only.
+- Frontend: `frontend/` (React 19, TypeScript, Vite). Identity UI lives in
+  `frontend/src/components/identity/`, `frontend/src/pages/HumanReviewPage.tsx` and `AnalysisWorkspacePage.tsx`.
+
+## Commands
+
+- Python tests: `python -m pytest tests -q -p no:cacheprovider --ignore=tests/validation` (~2.5 min).
+  The Phase 1 suites are `tests/test_canonical_identity_contracts.py` and `tests/test_canonical_state_handling.py`.
+- Frontend tests: `cd frontend && npm test`. Type-check: `cd frontend && npx tsc -b --noEmit`.
+- Tests use temporary storage roots. Never point a test or probe at `data/sportsalgo_local/`; copy a match to a
+  scratch root and set `SPORTSALGO_DATA_ROOT` instead.
+
+## Identity invariants (non-negotiable)
+
+1. Three identifier levels stay separate: detection `(job_id, frame_id, det_idx)`, tracklet
+   (`track_XXXX` + integer `source_track_id`, job-scoped), canonical player identity. A match-scoped canonical
+   identity is distinct from a verified roster identity that can persist across matches.
+2. Never rewrite, renumber or delete Stage 1–9 Parquet track IDs to reduce counts. Identity association is a
+   separate, traceable layer stored outside the stage artifacts. Fewer tracklets is not a quality metric.
+3. Only a human review event may make an association authoritative. Never auto-confirm from cosine
+   similarity. `MatchCalibrator` is `NOT_CALIBRATED`; similarity is not a probability.
+4. Review history (`matches/<id>/reviews/audit_history.jsonl`) is append-only. Projections (decisions.json,
+   identity memory, canonical views) must be rebuildable from it.
+5. Synthetic (backfilled/interpolated) rows never enter the trusted gallery. Rolling-cache expiry never
+   deletes confirmed long-term identity records.
+6. All-zero Swin6 visibility masks are reported as `ALL_ZERO_UNAVAILABLE` with the unmasked fallback flagged;
+   never hide this.
+7. Unknown, ambiguous and cannot-link states are first-class outcomes; do not collapse them into a guess.
+8. Ground-truth annotation must stay blind to predictions; evaluation reads only FROZEN datasets.
+9. Canonical identity IDs are event-allocated and immutable: `canonical_identity_id` =
+   `allocate_canonical_identity_id(match_id, allocating_event_id)`, and `display_player_number` is
+   allocated in event-log order and never reused (`src/identity/identity_events.CanonicalIdentityLedger`).
+   Never derive either from the member set; adding tracklets or binding a roster player changes neither.
+   Merge keeps the earliest-allocated identity; split keeps the source identity.
+10. Read paths must be side-effect free. Use `RosterManager.read_roster()` in any GET or projection code;
+    `get_roster()` rewrites `roster.json` and operator knowledge (which marks preprocessing stale) and is only
+    for authorised roster writes and identity generation.
+
+## Working rules
+
+- Preserve uncommitted user changes (currently `README.md`, `DEPLOYMENT.md`). Stage files explicitly by path;
+  never `git add .` or `git add -A`.
+- Do not change model checkpoints, the detection/tracking pipeline behaviour, or existing API response
+  shapes without an explicit task. Add fields; do not rename or remove them.
+- Do not add infrastructure (databases, queues, services) without a documented requirement the filesystem
+  store cannot meet.
+- Report test results only from commands actually run. Mark unmeasured accuracy as `NOT_MEASURED`.
+- Before identity work, read `SPORTSALGO_CANONICAL_ID_STATUS.md` (current state) and
+  `SPORTSALGO_CANONICAL_ID_IMPLEMENTATION_PLAN.md` (next task). Update STATUS when a phase task lands.

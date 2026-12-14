@@ -867,7 +867,7 @@ class GroundTruthAnnotationService:
             else:
                 key = self._allocate_next_identity_key(identities)
 
-            roster = RosterManager(self.store).get_roster(self.match_id)
+            roster = RosterManager(self.store).read_roster(self.match_id)
             teams_by_id = {t.team_id: t for t in roster.teams}
             players_by_id = {p.player_id: p for p in roster.players}
 
@@ -1169,7 +1169,7 @@ class GroundTruthAnnotationService:
             if clean_roster_pid is None and clean_gt_key:
                 clean_roster_pid = identities_by_key[clean_gt_key].get("roster_player_id")
             if clean_roster_pid:
-                roster = RosterManager(self.store).get_roster(self.match_id)
+                roster = RosterManager(self.store).read_roster(self.match_id)
                 if not any(p.player_id == clean_roster_pid for p in roster.players):
                     raise StorageNotFoundError(
                         f"Roster player '{clean_roster_pid}' does not exist in match '{self.match_id}' roster."

@@ -1,11 +1,22 @@
-"""Formal Prompt 02 Identity Data Contracts bridging Detection, Tracklet, Lineage, and Canonical Player IDs."""
+"""Formal Prompt 02 Identity Data Contracts bridging Detection, Tracklet, Lineage, and Canonical Player IDs.
+
+Phase 1 adds the match-scoped canonical identity contracts (CanonicalIdentityState, CanonicalIdentity,
+TrackletIdentityResolution). A canonical identity is a persistent, event-allocated identity for one
+real-world person within a match. It is independent of its optional roster binding: canonical_identity_id
+and display_player_number never change when members are added, removed or a roster player is bound.
+Allocation semantics live in src/identity/identity_events.py (CanonicalIdentityLedger).
+"""
 
 from __future__ import annotations
 
+import hashlib
+from enum import Enum
 from typing import Any, Dict, List, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 IDENTITY_CONTRACT_SCHEMA_VERSION = "1.0.0"
+CANONICAL_IDENTITY_SCHEMA_VERSION = "1.0.0"
+CANONICAL_IDENTITY_ID_PREFIX = "cid_"
 
 
 class DetectionRef(BaseModel):
@@ -131,3 +142,101 @@ def build_tracklet_contract(
         decision_id=decision_id,
         reviewed_at=reviewed_at,
     )
+
+
+# ---------------------------------------------------------------------------
+# Phase 1: match-scoped canonical identity contracts
+# ---------------------------------------------------------------------------
+class CanonicalIdentityState(str, Enum):
+    """State of a tracklet's identity resolution or of a persistent canonical identity.
+
+    UNKNOWN      No human evidence links the tracklet to any identity. Only valid for a
+                 TrackletIdentityResolution; persistent CanonicalIdentity records are never UNKNOWN.
+    PROVISIONAL  Human-linked membership (same real-world person) without a roster binding.
+    VERIFIED     Human-bound to an active roster player.
+    AMBIGUOUS    Membership violates a cannot-link or temporal-overlap constraint; needs human review.
+    """
+
+    UNKNOWN = "UNKNOWN"
+    PROVISIONAL = "PROVISIONAL"
+    VERIFIED = "VERIFIED"
+    AMBIGUOUS = "AMBIGUOUS"
+
+
+def allocate_canonical_identity_id(match_id: str, allocated_by_event_id: str) -> str:
+    """Immutable canonical identity ID derived from the event that allocated the identity.
+
+    Never derived from the member set, so adding or removing tracklets cannot change it. Event IDs are
+    unique and immutable in the append-only identity event log, so a rebuild reproduces the same ID.
+    """
+    if not match_id or not allocated_by_event_id:
+        raise ValueError("match_id and allocated_by_event_id are required to allocate a canonical identity ID.")
+    digest = hashlib.sha256(f"canonical_identity:v1:{match_id}:{allocated_by_event_id}".encode("utf-8")).hexdigest()
+    return CANONICAL_IDENTITY_ID_PREFIX + digest[:24]
+
+
+class CanonicalIdentity(BaseModel):
+    """Persistent match-scoped canonical identity (one real-world person). Never written into Stage 1–9."""
+
+    schema_version: str = CANONICAL_IDENTITY_SCHEMA_VERSION
+    canonical_identity_id: str
+    match_id: str
+    display_player_number: int = Field(..., ge=1)
+    state: CanonicalIdentityState
+    roster_player_id: Optional[str] = None
+    members: List[TrackletRef] = Field(default_factory=list)
+    allocated_by_event_id: str
+    supporting_event_ids: List[str] = Field(default_factory=list)
+    conflicts: List[Dict[str, Any]] = Field(default_factory=list)
+    superseded_by_canonical_identity_id: Optional[str] = None
+    superseded_by_event_id: Optional[str] = None
+    projection_revision: str
+
+    @model_validator(mode="after")
+    def _validate_identity(self) -> "CanonicalIdentity":
+        if self.canonical_identity_id != allocate_canonical_identity_id(self.match_id, self.allocated_by_event_id):
+            raise ValueError("canonical_identity_id must be allocated from (match_id, allocated_by_event_id).")
+        if self.state == CanonicalIdentityState.UNKNOWN:
+            raise ValueError("Persistent canonical identities cannot be UNKNOWN; use TrackletIdentityResolution.")
+        if self.state == CanonicalIdentityState.VERIFIED and not self.roster_player_id:
+            raise ValueError("VERIFIED canonical identities require a roster_player_id.")
+        if self.state == CanonicalIdentityState.PROVISIONAL and self.roster_player_id:
+            raise ValueError("A roster binding makes an identity VERIFIED, not PROVISIONAL.")
+        if self.state == CanonicalIdentityState.AMBIGUOUS and not self.conflicts:
+            raise ValueError("AMBIGUOUS canonical identities must explain their conflicts.")
+        keys = [(m.job_id, m.tracklet_id) for m in self.members]
+        if len(keys) != len(set(keys)):
+            raise ValueError("Canonical identity members must be unique (job_id, tracklet_id) pairs.")
+        if (self.superseded_by_canonical_identity_id is None) != (self.superseded_by_event_id is None):
+            raise ValueError("superseded_by_canonical_identity_id and superseded_by_event_id go together.")
+        if self.superseded_by_canonical_identity_id is None and not self.members:
+            raise ValueError("An active canonical identity must have at least one member tracklet.")
+        if self.superseded_by_canonical_identity_id == self.canonical_identity_id:
+            raise ValueError("A canonical identity cannot supersede itself.")
+        return self
+
+
+class TrackletIdentityResolution(BaseModel):
+    """How one job-scoped tracklet resolves to a canonical identity (or UNKNOWN when none)."""
+
+    schema_version: str = CANONICAL_IDENTITY_SCHEMA_VERSION
+    match_id: str
+    tracklet: TrackletRef
+    state: CanonicalIdentityState
+    canonical_identity_id: Optional[str] = None
+    display_player_number: Optional[int] = Field(None, ge=1)
+    roster_player_id: Optional[str] = None
+    projection_revision: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _validate_resolution(self) -> "TrackletIdentityResolution":
+        unknown = self.state == CanonicalIdentityState.UNKNOWN
+        if unknown != (self.canonical_identity_id is None):
+            raise ValueError("UNKNOWN resolutions have no canonical_identity_id; all other states require one.")
+        if unknown and (self.display_player_number is not None or self.roster_player_id is not None):
+            raise ValueError("UNKNOWN resolutions carry no display number or roster binding.")
+        if self.state == CanonicalIdentityState.VERIFIED and not self.roster_player_id:
+            raise ValueError("VERIFIED resolutions require a roster_player_id.")
+        if self.state == CanonicalIdentityState.PROVISIONAL and self.roster_player_id:
+            raise ValueError("PROVISIONAL resolutions carry no roster binding.")
+        return self

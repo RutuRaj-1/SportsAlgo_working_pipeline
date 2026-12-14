@@ -122,7 +122,7 @@ def get_player_tracklet_associations(
         idx_data = json.loads(idx_path.read_text(encoding="utf-8"))
         trk_lookup = {t["tracklet_id"]: t for t in idx_data.get("tracklets", [])}
 
-    roster = RosterManager(st).get_roster(match_id)
+    roster = RosterManager(st).read_roster(match_id)
     teams_by_id = {t.team_id: t.team_name for t in roster.teams}
     players_by_id = {p.player_id: p for p in roster.players}
 

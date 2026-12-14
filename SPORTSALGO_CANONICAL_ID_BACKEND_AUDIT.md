@@ -1,0 +1,310 @@
+# SportsAlgo Canonical Player Identity Backend: Phase 0 Audit
+
+| Field | Value |
+|---|---|
+| Audit date | 2026-12-14 |
+| Branch | `semiautomated-workflow` |
+| HEAD | `07cb9ed6a199d8a11fa969ed2aca847391d1f516` ("fix: integrate persistent canonical player identity end to end") |
+| Relation to `main` | 13 commits ahead of `main` (`8a1ff8f`) |
+| Uncommitted user changes at start | `M README.md`, `?? DEPLOYMENT.md` (preserved, untouched) |
+| Source code modified by this audit | None |
+| Companion documents | `SPORTSALGO_CANONICAL_ID_IMPLEMENTATION_PLAN.md`, `SPORTSALGO_CANONICAL_ID_TEST_MATRIX.md`, `SPORTSALGO_CANONICAL_ID_STATUS.md`, `CLAUDE.md` |
+
+Method: Git history inspection, source reading, full Python and frontend test runs, a read-only inventory of
+`data/sportsalgo_local/`, and service probes. Every probe that could write ran against a copy of
+`match_5e40ba80` in a scratch storage root (`SPORTSALGO_DATA_ROOT` override). Nothing under
+`data/sportsalgo_local/` was written; a post-test check found no files modified there.
+
+Status vocabulary used throughout all four documents:
+
+| Label | Meaning |
+|---|---|
+| **VERIFIED** | Implemented, integrated in the production path, covered by passing tests, behaviour confirmed |
+| **DISCONNECTED** | Implemented and tested, but not called by the production path |
+| **PARTIAL** | In the production path, but missing required behaviour |
+| **MISSING** | No implementation |
+| **BROKEN** | Implemented, but produces wrong results in a reachable case |
+| **NOT MEASURABLE** | Cannot be assessed on real data because prerequisites do not exist |
+
+---
+
+## 1. Repository and Git state
+
+- Branch `semiautomated-workflow`, HEAD `07cb9ed`. Working tree: `README.md` modified (62+/8−) and
+  `DEPLOYMENT.md` untracked, both user-owned.
+- `CLAUDE.md` did not exist; this audit creates it.
+- Python 3.11.9 in `.venv_sportsalgo/`. Frontend: React 19, TypeScript, Vite, Node test runner.
+
+### 1.1 Test results (executed during this audit)
+
+| Suite | Command | Result |
+|---|---|---|
+| Python | `python -m pytest tests -q -p no:cacheprovider --ignore=tests/validation` | **315 passed, 0 failed, 0 skipped**, 20 deprecation warnings, 149 s |
+| Frontend unit | `cd frontend && npm test` | **15 passed, 0 failed** (3 files) |
+| Frontend types | `cd frontend && npx tsc -b --noEmit` | **exit 0**, no errors |
+
+The Python suite includes one live-GPU test (`TestLiveGpuIdentityE2E`), which ran and passed on this machine.
+`tests/validation/` was excluded; it contains only a stale `__pycache__/` directory.
+
+---
+
+## 2. Historical work verification
+
+All commits named in the brief exist and are ancestors of HEAD. History contains more identity work than
+the brief listed.
+
+| Prompt | Commit | Date | Reported | Verified in source |
+|---|---|---|---|---|
+| 01 Baseline audit | `a5fa78f` (+ `SPORTSALGO_IDENTITY_BASELINE_AUDIT.md` in `929f212`) | 2026-12-08 | Audit | Present. `a5fa78f` itself is a workflow/security commit; the audit doc landed in `929f212`. |
+| 02 Lineage and review workflow | `929f212` | 2026-12-09 | Lineage, contracts | `postprocess/lineage.py`, `identity/contracts.py`, Stage 5/6 sidecars, `UNIQUE(track_id, frame_id)` gates. VERIFIED. |
+| 03 Snapshots and evidence | `1b717b1` | 2026-12-09 | Evidence APIs | `context_snapshots.py`, `tracklet_crops.py`, `evidence_*.py`, evidence routes. VERIFIED. |
+| 04 Hierarchical memory | `abca460` | 2026-12-09 | Design | **Implemented, not only designed**: `player_memory.py`, `rolling_memory.py`, `memory_sources.py`, diagnostics routes. |
+| 05 Long-gap reconciliation | `38c03cf` | 2026-12-09 | Unknown | **Implemented** as shadow mode: `reconciliation.py` (1,958 lines), 4 routes. |
+| 06 Review workspace | `a0b72ec` | 2026-12-09 | Unknown | **Implemented**: frontend reconciliation workspace (4 components) + `tracklet_id` filter on evidence route. |
+| 07 Ground truth and evaluation | `36601b5` | 2026-12-09 | Framework | `ground_truth.py`, `evaluation.py`, 16 routes, 2 UI tabs. VERIFIED by tests; never run on real data. |
+| (unlisted) Overlay export | `1c3986d` | 2026-12-09 | — | `render_overlay.py` + worker overlay step. |
+| (unlisted) Canonical mapping | `b587698`, `3382a2c`, `07cb9ed` | 2026-12-09 | — | `canonical_mapping.py` (941 lines), canonical/summary/association routes, `CanonicalPlayerMappingSection.tsx`, identity-aware overlay. |
+
+`SPORTSALGO_IDENTITY_ARCHITECTURE.md` documents Prompts 02–07. Its header says Prompt 07 "remains planned",
+which is out of date, and it does not cover the canonical mapping commits.
+
+### 2.1 Historical findings re-checked
+
+| Brief finding | Current evidence | Still true? |
+|---|---|---|
+| API max association gap ~240 frames | `job_config.py:60,73,77`: `max_age`, `aflink_gap`, `backfill_max_gap_frames` capped at `le=240`. `config.py:831` "240 P2 wall". | Yes. 240 f = 8 s at 30 FPS. |
+| Online `max_age` ~20 frames | `config.py:214` `TRACKER_MAX_AGE=20` | Yes |
+| AFLink gap ~60 frames | `config.py:457` `AFLINK_MAX_GAP_FRAMES=60` | Yes |
+| Target 15–20 s reappearance | Tracking cannot bridge it; only the identity layer can. The rolling window defaults to 30 s and the persistent gallery has no time limit. | Yes (design target) |
+| Research `IdentityMemoryBank` not in production | `postprocess/identity_memory.py` is still research. Production uses its own `PlayerIdentityMemory` and imports only `exemplar_peer_scores` and constants from it. | Superseded: a production memory now exists |
+| Visibility masks all zero | `match_5e40ba80/job_e9f2f4b9`: **1,450 of 1,450** evidence samples `ALL_ZERO_UNAVAILABLE`; tracklet `mean_part_visibility` = `[0,0,0,0,0,0]`. The unmasked fallback is flagged. | Yes |
+| Night match 513 Stage 9 tracklets | `match_5a8abb57/job_6fb903d0`, `match_5e40ba80/job_e9f2f4b9`, `match_88443e23/job_66c2fc24`: 513 each | Yes |
+| Evidence unavailable, reconciliation uninitialized, 0 evaluation runs | `match_5a8abb57/job_6fb903d0`: no tracklet index, evidence or lineage (legacy job). `5e40ba80` and `88443e23`: evidence READY. **No match has ever had a reconciliation run, GT dataset or evaluation run.** | Partly. Evidence now exists for 2 matches. Reconciliation and evaluation are still uninitialized everywhere. |
+| Re-ID accuracy not measured | No frozen GT dataset or evaluation run exists | Yes: `NOT_MEASURED` |
+
+---
+
+## 3. Real-data inventory (`data/sportsalgo_local/`, read-only)
+
+| Match | Name | CV job | Stage 9 | Lineage | Tracklet index | Evidence | Identity memory | Roster players | Reviews | Recon runs | GT / eval |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| `match_5a8abb57` | Night Jersey Video Analysis Trial | `job_6fb903d0` | yes | **no** (pre-Prompt-02) | no | no | none | **0** | 0 | 0 | 0 / 0 |
+| `match_5e40ba80` | Night Jersey Trial 2 | `job_e9f2f4b9` | yes | yes | 513 | READY (489 tracklets; 24 `NO_ELIGIBLE_OBSERVATIONS`; 1,450 crops) | READY: 0 confirmed, 0 static, 1,474 quarantined | **0** | 0 | 0 | 0 / 0 |
+| `match_88443e23` | Night Jersey Video Analysis Trial 3 | `job_66c2fc24` | yes | yes | 513 | READY (same profile) | READY: same profile | **0** | 0 | 0 | 0 / 0 |
+| `match_9eacf882` | New_Test_Video | `job_b582a02f` | yes | yes | no | no | none | no roster | 0 | 0 | 0 / 0 |
+| `match_a09ff1b0` | Night Jersey Video Analysis Trial 4 | `job_d64aec91` | yes | yes | no | no | none | **0** | 0 | 0 | 0 / 0 |
+
+All matches are tagged `Standard Jerseys`. Quarantine reasons on `5e40ba80`: `UNVERIFIED_ASSOCIATION` ×1,450
+(no reviews exist) and `NO_ELIGIBLE_OBSERVATIONS` ×24. Evidence sampling on that job took 804 s plus 701 s of
+extraction (~25 min).
+
+**Consequence:** the canonical identity pipeline has never produced a single canonical association on real
+data. Every real match is blocked at `ROSTER_EMPTY` (`canonical_state`), and no human review has ever been
+recorded.
+
+### 3.1 Live probe on a scratch copy of `match_5e40ba80`
+
+The whole match directory (1.4 GB) was copied to a scratch storage root. Probe scripts and output are in the
+session scratchpad, not in the repository. This is the **first reconciliation run ever executed on real data**.
+
+| Step | Result |
+|---|---|
+| Memory summary | `READY`; 0 confirmed prototypes, 0 static refs, 1,474 quarantined, 67 rolling-cache entries |
+| Reconciliation status before | `initialized: false`, `run_health: UNINITIALIZED` |
+| Canonical summary before | `canonical_state: ROSTER_EMPTY`, 513 tracklets, 0 canonical players |
+| RETROSPECTIVE run (defaults: window 30 s, top-K 5) | **838 s** wall-clock; 513 inspected, 489 eligible; 32,763 recent-tracklet examinations |
+| Candidates | 282, all `TRACKLET_REAPPEARANCE_CANDIDATE`; 0 player candidates (no roster); 86 of 282 flagged ambiguous; similarity 0.398–0.983 |
+| Outcomes per tracklet | 58 with candidates, 431 `UNRESOLVED_IDENTITY`, 24 `INELIGIBLE_EVIDENCE` |
+| Exclusions | `NEGATIVE_TEMPORAL_GAP` 29,882; `TEMPORAL_OVERLAP_CONFLICT` 1,099; `NO_COMPATIBLE_VALID_EMBEDDINGS` 24 |
+| Gap distribution of candidates | 0–2 s: 90; 2–5 s: 71; 5–10 s: 60; 10–15 s: 35; **15–20 s: 19**; 20–30 s: 7 |
+| **D1 evidence** | All 58 source tracklets with candidates start between **275.6 s and 300.8 s** of a 301.6 s video. No tracklet starting before 275 s received any tracklet candidate. |
+| Status after | `run_health: HEALTHY`, 282 candidates; canonical summary shows 58 awaiting review |
+| Idempotent re-run | `idempotent_reuse: true`, 5.7 s |
+| Side effects of "read" calls | Status/summary calls rewrote `roster.json`, `operator_knowledge.json` and preprocessing state in the copy (D6) |
+
+Interpretation: the engine works end to end mechanically, but in RETROSPECTIVE mode it covers only the last
+~26 s of this match. The 838 s runtime (R4) makes it unsuitable as a synchronous HTTP call (D7). Accuracy of the
+282 candidates is unknown: there is no ground truth.
+
+---
+
+## 4. Current identity architecture (as built)
+
+```
+Stage 1–9 (subprocess worker)        →  stage_9_final.parquet, stage_2b_embeddings.parquet, stage_5/6_lineage.json
+  └─ worker end: render annotated_overlay.mp4 with resolve_overlay_identity_map (no tracklet index yet → all UNKNOWN)
+
+POST /identity/generate (synchronous, in-process lock)
+  └─ workflow.run_identity_generation
+       ├─ tracklet_layer   → identity/tracklets_index.json (513 TrackletRefs, embedding provenance)
+       ├─ tracklet_crops   → identity/evidence_samples/manifest.json (≤5 quality-gated crops/tracklet, Stage 2b keys)
+       ├─ contact_sheets   → identity/tracklet_contact_sheets/
+       ├─ candidate_ranker → identity/player_candidates/ (static roster-reference candidates)
+       └─ refresh_player_memory → matches/<m>/identity_memory/<scope>/manifest.json + gallery .npz
+
+POST /reviews → human_review.submit_identity_decision
+  ├─ reviews/<rev>.json (legacy, 1 active per (match, track_id))
+  ├─ reviews/audit_history.jsonl + job identity/review_results/audit_history.jsonl (append-only)
+  ├─ identity/review_results/decisions.json (projection, overwritten)
+  └─ refresh_player_memory (full rebuild from audit)
+
+POST /identity/reconciliation (synchronous) → ShadowReconciliationService
+  ├─ Path 2: tracklet → roster player (confirmed prototypes + static refs, no time limit)
+  ├─ Path 1: tracklet → recent tracklet (rolling cache, ≤30 s window)
+  └─ matches/<m>/identity_reconciliation/runs/<run_id>/ (+ latest_by_job pointer)
+
+GET /canonical-players, /identity/summary, /tracklet-associations … → canonical_mapping (computed per request
+from roster + decisions.json + latest run; nothing persisted)
+
+GT: matches/<m>/evaluation/ground_truth/datasets/… ; Eval: evaluation over a HEALTHY reconciliation run
+```
+
+Identifier levels in practice:
+
+| Level | Implementation | Status |
+|---|---|---|
+| Detection `(job_id, frame_id, det_idx)` | `contracts.DetectionRef`; evidence samples keep `(frame_id, src_det_idx)` Stage 2b keys | VERIFIED |
+| Tracklet | `track_XXXX` + `source_track_id`, job-scoped; Stage 5/6 lineage sidecars | VERIFIED |
+| Match-scoped canonical identity | **None.** `canonical_player_id` is the roster `player_id`. No entity exists for "same unknown person across tracklets". | MISSING |
+| Verified roster identity across matches | Roster and galleries are per match (`matches/<m>/roster`, `matches/<m>/identity_memory`). No cross-match player registry. | MISSING |
+
+---
+
+## 5. Component assessment against the target architecture
+
+| # | Component | Status | Evidence | Gaps |
+|---|---|---|---|---|
+| 1 | Evidence Management Service | **VERIFIED** (with reliability gaps) | `tracklet_crops.py`, `evidence_*.py`, routes; 12 tests; real evidence on 2 matches | Manual trigger only; ~25 min synchronous HTTP call; 3 of 4 lineage-capable jobs never processed |
+| 2 | Hierarchical Identity Memory | **PARTIAL** | `player_memory.py`, `rolling_memory.py`; 10 + 36 tests; READY on 2 real matches | Gallery empty on real data; full rebuild per review; RETROSPECTIVE replay defect (D1); window anchored on sample, not tracklet, timestamps (R6) |
+| 3 | Persistent Identity Gallery | **PARTIAL** | Match-scoped confirmed prototypes (≤5/player) and static refs in content-addressed NPZ | No cross-match roster gallery; 0 static references on any real match |
+| 4 | Candidate Generation | **PARTIAL** | Two paths in `reconciliation.py` | Appearance and time only; no spatial, motion, team or jersey gating; research `CandidateGenerator` (velocity, co-presence) is DISCONNECTED |
+| 5 | Candidate Ranking | **PARTIAL** | Median-of-max cosine, deterministic ties, ambiguity margin 0.04, reasons, warnings, exclusions | Single-cue score; uncalibrated; research `MultiCueFeatureExtractor` is DISCONNECTED |
+| 6 | Reappearance Reconciliation Engine | **PARTIAL / BROKEN (D1)** | Shadow runs, idempotent run IDs, staleness detection; 5 + 13 tests | Never run on real data before this audit; retrospective tracklet path limited to the last 30 s (D1); no transitive or global consistency (research `TrackletReconciliationGraph` and `ComponentConflictValidator` DISCONNECTED) |
+| 7 | Canonical Player Identity Store | **PARTIAL** | `canonical_mapping.py` computes views per request; overlay revision digest | No persisted canonical entity; canonical = roster ID only; status contract bug (D2); exceptions swallowed (D3) |
+| 8 | Human Review and Governance | **PARTIAL** | Append-only audit, idempotency keys, overlap guard, reassign, cannot-link from rejects | No tracklet↔tracklet "same person" or "different person" actions; no revoke; multi-file non-atomic writes (D5); legacy store collides across jobs (D4); in-process locks only |
+| 9 | GT and Re-ID Evaluation | **VERIFIED (unit) / NOT MEASURABLE (real)** | `ground_truth.py`, `evaluation.py`; 5 + 4 tests; blind-leak guard | 0 datasets and 0 runs on real data; evaluates reconciliation candidates only, not human-confirmed canonical assignments; frame-level metrics `NOT_MEASURED` |
+| 10 | API and Workflow Orchestration | **PARTIAL** | 51 of the 90 routes in `api_router.py` are identity, roster, review, GT or evaluation routes | Long synchronous handlers; duplicate routes; GET mutates roster (D6); worker never chains identity steps |
+
+### 5.1 Behavioural requirements
+
+| Requirement | Status | Notes |
+|---|---|---|
+| 20–30 s media-time rolling memory | PARTIAL | Exists (default 30 s, 256 entries, 1 MiB); RETROSPECTIVE defect D1 |
+| Persistent confirmed gallery beyond the window | VERIFIED (match scope) | Path 2 has no time limit; empty on real data |
+| Reappearance after 15–20 s | PARTIAL / NOT MEASURABLE | CAUSAL path covers ≤30 s. Never measured: no GT. |
+| Evidence-quality filtering | VERIFIED | Height ≥96 px, conf ≥0.35, Laplacian ≥50, Stage 2b key join, finite non-zero vectors |
+| Compatible model and preprocessing provenance | VERIFIED | Feature-space scope hash (checkpoint, dims, preprocessing versions, video SHA) |
+| Explicit unavailable visibility | VERIFIED | `ALL_ZERO_UNAVAILABLE` + `used_unmasked_fallback` + warnings |
+| Explainable candidate rankings | VERIFIED | Inclusion reasons, per-prototype comparisons, exclusions file |
+| Unknown and ambiguous states | PARTIAL | UNKNOWN/DEFERRED lifecycle and ambiguity flag exist; no AMBIGUOUS canonical state and no "unknown person #k" identity |
+| Cannot-link constraints | PARTIAL | Tracklet↔player only, from rejects. No tracklet↔tracklet. Co-presence is enforced per job at review time, not transitively. |
+| No destructive tracklet rewriting | VERIFIED | Identity never writes Stage 1–9 Parquet |
+| Immutable review history | VERIFIED (append) / PARTIAL (atomicity) | Append + fsync; see D5 |
+| Idempotent reconciliation | VERIFIED | Deterministic `run_id` over memory revision, evidence SHA and config |
+| Human confirmation before authority | VERIFIED | Only `POST /reviews` calls `submit_identity_decision`; no `auto_confirm_enabled=True` anywhere |
+| Rebuildable memory projections | VERIFIED (memory) / PARTIAL (decisions) | Memory rebuilds from audit; `decisions.json` has no rebuild path |
+| Independent GT evaluation | VERIFIED (design) / NOT MEASURABLE | |
+| Synthetic rows excluded from gallery | VERIFIED | `tracklet_crops.py:101`, `memory_sources.py:96–103` |
+| Cache expiry never deletes confirmed records | VERIFIED | Rolling cache holds references; gallery lives in a separate NPZ |
+| No auto-confirm from cosine | VERIFIED | |
+
+---
+
+## 6. Defects
+
+| ID | Severity | Location | Defect | Failure scenario |
+|---|---|---|---|---|
+| D1 | High | `reconciliation.py:1218` → `rolling_memory.replay_evidence` | In RETROSPECTIVE mode with no `as_of_timestamp`, the recent-tracklet cache is replayed to the end of the match, so it holds only tracklets seen in the final 30 s. Every query is compared against those. Measured (§3.1): on the 301.6 s night match, every one of the 58 tracklets that got a candidate starts after 275 s; 29,882 comparisons were discarded as `NEGATIVE_TEMPORAL_GAP`. A real 18 s reappearance at minute 2 cannot be proposed in RETROSPECTIVE mode. |
+| D2 | High | `canonical_mapping.py:264–271` | Reads `reconciliation_status`, `created_at`/`updated_at` and `exclusion_count`, which `get_reconciliation_status` never returns (it returns `run_health`, `staleness_status`, `last_updated`, `excluded_candidate_count`). | A STALE or `STALE_MEMORY_REVISION` run shows `reconciliation_status: "READY"`, `last_reconciliation_at: null`, `exclusion_count: 0` in `/identity/summary` and the canonical workspace. |
+| D3 | Medium | `canonical_mapping.py:274` | `except Exception` returns `NOT_RUN`. | A CORRUPT run (which makes `get_reconciliation_candidates` raise) shows as "never run" instead of corrupt. |
+| D4 | Medium | `local_store.save_review` | Keeps one active legacy record per `(match_id, track_id)` with no `job_id`. | Reviewing track 12 in job A, then track 12 in job B, archives A's legacy record. The audit log stays correct; legacy `/reviews` consumers see the wrong state. |
+| D5 | Medium | `human_review.submit_identity_decision:398–467` | Four sequential writes (legacy JSON, match audit, job audit, decisions.json) with no transaction or recovery path. `decisions.json` cannot be rebuilt from the audit. | A crash between the match-audit append and the `decisions.json` write leaves memory (rebuilt from audit) and canonical views (read from decisions.json) disagreeing permanently. |
+| D6 | High | `RosterManager.get_roster(auto_init_teams=True)` → `_sync_manifest_and_knowledge` → `local_store.save_operator_knowledge` → `_mark_preprocessing_stale_unlocked` | Read paths (canonical workspace, `/identity/summary`, reconciliation, overlay map) rewrite `roster.json` and `operator_knowledge.json`, and **mark the match's input analysis stale**. Observed on the scratch copy: `roster/roster.json`, `knowledge/operator_knowledge.json`, `preprocessing/latest.json` and `preprocessing/runs/ana_170f840f9f/input_analysis.json` were all rewritten by status calls. | Opening the identity page invalidates preprocessing readiness; concurrent GET plus roster edit can race. |
+| D7 | Medium | `api_router.py:1988`, `:2152` | Identity generation (~25 min on 513 tracklets) and reconciliation run synchronously inside HTTP handlers, with `threading.Lock` only. | Client or proxy timeouts; a second API process bypasses the lock; no progress or resumability. |
+| D8 | Low | `POST /reviews` | When `job_id` is omitted, falls back to the latest CV job. | A stale UI submits a review against a newer job than the one the reviewer saw. |
+| D9 | Low | `api_router.py:2648` | `/identity/reconciliation/run` duplicates `/identity/reconciliation`. | Contract drift risk. |
+| D10 | Low | `canonical_mapping.py:214` | `Tuple` used in an annotation but not imported (harmless under `from __future__ import annotations`; fails linters). | — |
+| D11 | Low | `src/identity.py` | Legacy module shadowed by the `src/identity/` package; unreachable. | Confuses contributors and tools. |
+| D13 | Medium | `reconciliation._resolve_canonical_context` | (Found in Phase 1; masked at audit time by D3.) Catches `StorageError` without importing it. | Listing reconciliation candidates while identity memory is STALE or NEEDS_REBUILD raises `NameError` (HTTP 500). Fixed in Phase 1. |
+| D12 | Info | `SPORTSALGO_IDENTITY_ARCHITECTURE.md` | Header says Prompt 07 is planned; canonical mapping is undocumented. | Documentation drift. |
+
+### 6.1 Reliability risks (not yet defects)
+
+| ID | Risk |
+|---|---|
+| R1 | Every review triggers a full memory rebuild (re-reads all evidence, hashes the video). Review latency grows with match size. |
+| R2 | All locks are `threading` locks; the CV worker is a separate process. Single-API-process deployment is an unstated assumption. |
+| R3 | Reconciliation loads up to 200 candidates per page in `canonical_mapping` for every GET; all canonical views recompute per request. |
+| R4 | Path 1 calls `retrieve_recent_tracklets` (a full replay) once per query tracklet: O(tracklets × samples). Measured: 838 s for 513 tracklets with an empty roster. |
+| R5 | The worker renders the overlay before any identity exists, so the default overlay never has canonical labels; re-render is manual. |
+| R6 | Rolling expiry is keyed on the last *evidence sample* timestamp (≤5 crops per tracklet), not the tracklet's true last frame, so the effective window can be shorter than configured. Needs measurement. |
+| R7 | All matches are `Standard Jerseys` with all-zero visibility masks: appearance alone is weak for teammates. Ranking quality on real data is unknown. |
+
+---
+
+## 7. Frontend integration (inspection only)
+
+- Consumed: `/tracklets`, `/lineage`, `/roster`, `/players*`, `/identity/generate`, `/identity/summary`,
+  `/canonical-players`, `/identity-memory*`, `/identity/evidence-*`, `/identity/reconciliation`
+  (+ `/status`, `/candidates`, `/runs`), `/identity/player/{id}`, `/reviews`, `/reviews/history`,
+  `/player-analytics`, ground-truth and evaluation routes.
+- Not consumed: `/identity/canonical-players` (job-scoped), `/identity/tracklet-associations`,
+  `/identity/unassigned-tracklets`, `/identity/reconciliation/run`, `/identity/reconciliation/runs/{run_id}`,
+  `/identity/player/{id}/reappearances`, `/players/associations`.
+- Tracking IDs and canonical IDs are kept apart: `reconciliationState.ts` blocks "Confirm" on
+  `TRACKLET_REAPPEARANCE_CANDIDATE` (`target_player_id=null`). Because no anonymous canonical identity
+  exists, a tracklet-only candidate can never be confirmed in the UI.
+- The frontend shows `reconciliation_status` from the backend, so it inherits D2.
+
+---
+
+## 8. Storage and reliability
+
+| Concern | Finding |
+|---|---|
+| Format | JSON, JSONL, Parquet and NPZ under `data/sportsalgo_local/matches/<match_id>/` |
+| Atomic writes | `atomic_write` (temp + replace) for manifests, pointers, NPZ, decisions.json; JSONL appends with fsync |
+| Persistence after restart | Memory and reconciliation reload from disk; memory checksum-verified; `rebuild_needed.json` marker |
+| Idempotency | Reconciliation by deterministic run ID; reviews by optional `idempotency_key` (linear audit scan) |
+| Concurrency | In-process locks only (R2); GET-path roster writes (D6) |
+| Job and match isolation | Run directories are match-scoped and job-pointed; identifiers validated and paths confined |
+| Model and video provenance | Feature-space scope + video SHA-256 + Stage 2b producer metadata; stale evidence blocks reconciliation |
+| Stale artifacts | Evidence, memory and runs report STALE/CORRUPT, except D2/D3 masking in canonical views |
+| Checkpoint compatibility | Scope keyed on checkpoint SHA; incompatible jobs quarantined with `INCOMPATIBLE_OR_STALE_SOURCE` |
+
+No requirement found so far needs a database. The gaps (transactions, cross-process locking, persisted
+canonical entities) can be met with an append-only event log + rebuildable projections + an OS-level file
+lock. Revisit only if multi-process API deployment becomes a requirement.
+
+---
+
+## 9. Recommended target backend architecture
+
+Reuse everything marked VERIFIED. Add one new authoritative concept and fix the defects.
+
+1. **Identity event log** (extend the existing `reviews/audit_history.jsonl`, schema-versioned): add
+   `link_tracklets`, `cannot_link_tracklets`, `assign_identity_to_roster`, `revoke`, `split_identity`. Keep the
+   existing actions.
+2. **Canonical Identity Store** (new `src/identity/canonical_store.py`): a projection rebuilt from the event
+   log. It holds match-scoped `CanonicalIdentity` records (`cid_<hash>`, members = tracklet refs, optional
+   `roster_player_id`, state `PROVISIONAL | VERIFIED | AMBIGUOUS | UNKNOWN`), derived through union-find with
+   cannot-link checks. `decisions.json` and `canonical_mapping` read from it.
+3. **Roster identity registry** (later phase): a cross-match `PlayerRecord` link so confirmed galleries can
+   seed later matches under the same feature space.
+4. **Candidate generation and ranking**: keep the `reconciliation.py` paths, fix D1, and add spatial/motion
+   gating and features by importing the research `candidate_generator` and `multi_cue_fusion` functions,
+   not copying them. Ranking stays uncalibrated and explainable until GT exists.
+5. **Global consistency**: run the research `ComponentConflictValidator` over canonical components to flag
+   transitive cannot-link violations as AMBIGUOUS.
+6. **Orchestration**: run identity generation and reconciliation as tracked background jobs through the
+   existing job store, with progress events; keep synchronous APIs for reads.
+7. **Evaluation**: extend `ReIDEvaluationService` to score canonical assignments and components against
+   frozen GT (false merge and false split), alongside candidate retrieval metrics.
+
+---
+
+## 10. First implementation task
+
+**Phase 1, Tasks 1.1–1.5: canonical identity domain contracts and event schema, the D2/D3 status contract
+fix, and the D6 side-effect-free read paths.**
+Details are in `SPORTSALGO_CANONICAL_ID_IMPLEMENTATION_PLAN.md` §Phase 1.

@@ -1,0 +1,87 @@
+# SportsAlgo Canonical Player Identity Backend: Status
+
+Last updated: 2026-12-15 (Phase 1). Branch `semiautomated-workflow`; Phase 0 baseline `07cb9ed`.
+Update this file whenever a plan task lands: task ID, commit, tests run, and result.
+
+## Current phase
+
+**Phase 1 (contracts and backend state corrections): complete.** Phase 2 not started.
+Next task: **Phase 2, Task 2.1** (D1 retrospective rolling-cache fix), awaiting approval. See the plan's
+"Next task" section.
+
+Phase 1 delivered: canonical identity contracts with event-allocated, stable IDs and display numbers
+(`contracts.py`, `identity_events.py`); a backward-compatible reader for the existing review audit; fixes for
+D2, D3, D6, D10 and the newly found D13. No canonical store, no new write paths and no frontend changes
+(those are Phases 5, 6 and 9). Real-match Re-ID accuracy is unchanged and still `NOT_MEASURED`.
+
+## Headline facts
+
+- Canonical identities on real data: **0**. Reviews on real data: **0**. Roster players on any real match:
+  **0**. Every real match is blocked at `canonical_state = ROSTER_EMPTY`.
+- Reconciliation runs, GT datasets and evaluation runs on real data: **0 / 0 / 0**. (One audit run on a
+  scratch copy of `match_5e40ba80`: 838 s, 282 tracklet candidates, all from the last ~26 s of the video,
+  which confirms D1. Nothing was written to the real store.)
+- `REAL_MATCH_REID_ACCURACY = NOT_MEASURED`.
+- Visibility masks: 1,450 of 1,450 evidence samples are `ALL_ZERO_UNAVAILABLE` (unmasked fallback, flagged).
+- Tests at Phase 0 baseline: Python 315 passed; frontend 15 passed; `tsc -b` exit 0.
+- Tests after Phase 1: Python 338 passed (315 + 23 new), 0 failed; frontend 15 passed; `tsc -b` exit 0; `git diff --check` clean. The D2, D3 and D6 regression tests failed on unmodified `07cb9ed`, and the D13 assertion failed without the import.
+
+## Component status
+
+| # | Component | Status | Blocking defects |
+|---|---|---|---|
+| 1 | Evidence Management | VERIFIED (reliability gaps) | D7 |
+| 2 | Hierarchical Identity Memory | PARTIAL | D1, R1, R6 |
+| 3 | Persistent Identity Gallery | PARTIAL (match scope only) | — |
+| 4 | Candidate Generation | PARTIAL (appearance + time only) | D1 |
+| 5 | Candidate Ranking | PARTIAL (single cue, uncalibrated) | — |
+| 6 | Reappearance Reconciliation | PARTIAL / BROKEN in RETROSPECTIVE | D1, R4 |
+| 7 | Canonical Identity Store | PARTIAL: contracts and allocation ledger done (Phase 1); store not built (Phase 5) | — |
+| 8 | Human Review and Governance | PARTIAL | D4, D5, D8 |
+| 9 | GT and Re-ID Evaluation | VERIFIED (unit) / NOT MEASURABLE (real) | needs frozen GT |
+| 10 | API and Orchestration | PARTIAL | D7, D9 |
+
+Disconnected research implementations to reuse: `exp_det_track/candidate_generator.py`,
+`exp_det_track/multi_cue_fusion.py`, `exp_det_track/identity_reconciliation.py`
+(`ComponentConflictValidator`, `TrackletReconciliationGraph`).
+
+## Defect tracker
+
+| ID | Severity | Summary | Phase | State |
+|---|---|---|---|---|
+| D1 | High | RETROSPECTIVE rolling cache holds only the last 30 s of the match | 2.1 | Open |
+| D2 | High | Canonical views read status keys that reconciliation never returns | 1.2 | Fixed (Phase 1) |
+| D3 | Medium | Canonical views swallow errors as `NOT_RUN` | 1.3 | Fixed (Phase 1) |
+| D4 | Medium | Legacy review record keyed by (match, track_id), not job | 6.3 | Open |
+| D5 | Medium | Multi-file review write is not transactional; decisions.json not rebuildable | 5.3, 6.1 | Open |
+| D6 | High | GET paths rewrite roster/knowledge files and mark preprocessing stale | 1.5 (new `RosterManager.read_roster`) | Fixed (Phase 1) |
+| D7 | Medium | Identity generation and reconciliation run synchronously in HTTP handlers | 3.1 | Open |
+| D8 | Low | `/reviews` falls back to the latest job | 6.3 | Open |
+| D9 | Low | Duplicate reconciliation POST route | 6.3 | Open |
+| D10 | Low | Missing `Tuple` import in canonical_mapping | 1.4 | Fixed (Phase 1) |
+| D13 | Medium | Candidates route raised `NameError` (HTTP 500) when memory not READY | 1 (found during D3) | Fixed (Phase 1) |
+| D11 | Low | Dead `src/identity.py` shadowed by package | later cleanup (needs user approval) | Open |
+| D12 | Info | Architecture doc out of date | 1 (doc) | Open |
+
+## Phase checklist
+
+| Phase | Title | State | Evidence |
+|---|---|---|---|
+| 0 | Audit and blueprint | Done | This file + audit, plan, test matrix, `CLAUDE.md` |
+| 1 | Domain models and persistence contracts | Done | T-1.1–T-1.7 pass; commit "feat: establish canonical identity contracts and repair backend state handling" |
+| 2 | Hierarchical memory fixes | Not started | — |
+| 3 | Evidence and gallery orchestration | Not started | — |
+| 4 | Candidate generation and ranking | Not started | — |
+| 5 | Canonical store and reconciliation | Not started | — |
+| 6 | Review events and APIs | Not started | — |
+| 7 | GT and evaluation integration | Not started (annotation can start now) | — |
+| 8 | End-to-end validation | Not started | — |
+| 9 | Frontend integration | Not started | — |
+| 10 | Real-match performance and reliability | Not started | — |
+
+## Human actions needed (cannot be automated)
+
+1. Enter a roster (players, jersey numbers, reference photos) for at least one night match, or approve
+   building Phase 6 PROVISIONAL linking first, so that work does not depend on a roster.
+2. Ground-truth annotation of `match_5e40ba80/job_e9f2f4b9` (Phase 7.2).
+3. Decide whether to remove the dead `src/identity.py` (D11).

@@ -5,9 +5,17 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from typing import Any, Dict, List, Optional
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
-from src.storage.local_store import LocalStorageService, StorageError, StorageNotFoundError, _utc_now, get_local_store
+from src.storage.local_store import (
+    LocalStorageService,
+    StorageConflictError,
+    StorageError,
+    StorageNotFoundError,
+    _utc_now,
+    get_local_store,
+)
 from .evidence_access import load_evidence
 from .evidence_provenance import artifact_hash
 from .human_review import IdentityDecisionState, get_job_decision_state_map
@@ -212,8 +220,18 @@ def _inspect_job_reconciliation_status(
     match_id: str,
     job_id: str,
 ) -> Tuple[Dict[str, Any], Dict[str, List[Dict[str, Any]]]]:
-    """Read latest ShadowReconciliationService status and unverified candidates grouped by source_tracklet_id."""
-    empty_status: Dict[str, Any] = {
+    """
+    Read the latest ShadowReconciliationService run status and its unverified candidates grouped by
+    source_tracklet_id.
+
+    ``reconciliation_status`` is derived from the service's real ``run_health`` (see
+    RECONCILIATION_HEALTH_TO_STATUS) and is one of NOT_RUN, READY, STALE, STALE_MEMORY_REVISION, CORRUPT
+    or ERROR. Storage and parse failures are reported as CORRUPT/ERROR with ``reconciliation_error``;
+    they are never presented as NOT_RUN. Candidates of CORRUPT/ERROR runs are withheld.
+    """
+    from .reconciliation import ShadowReconciliationService
+
+    status_out: Dict[str, Any] = {
         "reconciliation_status": "NOT_RUN",
         "reconciliation_run_id": None,
         "reconciliation_mode": None,
@@ -222,20 +240,59 @@ def _inspect_job_reconciliation_status(
         "player_candidate_count": 0,
         "tracklet_candidate_count": 0,
         "exclusion_count": 0,
+        "run_health": "UNINITIALIZED",
+        "staleness_status": None,
+        "reconciliation_error": None,
+        "reconciliation_warnings": [],
     }
-    try:
-        from .reconciliation import ShadowReconciliationService
 
+    def _failed(status: str, exc: BaseException) -> Tuple[Dict[str, Any], Dict[str, List[Dict[str, Any]]]]:
+        status_out.update(
+            reconciliation_status=status,
+            reconciliation_run_id=status_out["reconciliation_run_id"] or _latest_reconciliation_run_id(st, match_id, job_id),
+            run_health=status,
+            staleness_status=status,
+            reconciliation_error=f"{type(exc).__name__}: {exc}",
+            candidate_count=0,
+            player_candidate_count=0,
+            tracklet_candidate_count=0,
+        )
+        return status_out, {}
+
+    try:
         svc = ShadowReconciliationService(match_id, store=st)
         rec_status = svc.get_reconciliation_status(job_id)
-        run_id = rec_status.get("reconciliation_run_id")
-        if not run_id:
-            return {
-                **empty_status,
-                "reconciliation_status": rec_status.get("reconciliation_status") or "NOT_RUN",
-            }, {}
+    except _CORRUPT_ARTIFACT_ERRORS as exc:
+        return _failed("CORRUPT", exc)
+    except StorageError as exc:
+        return _failed("ERROR", exc)
+
+    if not rec_status.get("initialized"):
+        return status_out, {}
+
+    run_health = str(rec_status.get("run_health") or "")
+    status_out.update(
+        reconciliation_status=RECONCILIATION_HEALTH_TO_STATUS.get(run_health, "ERROR"),
+        reconciliation_run_id=rec_status.get("reconciliation_run_id"),
+        reconciliation_mode=rec_status.get("reconciliation_mode"),
+        last_reconciliation_at=rec_status.get("last_updated"),
+        candidate_count=int(rec_status.get("candidate_count") or 0),
+        exclusion_count=int(rec_status.get("excluded_candidate_count") or 0),
+        run_health=run_health or None,
+        staleness_status=rec_status.get("staleness_status"),
+        reconciliation_warnings=list(rec_status.get("warnings") or []),
+    )
+    if status_out["reconciliation_status"] == "ERROR":
+        status_out["reconciliation_error"] = f"Unrecognised reconciliation run_health '{run_health}'."
+    if status_out["reconciliation_status"] in {"CORRUPT", "ERROR"}:
+        if status_out["reconciliation_status"] == "CORRUPT":
+            status_out["reconciliation_error"] = "; ".join(status_out["reconciliation_warnings"]) or "Corrupt reconciliation artifacts."
+        status_out["candidate_count"] = 0
+        return status_out, {}
+
+    run_id = status_out["reconciliation_run_id"]
+    try:
         cands_resp = svc.get_reconciliation_candidates(job_id, run_id=run_id, limit=200, offset=0)
-        by_trk: Dict[str, List[Dict[str, Any]]] = {}
         all_cands = list(cands_resp.get("candidates") or [])
         total_cands = int(cands_resp.get("total") or len(all_cands))
         # Load additional pages when total > 200 so long videos remain complete
@@ -247,32 +304,59 @@ def _inspect_job_reconciliation_status(
                 break
             all_cands.extend(rows)
             off += len(rows)
+    except _CORRUPT_ARTIFACT_ERRORS as exc:
+        return _failed("CORRUPT", exc)
+    except StorageError as exc:
+        return _failed("ERROR", exc)
 
-        player_cands = 0
-        tracklet_cands = 0
-        for c in all_cands:
-            ctype = c.get("candidate_type")
-            if ctype == "PLAYER_REAPPEARANCE_CANDIDATE":
-                player_cands += 1
-            elif ctype == "TRACKLET_REAPPEARANCE_CANDIDATE":
-                tracklet_cands += 1
-            src_tid = c.get("source_tracklet_id")
-            if src_tid:
-                by_trk.setdefault(src_tid, []).append(c)
+    by_trk: Dict[str, List[Dict[str, Any]]] = {}
+    player_cands = 0
+    tracklet_cands = 0
+    for c in all_cands:
+        ctype = c.get("candidate_type")
+        if ctype == "PLAYER_REAPPEARANCE_CANDIDATE":
+            player_cands += 1
+        elif ctype == "TRACKLET_REAPPEARANCE_CANDIDATE":
+            tracklet_cands += 1
+        src_tid = c.get("source_tracklet_id")
+        if src_tid:
+            by_trk.setdefault(src_tid, []).append(c)
 
-        status_out = {
-            "reconciliation_status": rec_status.get("reconciliation_status") or "READY",
-            "reconciliation_run_id": run_id,
-            "reconciliation_mode": rec_status.get("reconciliation_mode"),
-            "last_reconciliation_at": rec_status.get("created_at") or rec_status.get("updated_at"),
-            "candidate_count": int(rec_status.get("candidate_count") or len(all_cands)),
-            "player_candidate_count": player_cands,
-            "tracklet_candidate_count": tracklet_cands,
-            "exclusion_count": int(rec_status.get("exclusion_count") or 0),
-        }
-        return status_out, by_trk
-    except Exception:
-        return empty_status, {}
+    status_out.update(
+        candidate_count=int(status_out["candidate_count"] or len(all_cands)),
+        player_candidate_count=player_cands,
+        tracklet_candidate_count=tracklet_cands,
+    )
+    return status_out, by_trk
+
+
+# Real ShadowReconciliationService.get_reconciliation_status()["run_health"] values -> public status.
+RECONCILIATION_HEALTH_TO_STATUS: Dict[str, str] = {
+    "UNINITIALIZED": "NOT_RUN",
+    "HEALTHY": "READY",
+    "STALE_MEMORY_REVISION": "STALE_MEMORY_REVISION",
+    "STALE_EVIDENCE_MANIFEST": "STALE",
+    "DEGRADED_MEMORY_NOT_READY": "STALE",
+    "CORRUPT": "CORRUPT",
+}
+
+# Failures that mean a persisted reconciliation artifact exists but cannot be trusted: checksum/scope
+# conflicts, a latest pointer naming a missing run, unparseable JSON, or missing required fields.
+_CORRUPT_ARTIFACT_ERRORS = (StorageConflictError, StorageNotFoundError, ValueError, KeyError, OSError)
+
+
+def _latest_reconciliation_run_id(st: LocalStorageService, match_id: str, job_id: str) -> Optional[str]:
+    """Best-effort read of the latest-run pointer, used only to label a failed status."""
+    try:
+        ptr = st.safe_resolve(
+            Path("matches") / match_id / "identity_reconciliation" / "latest_by_job" / f"{job_id}.json"
+        )
+        if not ptr.is_file():
+            return None
+        value = json.loads(ptr.read_bytes()).get("reconciliation_run_id")
+        return str(value) if value else None
+    except (StorageError, OSError, ValueError, AttributeError):
+        return None
 
 
 def _resolve_canonical_state(
@@ -309,7 +393,7 @@ def build_canonical_player_mapping_workspace(
     """
     st = store or get_local_store()
     st.get_match(match_id)
-    roster = RosterManager(st).get_roster(match_id)
+    roster = RosterManager(st).read_roster(match_id)
     video_meta = st.get_video_metadata(match_id)
     fps = float(video_meta.fps) if (video_meta and video_meta.fps and video_meta.fps > 0) else None
     memory_summary = PlayerIdentityMemory(match_id, store=st).get_memory_summary()
@@ -345,6 +429,10 @@ def build_canonical_player_mapping_workspace(
                 "player_candidate_count": 0,
                 "tracklet_candidate_count": 0,
                 "exclusion_count": 0,
+                "run_health": "UNINITIALIZED",
+                "staleness_status": None,
+                "reconciliation_error": None,
+                "reconciliation_warnings": [],
             },
             "teams": [
                 {
@@ -714,7 +802,7 @@ def resolve_overlay_identity_map(
     st.get_job(job_id, match_id=match_id)
     out_dir = st.get_job_output_dir(match_id, job_id)
     video_meta = st.get_video_metadata(match_id)
-    roster = RosterManager(st).get_roster(match_id)
+    roster = RosterManager(st).read_roster(match_id)
     teams_by_id = {t.team_id: t for t in roster.teams}
     players_by_id = {p.player_id: p for p in roster.players if p.status == "active"}
     dec_by_trk = get_job_decision_state_map(match_id, job_id, store=st)

@@ -68,7 +68,7 @@ def compute_player_analytics(
     video_meta = st.get_video_metadata(match_id)
     fps = float(video_meta.fps) if (video_meta and video_meta.fps and video_meta.fps > 0) else None
 
-    roster = RosterManager(st).get_roster(match_id)
+    roster = RosterManager(st).read_roster(match_id)
     teams_by_id = {t.team_id: t for t in roster.teams}
     players_by_id = {p.player_id: p for p in roster.players}
     dec_by_trk = get_job_decision_state_map(match_id, job_id, store=st)

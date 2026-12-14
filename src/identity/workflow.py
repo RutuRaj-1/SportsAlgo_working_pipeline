@@ -81,7 +81,7 @@ def check_identity_staleness(
     if cur_refs != (man.get("reference_checksums") or {}):
         reasons.append("Match reference image library changed since last candidate indexing.")
 
-    roster = RosterManager(st).get_roster(match_id)
+    roster = RosterManager(st).read_roster(match_id)
     if man.get("roster_updated_at") and roster.updated_at != man.get("roster_updated_at"):
         reasons.append("Match team/player roster changed since last candidate generation.")
 
@@ -231,7 +231,7 @@ def list_enriched_tracklets_for_job(
 
     idx_data = json.loads(idx_path.read_text(encoding="utf-8"))
     dec_by_trk = get_job_decision_state_map(match_id, job_id, store=st)
-    roster = RosterManager(st).get_roster(match_id)
+    roster = RosterManager(st).read_roster(match_id)
     teams_by_id = {t.team_id: t for t in roster.teams}
     players_by_id = {p.player_id: p for p in roster.players}
     staleness = check_identity_staleness(match_id, job_id, store=st)

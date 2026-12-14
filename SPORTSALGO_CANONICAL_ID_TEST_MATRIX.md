@@ -1,0 +1,180 @@
+# SportsAlgo Canonical Player Identity Backend: Test Matrix
+
+Baseline `07cb9ed`. Phase numbers match `SPORTSALGO_CANONICAL_ID_IMPLEMENTATION_PLAN.md`; defect IDs match
+`SPORTSALGO_CANONICAL_ID_BACKEND_AUDIT.md`.
+
+Rules: tests use temporary storage roots (`tmp_path` / `SPORTSALGO_DATA_ROOT`), never `data/sportsalgo_local/`.
+Real-match checks run against a scratch copy. A result counts only if the command was executed.
+
+## 1. Baseline results (executed 2026-12-14)
+
+| Suite | Command | Result |
+|---|---|---|
+| Python | `python -m pytest tests -q -p no:cacheprovider --ignore=tests/validation` | 315 passed, 0 failed, 0 skipped (149 s) |
+| Frontend unit | `cd frontend && npm test` | 15 passed, 0 failed |
+| Frontend types | `cd frontend && npx tsc -b --noEmit` | exit 0 |
+
+### 1.1 Existing identity coverage (collected test counts)
+
+| File | Tests | Covers |
+|---|---|---|
+| `test_lineage_and_integrity.py` | 8 | Stage 5/6 lineage, `UNIQUE(track_id, frame_id)` |
+| `test_video_evidence_sampling.py` | 12 | Evidence sampling, provenance, staleness |
+| `test_identity_workflow.py` | 5 | Identity generation (includes 1 live-GPU E2E) |
+| `test_player_memory.py` | 10 | Review projection, gallery, quarantine, rebuild |
+| `test_identity_memory.py` | 36 | Research memory helpers reused by production |
+| `test_shadow_reconciliation.py` | 5 (796 lines, scenario-style) | Both paths, causal leakage, idempotency, staleness |
+| `test_identity_reconciliation.py` | 13 | Research reconciliation graph (disconnected from production) |
+| `test_candidate_generator.py` / `test_multi_cue_fusion.py` | 12 / 9 | Research cues (disconnected) |
+| `test_canonical_player_mapping.py` | 2 (585 lines) | Canonical workspace, gaps |
+| `test_diagnostic_fixes.py` | 4 | Canonical initialization states |
+| `test_end_to_end_canonical_overlay.py` | 2 | Overlay identity map |
+| `test_ground_truth_and_evaluation.py` / `test_ground_truth_dataset.py` | 5 / 4 | GT service, evaluation, leakage |
+| `test_security_and_reliability.py` | 2 | Upload validation, restart persistence |
+| Frontend `reconciliationWorkflow`, `trackletsWorkflow`, `evaluationWorkflow` | 15 total | View states, action gating, API clients |
+
+### 1.2 Coverage gaps found by the audit (no existing test)
+
+| Gap | Defect/Risk | Planned test |
+|---|---|---|
+| Canonical view shows the real reconciliation run health | D2 | T-1.4 (done) |
+| Corrupt run is not reported as NOT_RUN | D3 | T-1.5 (done) |
+| RETROSPECTIVE tracklet candidates mid-match | D1 | T-2.1 |
+| Legacy review records across two jobs with the same track_id | D4 | T-6.7 |
+| Crash between audit append and decisions.json write | D5 | T-5.6, T-6.3 |
+| GET requests do not write roster/knowledge/preprocessing files | D6 | T-1.7 (done) |
+| Cross-process concurrent writers | R2 | T-3.4 |
+| Reconciliation on 513 tracklets within a time budget (baseline measured: 838 s) | R4 | T-8.4 |
+
+### 1.3 Real-data probe baseline (scratch copy of `match_5e40ba80`, RETROSPECTIVE, defaults)
+
+Re-run this probe after Phase 2 to show D1 fixed: 282 candidates; source tracklet start times 275.6–300.8 s
+only; gap buckets 0–2: 90, 2–5: 71, 5–10: 60, 10–15: 35, 15–20: 19, 20–30: 7; idempotent re-run 5.7 s.
+
+## 2. Planned tests by phase
+
+Legend for type: U = unit, I = integration (temp store, FastAPI TestClient), E = end-to-end on a scratch copy of
+real data, F = frontend.
+
+### Phase 1: Contracts — implemented
+
+Files: `tests/test_canonical_identity_contracts.py` (T-1.1–T-1.3), `tests/test_canonical_state_handling.py`
+(T-1.4–T-1.7). "Fails at 07cb9ed" was demonstrated by running the file against unmodified HEAD.
+
+| ID | Type | Test | Pass condition | Result |
+|---|---|---|---|---|
+| T-1.1 | U/I | Legacy 1.0.0 rows (hand-written + real rows from `submit_identity_decision`) parse into `IdentityEvent`; reader is read-only; future/unknown/truncated rows reported; schema-2 validation | No field loss; append order kept; log digest unchanged | Pass |
+| T-1.2a | U | ID allocated from founding event, not members | Same ID and number after adding members and binding roster; forged ID rejected | Pass |
+| T-1.2b | U | Display numbers | Log-order 1,2,3…; never reused after merge or retire | Pass |
+| T-1.2c | U | Replay after restart | Two replays of the same events give identical allocations | Pass |
+| T-1.2d | U | Merge survivor | Earliest-allocated survives regardless of argument order; `superseded_by_*` + history kept; idempotent | Pass |
+| T-1.2e | U | Split | Source keeps ID/number; departing part gets ID from the split event; idempotent | Pass |
+| T-1.2f | U | Retired identity | Cannot be merged, split or reused | Pass |
+| T-1.3 | U | `CanonicalIdentity` / `TrackletIdentityResolution` invariants | VERIFIED ⇔ roster binding; AMBIGUOUS lists conflicts; persistent ≠ UNKNOWN; UNKNOWN ⇔ no cid | Pass |
+| T-1.4 | I | Workspace/summary with fresh, STALE_MEMORY_REVISION, changed-evidence and no run | Real status, timestamp and exclusion count; stale never READY (fails at 07cb9ed) | Pass |
+| T-1.5 | I | Checksum failure, unparseable manifest, dangling pointer; overlay with corrupt run | CORRUPT + error + run ID, never NOT_RUN (fails at 07cb9ed) | Pass |
+| T-1.6 | I | Public keys of `/identity/summary`, `/canonical-players` | Superset of keys captured at 07cb9ed | Pass |
+| T-1.7 | I | 9 service reads + 12 GET routes | `roster/`, `knowledge/`, `preprocessing/` hashes and mtimes unchanged (fails at 07cb9ed) | Pass |
+| D13 | I | Candidates route while memory not READY (inside T-1.4 changed-evidence test) | HTTP 200, no `NameError` (fails without the import) | Pass |
+
+### Phase 2: Memory
+
+| ID | Type | Test | Pass condition |
+|---|---|---|---|
+| T-2.1 | I | 10-min synthetic job, A ends at 120 s, B starts at 138 s | TRACKLET candidate A→B in CAUSAL **and** RETROSPECTIVE |
+| T-2.2 | I | Same with a 35 s gap | No Path 1 candidate; exclusion `EXCEEDED_SHORT_WINDOW` |
+| T-2.3 | U | Boundary 30.0 s inclusive, 30.001 s excluded | As stated |
+| T-2.4 | U | Expiry anchored on tracklet `last_timestamp_s` | Last crop at 100 s but tracklet ends at 115 s → still present at 140 s |
+| T-2.5 | U | Cache expiry never changes the gallery | Gallery SHA unchanged across replays |
+| T-2.6 | I | Incremental refresh equals full rebuild | Same `memory_revision` |
+| T-2.7 | I | Tracklet↔tracklet cannot-link projected | Appears in `get_cannot_link_history` |
+
+### Phase 3: Evidence orchestration
+
+| ID | Type | Test | Pass condition |
+|---|---|---|---|
+| T-3.1 | I | `POST /identity/generate` async | 202 in <1 s; job record and progress events |
+| T-3.2 | I | Kill and resume | No duplicate crops; manifest SHA equals an uninterrupted run |
+| T-3.3 | U | Identical inputs | Identical evidence manifest SHA |
+| T-3.4 | I | Two processes write reviews concurrently | No lost or interleaved audit lines; both events present |
+| T-3.5 | I | Synthetic-only tracklet | `NO_GENUINE_OBSERVATIONS`; never in the gallery |
+
+### Phase 4: Candidates and ranking
+
+| ID | Type | Test | Pass condition |
+|---|---|---|---|
+| T-4.1 | U | Exit/entry position and velocity from genuine rows only | Synthetic rows ignored |
+| T-4.2 | I | Every candidate has `cue_breakdown` + `cue_reliabilities` | Schema check |
+| T-4.3 | I | Physically impossible pair | Excluded `IMPOSSIBLE_MOTION` with numbers in the explanation |
+| T-4.4 | I | Spatial cues disabled | Ranking identical to the Phase 2 baseline |
+| T-4.5 | U | Ambiguity margin | Top-2 within 0.04 → both flagged |
+| T-4.6 | U | No probability wording | `similarity_is_probability=False`; score labelled `UNCALIBRATED_HEURISTIC` |
+
+### Phase 5: Canonical store
+
+| ID | Type | Test | Pass condition |
+|---|---|---|---|
+| T-5.1 | U | Union-find from link events | A~B, B~C → one identity {A,B,C} |
+| T-5.2 | U | Transitive cannot-link | A~B, B~C, A≠C → AMBIGUOUS with explanation |
+| T-5.3 | U | Temporal overlap inside a component | AMBIGUOUS |
+| T-5.4 | U | Revoke and split | Revoking B~C → {A,B},{C} |
+| T-5.5 | I | Delete projections and rebuild | Byte-identical identities and decisions |
+| T-5.6 | I | Simulated crash after audit append | Startup repair makes decisions.json consistent |
+| T-5.7 | I | Stage 1–9 Parquet hashes | Unchanged after any number of rebuilds |
+| T-5.8 | I | Overlay map | PROVISIONAL never shows a roster name |
+| T-5.9 | I | Legacy-only event log | New store view equals the old decisions-based view |
+
+### Phase 6: Review events and APIs
+
+| ID | Type | Test | Pass condition |
+|---|---|---|---|
+| T-6.1 | I | Link A→B (18 s gap), empty roster | One PROVISIONAL identity, 2 members |
+| T-6.2 | I | Assign to a roster player | VERIFIED; gallery admits samples |
+| T-6.3 | I | Idempotent retry | Same event ID; no duplicate row |
+| T-6.4 | I | Link overlapping tracklets | 409 unless `acknowledge_conflict`, which is recorded |
+| T-6.5 | I | Link against an existing cannot-link | 409 |
+| T-6.6 | I | No automatic confirmation | Reconciliation run produces 0 events |
+| T-6.7 | I | Same track_id in two jobs | Both legacy records retained (D4) |
+| T-6.8 | I | New Phase 6 GET routes | Same side-effect-free check as T-1.7 |
+| T-6.9 | I | `/reviews` without job_id | Warning in the response (D8) |
+| T-6.10 | I | Pagination on `/canonical-identities` | Totals and offsets correct with 513 identities |
+
+### Phase 7: Evaluation
+
+| ID | Type | Test | Pass condition |
+|---|---|---|---|
+| T-7.1 | U | Pairwise link precision/recall, false merge/split | Hand-computed fixture values |
+| T-7.2 | U | Empty bucket | `INSUFFICIENT_GROUND_TRUTH`, not 0 |
+| T-7.3 | I | Blindness | GT service never opens `identity_reconciliation/`, `identity_canonical/`, `player_candidates/` |
+| T-7.4 | I | DRAFT dataset rejected | 409 |
+| T-7.5 | I | Split leakage | HOLDOUT sharing a video with DEVELOPMENT rejected |
+
+### Phase 8: End to end
+
+| ID | Type | Test | Pass condition |
+|---|---|---|---|
+| T-8.1 | E | Full chain on a scratch copy of `match_5e40ba80` | Script exit 0 |
+| T-8.2 | E | Stage 1–9 hashes before and after | Equal |
+| T-8.3 | E | Restart then rebuild | Same revisions |
+| T-8.4 | E | Reconciliation wall-clock, 513 tracklets | Recorded; budget ≤60 s set in Phase 10 |
+| T-8.5 | E | Re-run reconciliation | `idempotent_reuse=true` |
+| T-8.6 | E | Real data untouched | No writes under `data/sportsalgo_local/` |
+
+### Phase 9: Frontend
+
+| ID | Type | Test | Pass condition |
+|---|---|---|---|
+| T-9.1 | F | Link action available on TRACKLET candidates | Enabled only when no conflict |
+| T-9.2 | F | Distinct ID badges | `track_`, `cid_` and roster labels never mixed |
+| T-9.3 | F | AMBIGUOUS view | Conflict list rendered; confirm disabled |
+| T-9.4 | F | API client routes | Exact URLs and payloads |
+| T-9.5 | F | `tsc -b` | exit 0 |
+
+### Phase 10: Real-match improvement
+
+| ID | Type | Test | Pass condition |
+|---|---|---|---|
+| T-10.1 | E | HOLDOUT evaluation before and after | Report with both numbers |
+| T-10.2 | U | Calibrator fit only on DEVELOPMENT | Leakage guard enforced |
+| T-10.3 | E | Review-to-projection latency | ≤2 s on 513 tracklets |
+| T-10.4 | U | Auto-confirm stays disabled | No code path sets it true |

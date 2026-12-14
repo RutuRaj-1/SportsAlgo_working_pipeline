@@ -12,12 +12,17 @@ from .canonical_mapping import (
     summarize_canonical_tracklet_states,
 )
 from .contracts import (
+    CANONICAL_IDENTITY_SCHEMA_VERSION,
     IDENTITY_CONTRACT_SCHEMA_VERSION,
+    CanonicalIdentity,
+    CanonicalIdentityState,
     CanonicalPlayerRef,
     DetectionRef,
     IdentityAssociationContract,
     TrackletLineageSummary,
+    TrackletIdentityResolution,
     TrackletRef,
+    allocate_canonical_identity_id,
     build_tracklet_contract,
 )
 from .evaluation import (
@@ -41,6 +46,15 @@ from .ground_truth import (
     GroundTruthIdentity,
     GroundTruthLabelStatus,
     GroundTruthTrackletAnnotation,
+)
+from .identity_events import (
+    IDENTITY_EVENT_SCHEMA_VERSION,
+    CanonicalIdentityLedger,
+    IdentityEvent,
+    IdentityEventLog,
+    IdentityEventType,
+    parse_identity_event,
+    read_identity_events,
 )
 from .human_review import (
     IdentityDecisionState,
@@ -79,6 +93,18 @@ from .workflow import (
 )
 
 __all__ = [
+    "CANONICAL_IDENTITY_SCHEMA_VERSION",
+    "CanonicalIdentity",
+    "CanonicalIdentityLedger",
+    "CanonicalIdentityState",
+    "IDENTITY_EVENT_SCHEMA_VERSION",
+    "IdentityEvent",
+    "IdentityEventLog",
+    "IdentityEventType",
+    "TrackletIdentityResolution",
+    "allocate_canonical_identity_id",
+    "parse_identity_event",
+    "read_identity_events",
     "ANALYTICS_SCHEMA_VERSION",
     "CANDIDATE_SCHEMA_VERSION",
     "CANONICAL_MAPPING_SCHEMA_VERSION",

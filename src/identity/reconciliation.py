@@ -28,6 +28,7 @@ from src.pipeline.image_artifacts import atomic_write
 from src.storage.local_store import (
     LocalStorageService,
     StorageConflictError,
+    StorageError,
     StorageNotFoundError,
     StorageValidationError,
     _utc_now,
@@ -850,7 +851,7 @@ class ShadowReconciliationService:
                 fps_hint=fps_hint,
             )
 
-        roster = RosterManager(self.store).get_roster(self.match_id)
+        roster = RosterManager(self.store).read_roster(self.match_id)
         teams_by_id = {t.team_id: t for t in roster.teams}
         active_players = {p.player_id: p for p in roster.players if p.status == "active"}
         conflicted_jerseys = {(c.team_id, c.jersey_number): c for c in roster.jersey_conflicts}
@@ -1604,7 +1605,7 @@ class ShadowReconciliationService:
 
     def _resolve_canonical_context(self, job_id: str) -> Dict[str, Any]:
         """Load authoritative roster, tracklet spans, active decisions, and cannot-link sets once per request."""
-        roster = RosterManager(self.store).get_roster(self.match_id)
+        roster = RosterManager(self.store).read_roster(self.match_id)
         players_by_id = {p.player_id: p for p in roster.players}
         teams_by_id = {t.team_id: t for t in roster.teams}
         decisions_by_trk = get_job_decision_state_map(self.match_id, job_id, store=self.store)
