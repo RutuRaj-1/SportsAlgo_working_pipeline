@@ -89,7 +89,7 @@ membership on top of this ledger.
 
 ---
 
-## Phase 2: Hierarchical identity memory
+## Phase 2: Hierarchical identity memory — 2.1 DONE, 2.2–2.4 open
 
 **Objective.** Make the rolling and persistent memory correct for completed-match (RETROSPECTIVE) use and
 cheaper to refresh. Do not redesign it.
@@ -99,15 +99,25 @@ cheaper to refresh. Do not redesign it.
 | Reuse | `player_memory.PlayerIdentityMemory`, `rolling_memory.RollingAppearanceMemory`/`replay_evidence`, `memory_sources` |
 | Change | `rolling_memory.py`, `reconciliation.py` (Path 1 call site), `player_memory.py` (`_decision_projection` reads Phase 1 events) |
 | Depends on | Phase 1 (event reader) |
-| Risks | Changing replay semantics invalidates existing run IDs. Mitigation: bump `RECONCILIATION_SCHEMA_VERSION`; old runs are reported STALE, not deleted. |
+| Risks | Changing replay semantics invalidates existing run IDs. Mitigation (as built in 2.1): `RECONCILIATION_ALGORITHM_VERSION = "2.1.0"` is part of the run signature and manifest; runs without it (pre-2.1) report `STALE_ALGORITHM_VERSION` and are kept, not deleted. `RECONCILIATION_SCHEMA_VERSION` (record format) is unchanged. |
 
 **Tasks**
 
-- **2.1** Fix D1. For RETROSPECTIVE queries, replay the rolling cache up to each query's
-  `first_seen_timestamp` (same cutoff as CAUSAL, but keeping review labels). Replay once in media-time order
-  with a sweep, not once per query (R4).
-- **2.2** Anchor expiry on the tracklet's true `last_timestamp_s` from `tracklets_index.json`, not the last
-  evidence-crop timestamp (R6). Record both in the cache entry.
+- **2.1 (DONE)** Fix D1. `rolling_memory.ChronologicalRollingReplay` advances one `RollingAppearanceMemory`
+  through media time; Path 1 calls `advance_to(min(as_of, query.first_seen))` once per query in
+  non-decreasing order, in both modes (RETROSPECTIVE keeps review labels, CAUSAL strips them). Each evidence
+  sample is applied once per run; the state equals a fresh `replay_evidence` at every cutoff (tested), and a
+  decreasing cutoff rebuilds rather than returning a later state. Window, entry cap and byte budget are
+  unchanged. Path 1 no longer calls `retrieve_recent_tracklets`, which re-verified the memory manifest
+  (including a full video hash) for every query (R4). The public method is kept for compatibility.
+  **Necessary correction found by the real-match benchmark:** temporal validity used evidence-crop times
+  (≤5 crops), so 262 of 2,390 candidates paired tracklets that were on screen together. Spans now use the
+  union of the crop extent and the full tracklet-index extent; co-present candidates dropped to 0.
+- **2.2** Anchor rolling-cache expiry on the tracklet's true `last_timestamp_s` from `tracklets_index.json`,
+  not the last evidence-crop timestamp (R6). Record both in the cache entry. (2.1 fixed temporal *validity*
+  with true extents; cache *expiry* still uses crop times, which can drop an earlier tracklet whose last crop
+  is >30 s before the query even though the tracklet itself ended <30 s before. This is a recall limitation, not a
+  validity one.)
 - **2.3** Project `link_tracklets`, `cannot_link_tracklets` and `revoke` events into memory: cannot-link becomes
   tracklet↔tracklet as well as tracklet↔player. A confirmed gallery is still admitted only via a roster binding.
 - **2.4** Incremental refresh (R1): skip the rebuild when the event delta touches no gallery-affecting fields.
@@ -354,8 +364,8 @@ roster; a confirm action on a cannot-link pair stays disabled.
 
 ---
 
-## Next task (Phase 2, not started)
+## Next task (Phase 2, Task 2.2, not started)
 
-Phase 1 is complete. The next task is **Phase 2, Task 2.1**: fix D1 so RETROSPECTIVE reconciliation replays the
-rolling cache up to each query's `first_seen_timestamp` in a single media-time sweep, with tests T-2.1 to T-2.3
-and a re-run of the scratch-copy probe baseline (TEST_MATRIX §1.3). Do not start it without approval.
+Phase 1 and Task 2.1 are complete. The next task is **Task 2.2**: anchor rolling-cache expiry on each
+tracklet's true `last_timestamp_s` (R6), with tests T-2.4 and a re-run of the scratch-copy benchmark
+(TEST_MATRIX §1.3, §2.1 baseline). Do not start it without approval.

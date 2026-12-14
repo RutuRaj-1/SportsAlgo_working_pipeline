@@ -214,7 +214,7 @@ Identifier levels in practice:
 
 | ID | Severity | Location | Defect | Failure scenario |
 |---|---|---|---|---|
-| D1 | High | `reconciliation.py:1218` → `rolling_memory.replay_evidence` | In RETROSPECTIVE mode with no `as_of_timestamp`, the recent-tracklet cache is replayed to the end of the match, so it holds only tracklets seen in the final 30 s. Every query is compared against those. Measured (§3.1): on the 301.6 s night match, every one of the 58 tracklets that got a candidate starts after 275 s; 29,882 comparisons were discarded as `NEGATIVE_TEMPORAL_GAP`. A real 18 s reappearance at minute 2 cannot be proposed in RETROSPECTIVE mode. |
+| D1 | High | `reconciliation.py:1218` → `rolling_memory.replay_evidence` | In RETROSPECTIVE mode with no `as_of_timestamp`, the recent-tracklet cache is replayed to the end of the match, so it holds only tracklets seen in the final 30 s. Every query is compared against those. Measured (§3.1): on the 301.6 s night match, every one of the 58 tracklets that got a candidate starts after 275 s; 29,882 comparisons were discarded as `NEGATIVE_TEMPORAL_GAP`. A real 18 s reappearance at minute 2 cannot be proposed in RETROSPECTIVE mode. **Fixed 2026-12-15 (Phase 2.1, §11).** |
 | D2 | High | `canonical_mapping.py:264–271` | Reads `reconciliation_status`, `created_at`/`updated_at` and `exclusion_count`, which `get_reconciliation_status` never returns (it returns `run_health`, `staleness_status`, `last_updated`, `excluded_candidate_count`). | A STALE or `STALE_MEMORY_REVISION` run shows `reconciliation_status: "READY"`, `last_reconciliation_at: null`, `exclusion_count: 0` in `/identity/summary` and the canonical workspace. |
 | D3 | Medium | `canonical_mapping.py:274` | `except Exception` returns `NOT_RUN`. | A CORRUPT run (which makes `get_reconciliation_candidates` raise) shows as "never run" instead of corrupt. |
 | D4 | Medium | `local_store.save_review` | Keeps one active legacy record per `(match_id, track_id)` with no `job_id`. | Reviewing track 12 in job A, then track 12 in job B, archives A's legacy record. The audit log stays correct; legacy `/reviews` consumers see the wrong state. |
@@ -308,3 +308,85 @@ Reuse everything marked VERIFIED. Add one new authoritative concept and fix the 
 **Phase 1, Tasks 1.1–1.5: canonical identity domain contracts and event schema, the D2/D3 status contract
 fix, and the D6 side-effect-free read paths.**
 Details are in `SPORTSALGO_CANONICAL_ID_IMPLEMENTATION_PLAN.md` §Phase 1.
+
+---
+
+## 11. Phase 2.1 result (2026-12-15): chronological rolling memory (D1, R4)
+
+Sections 1–10 are the Phase 0 baseline and are left as recorded.
+
+### 11.1 Root cause of D1
+
+In `ShadowReconciliationService.generate_tracklet_candidates`, Path 1 called
+`retrieve_recent_tracklets(as_of_timestamp=causal_cutoff, …)` for every query. In CAUSAL mode `causal_cutoff`
+was `min(as_of, query.first_seen)`, which is correct. In RETROSPECTIVE mode it was the global `as_of_timestamp`,
+which defaults to `None`, so `replay_evidence` replayed every sample to the end of the match. Every query was
+therefore compared against the cache of the final 30 s. Each call also ran `PlayerIdentityMemory._ready()`,
+which re-verifies the memory manifest and recomputes its input state (including a SHA-256 of the source
+video), once per query (R4).
+
+### 11.2 Correction
+
+- `rolling_memory.ChronologicalRollingReplay` advances one `RollingAppearanceMemory` through media time.
+  Path 1 calls `advance_to(min(as_of, query.first_seen))` per query in non-decreasing order in both modes.
+  Each sample is applied at most once per run. The state equals a fresh `replay_evidence` at every cutoff
+  (property-tested). Window (30 s), entry cap (256) and byte budget (1 MiB) are unchanged.
+- **Necessary correction found by the benchmark.** Temporal validity used the extent of the ≤5 evidence crops,
+  so the first 2.1 run produced 262 of 2,390 candidates between tracklets that were on screen together. Spans
+  now use the union of crop and tracklet-index extents. Co-present candidates: 262 → 0.
+- `RECONCILIATION_ALGORITHM_VERSION = "2.1.0"` is in the run signature and manifest. Older runs report
+  `STALE_ALGORITHM_VERSION` (canonical views: `STALE`), are not reused, and are not deleted.
+- Unchanged: shadow mode, `auto_confirm_enabled=False`, `NOT_CALIBRATED`, similarity computation, top-K,
+  ambiguity margin, cannot-link and overlap rules, `ALL_ZERO_UNAVAILABLE` reporting, persistent gallery.
+
+### 11.3 Real-match before/after (scratch copy of `match_5e40ba80/job_e9f2f4b9`, RETROSPECTIVE, 30 s window, top-K 5)
+
+| Metric | Baseline (algorithm 1.0.0, Phase 0) | After (algorithm 2.1.0) |
+|---|---|---|
+| Inspected / eligible / ineligible tracklets | 513 / 489 / 24 | 513 / 489 / 24 |
+| Candidates (all tracklet-to-tracklet; no roster) | 282 | 2,371 |
+| Query tracklets with ≥1 candidate | 58 | 477 |
+| Coverage of inspected / eligible | 11.3% / 11.9% | 93.0% / 97.5% |
+| `UNRESOLVED_IDENTITY` tracklets | 431 | 12 |
+| Ambiguous candidates (top-2 margin < 0.04) | 86 | 804 |
+| `NEGATIVE_TEMPORAL_GAP` exclusions | 29,882 | 0 |
+| `TEMPORAL_OVERLAP_CONFLICT` exclusions | 1,099 | 4,010 |
+| Candidates co-present by tracklet-index extent | not measured | 0 |
+| Recent-tracklet examinations | 32,763 | 24,248 |
+| Earliest / latest query start with candidates | 275.6 s / 300.8 s | 0.7 s / 300.8 s |
+| Wall clock, candidate generation | 838 s | 28.4 s (CAUSAL: 31.1 s) |
+| Peak working set | not measured | 1,029 MB (process total, incl. Python and libraries) |
+| Idempotent reuse | 5.7 s | 7.2 s (CAUSAL run: 4.1 s; dominated by memory verification, not Path 1) |
+
+Query tracklets with candidates, by 30 s interval of first appearance. Baseline: 0 in every interval
+before 270 s; all 58 started between 275.6 and 300.8 s.
+
+| Interval (s) | 0–30 | 30–60 | 60–90 | 90–120 | 120–150 | 150–180 | 180–210 | 210–240 | 240–270 | 270–300 | 300–302 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| After | 41 | 48 | 40 | 46 | 51 | 61 | 51 | 46 | 35 | 57 | 1 |
+
+Candidate gap buckets (half-open [lo, hi), 20.0 counted in 15–20 and 30.0 in 20–30):
+
+| Bucket | 0–2 | 2–5 | 5–10 | 10–15 | **15–20** | 20–30 | >30 |
+|---|---|---|---|---|---|---|---|
+| Baseline | 90 | 71 | 60 | 35 | **19** | 7 | 0 |
+| After | 413 | 291 | 381 | 324 | **381** | 581 | 0 |
+
+CAUSAL on the same copy gave the same candidate counts. That is expected: both modes now take the cache at
+the query's own start, and with no reviews there are no labels for RETROSPECTIVE to keep. Source artifacts:
+2,546 files hashed before and after each run, unchanged. Nothing under `data/sportsalgo_local/` was written.
+
+**Interpretation.** The final-30-second restriction is resolved: candidate-generating queries now span the
+whole video. More candidates is **not** better accuracy. Every eligible pair inside the window becomes a
+ranked candidate (top-5, no threshold), a third are flagged ambiguous, and all matches are `Standard Jerseys`
+with all-zero visibility masks. Real-match Re-ID accuracy remains `NOT_MEASURED` until a frozen ground-truth
+dataset exists (Phase 7).
+
+### 11.4 Remaining limitations
+
+- R6 / Task 2.2: cache *expiry* is still keyed on evidence-crop times, which can drop an earlier tracklet whose
+  last crop is >30 s before the query although the tracklet ended <30 s before (a recall loss, not a validity issue).
+- R1 / Task 2.4: every review still triggers a full memory rebuild. Idempotent reuse (4–7 s) is dominated by
+  memory manifest verification, including hashing the video.
+- D7: reconciliation still runs inside the HTTP request (28–31 s here).
+- Tasks 2.3 and 2.4 and Phases 3–10 are open.

@@ -77,17 +77,34 @@ Files: `tests/test_canonical_identity_contracts.py` (T-1.1–T-1.3), `tests/test
 | T-1.7 | I | 9 service reads + 12 GET routes | `roster/`, `knowledge/`, `preprocessing/` hashes and mtimes unchanged (fails at 07cb9ed) | Pass |
 | D13 | I | Candidates route while memory not READY (inside T-1.4 changed-evidence test) | HTTP 200, no `NameError` (fails without the import) | Pass |
 
-### Phase 2: Memory
+### Phase 2: Memory — Task 2.1 implemented
 
-| ID | Type | Test | Pass condition |
+File: `tests/test_rolling_memory_sweep.py` (14 tests). "Fails at ac645b3" was demonstrated by running the file
+with the original `reconciliation.py` (A, B, D fail with missing candidates; G, H, I fail because the sweep
+metrics and algorithm version do not exist). F2 was shown to fail with only the span correction disabled.
+
+| ID | Test (file name) | Pass condition | Result |
 |---|---|---|---|
-| T-2.1 | I | 10-min synthetic job, A ends at 120 s, B starts at 138 s | TRACKLET candidate A→B in CAUSAL **and** RETROSPECTIVE |
-| T-2.2 | I | Same with a 35 s gap | No Path 1 candidate; exclusion `EXCEEDED_SHORT_WINDOW` |
-| T-2.3 | U | Boundary 30.0 s inclusive, 30.001 s excluded | As stated |
-| T-2.4 | U | Expiry anchored on tracklet `last_timestamp_s` | Last crop at 100 s but tracklet ends at 115 s → still present at 140 s |
-| T-2.5 | U | Cache expiry never changes the gallery | Gallery SHA unchanged across replays |
-| T-2.6 | I | Incremental refresh equals full rebuild | Same `memory_revision` |
-| T-2.7 | I | Tracklet↔tracklet cannot-link projected | Appears in `get_cannot_link_history` |
+| T-2.1 | A `test_a_mid_match_18s_reappearance_in_both_modes` (10-min fixture, A ends 120 s, B starts 138 s) | A→B candidate, gap 18.0 s, in CAUSAL and RETROSPECTIVE (fails at ac645b3: RETROSPECTIVE empty) | Pass |
+| T-2.1b | B `test_b_reappearances_throughout_the_video` (pairs at 0–30 s, 280–310 s, 560–598 s) | All three found retrospectively (fails at ac645b3: only the end pair) | Pass |
+| T-2.2 | C `test_c_35s_gap_not_retrieved_by_short_term_memory` | No Path 1 candidate (the earlier tracklet has expired from the cache, so no exclusion row is written) | Pass |
+| T-2.3 | D `test_d_window_boundary_inclusive_at_30s` | 30.0 s gap retrieved, 30.5 s not (fails at ac645b3) | Pass |
+| T-2.1e | E `test_e_causal_has_no_future_information` | No later tracklet as target; no post-cutoff samples or review labels in CAUSAL cache | Pass |
+| T-2.1f | F `test_f_temporal_overlap_remains_excluded` | `TEMPORAL_OVERLAP_CONFLICT`, no candidate | Pass |
+| T-2.1f2 | F2 `test_f2_true_tracklet_extent_blocks_copresent_pairs` | Crop-only gap 15 s but Stage 9 extents overlap → excluded (fails without the span correction) | Pass |
+| T-2.5 | G `test_g_rolling_expiry_preserves_long_term_gallery` (confirmed prototype + static reference) | Memory files byte-identical after both modes; 180 s player reappearance still proposed via Path 2 | Pass |
+| T-2.1h | H `test_h_determinism_idempotency_and_algorithm_invalidation` | Identical ordering; idempotent reuse; pre-2.1 run not reused, reported `STALE_ALGORITHM_VERSION`, kept on disk | Pass |
+| T-2.1i | I `test_i_single_sweep_no_per_query_replay` | `replay_evidence`/`retrieve_recent_tracklets` never called; advance calls = eligible queries; each sample applied ≤1×; memory verification ≤6 calls | Pass |
+| T-2.1j | I `test_i_sweep_state_equals_fresh_replay` (4 parametrisations × 5 seeds × 40 cutoffs, incl. eviction) | Sweep state equals a fresh replay at every cutoff; a decreasing cutoff rebuilds | Pass |
+| T-2.4 | Expiry anchored on tracklet `last_timestamp_s` | Last crop at 100 s but tracklet ends at 115 s → still present at 140 s | Open (Task 2.2) |
+| T-2.6 | Incremental refresh equals full rebuild | Same `memory_revision` | Open (Task 2.4) |
+| T-2.7 | Tracklet↔tracklet cannot-link projected | Appears in `get_cannot_link_history` | Open (Task 2.3) |
+
+### 2.1 Real-match benchmark (scratch copy of `match_5e40ba80/job_e9f2f4b9`, RETROSPECTIVE, window 30 s, top-K 5)
+
+Baseline = TEST_MATRIX §1.3 (algorithm 1.0.0). After = algorithm 2.1.0, 2026-12-15. Full table in the audit
+§11. Re-run after Task 2.2 for comparison: 2,371 candidates from 477 query tracklets (0.7–300.8 s), 0
+co-present candidates, 28.4 s wall clock, idempotent reuse 7.2 s.
 
 ### Phase 3: Evidence orchestration
 

@@ -122,3 +122,60 @@ def replay_evidence(samples, match_id: str, job_id: str, policy: MemoryPolicy,
     if as_of_timestamp is not None:
         cache.expire_before(as_of_timestamp)
     return cache
+
+
+def _replay_sort_key(item):
+    return item["timestamp_seconds"], item["frame_id"], item["sample_id"]
+
+
+class ChronologicalRollingReplay:
+    """Advance one RollingAppearanceMemory through media time for a sequence of query cutoffs.
+
+    ``advance_to(t)`` returns exactly the state that ``replay_evidence(samples, ..., as_of_timestamp=t, mode)``
+    would build from scratch, but applies each evidence sample once across all non-decreasing cutoffs instead of
+    replaying the whole prefix per query. Capacity, byte-budget and window policies are the unchanged
+    RollingAppearanceMemory ones. A decreasing cutoff is still answered correctly by rebuilding from the start
+    (counted in ``rewinds``) rather than returning a later state.
+    """
+
+    def __init__(self, samples, match_id: str, job_id: str, policy: MemoryPolicy,
+                 mode: Literal["CAUSAL", "RETROSPECTIVE"]):
+        if mode not in {"CAUSAL", "RETROSPECTIVE"}:
+            raise ValueError("mode must be CAUSAL or RETROSPECTIVE")
+        self.match_id, self.job_id, self.policy, self.mode = match_id, job_id, policy, mode
+        self._samples = sorted((s for s in samples if s["job_id"] == job_id), key=_replay_sort_key)
+        self.samples_applied = 0
+        self.advance_calls = 0
+        self.rewinds = 0
+        self._reset()
+
+    def _reset(self):
+        self.cache = RollingAppearanceMemory(self.match_id, self.job_id, self.policy)
+        self._position = 0
+        self._as_of = None
+
+    def advance_to(self, as_of_timestamp: float):
+        if as_of_timestamp is None or not math.isfinite(as_of_timestamp) or as_of_timestamp < 0:
+            raise ValueError("Media timestamp must be finite and nonnegative")
+        self.advance_calls += 1
+        if self._as_of is not None and as_of_timestamp < self._as_of:
+            self.rewinds += 1
+            self._reset()
+        while self._position < len(self._samples):
+            sample = self._samples[self._position]
+            if sample["timestamp_seconds"] > as_of_timestamp:
+                break
+            if self.mode == "CAUSAL":
+                sample = {key: value for key, value in sample.items() if key not in {"player_id", "team_id", "review_id"}}
+                sample["canonical_player_id"] = None
+            self.cache.add_or_update_tracklet(sample)
+            self._position += 1
+            self.samples_applied += 1
+        self.cache.expire_before(as_of_timestamp)
+        self._as_of = as_of_timestamp
+        return self.cache.get_recent_tracklets()
+
+    def get_statistics(self):
+        return {"strategy": "CHRONOLOGICAL_SWEEP", "evidence_samples": len(self._samples),
+                "samples_applied": self.samples_applied, "advance_calls": self.advance_calls,
+                "rewinds": self.rewinds}

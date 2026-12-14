@@ -40,10 +40,16 @@ from .evidence_provenance import STAGE2B, STAGE9, artifact_hash
 from .human_review import IdentityDecisionState, get_job_decision_state_map, list_review_audit_history
 from .memory_sources import feature_space, load_tracklet_evidence
 from .player_memory import PlayerIdentityMemory, _digest
-from .rolling_memory import MemoryPolicy, json_bytes
+from .rolling_memory import ChronologicalRollingReplay, MemoryPolicy, json_bytes
 from .roster_manager import RosterManager
 
 RECONCILIATION_SCHEMA_VERSION = "1.0.0"
+# Algorithm revision of candidate generation. Part of every run signature, so runs produced by an earlier
+# algorithm are never reused as current runs and are reported STALE_ALGORITHM_VERSION.
+#   1.0.0 (implicit, no field): RETROSPECTIVE Path 1 replayed the rolling cache to the end of the match (D1).
+#   2.1.0: Path 1 uses one chronological sweep; each query sees the cache as of its own first_seen time.
+#          Temporal validity (gap/overlap/co-presence) uses the full tracklet-index extent, not crop times.
+RECONCILIATION_ALGORITHM_VERSION = "2.1.0"
 DEFAULT_AMBIGUITY_MARGIN = 0.04
 
 
@@ -141,6 +147,19 @@ def _extract_tracklet_span(
         f1 = max(frame_list)
         t0 = min(pts_list)
         t1 = max(pts_list)
+        # Evidence crops (<= 5 per tracklet) cover only part of a tracklet. Temporal validity (gap, overlap,
+        # co-presence) must use the tracklet's full Stage 9 extent, otherwise tracklets that were on screen
+        # at the same time can look sequential. Widen to the tracklet-index extent when it is valid.
+        idx_f0, idx_f1 = (trk_meta or {}).get("first_frame"), (trk_meta or {}).get("last_frame")
+        idx_t0 = _require_valid_ts((trk_meta or {}).get("first_timestamp_s"))
+        idx_t1 = _require_valid_ts((trk_meta or {}).get("last_timestamp_s"))
+        if (
+            isinstance(idx_f0, int) and isinstance(idx_f1, int) and 0 <= idx_f0 <= idx_f1
+            and idx_t0 is not None and idx_t1 is not None and idx_t0 <= idx_t1
+        ):
+            f0, f1 = min(f0, idx_f0), max(f1, idx_f1)
+            t0, t1 = min(t0, idx_t0), max(t1, idx_t1)
+            sources.add("tracklet_index_extent")
         if t1 < t0:
             return TrackletSpanSummary(
                 job_id=job_id,
@@ -720,6 +739,7 @@ class ShadowReconciliationService:
     ) -> Tuple[str, Dict[str, Any]]:
         input_sig = {
             "schema_version": RECONCILIATION_SCHEMA_VERSION,
+            "reconciliation_algorithm_version": RECONCILIATION_ALGORITHM_VERSION,
             "match_id": self.match_id,
             "job_id": job_id,
             "memory_scope_id": mem_manifest["memory_scope_id"],
@@ -902,6 +922,16 @@ class ShadowReconciliationService:
                 raise StorageNotFoundError(
                     f"Target tracklet(s) not found in job '{job_id}': {unknown_targets[:5]}"
                 )
+
+        # Path 1 rolling memory: ONE chronological sweep over the job's replay samples for the whole run.
+        # Queries are visited in non-decreasing first_seen order, so each advance only applies new samples.
+        rolling_sweep = ChronologicalRollingReplay(
+            mem_manifest["replay_samples"],
+            self.match_id,
+            job_id,
+            MemoryPolicy.model_validate(effective_policy),
+            cfg.reconciliation_mode,
+        )
 
         ordered_tracklets = sorted(
             evidence.tracklets,
@@ -1216,13 +1246,15 @@ class ShadowReconciliationService:
             # Path 1: Short-Term Recent Tracklet Retrieval (Rolling Cache)
             # Supports 15-20s disappearances without propagating canonical IDs!
             # -----------------------------------------------------------------
-            recent_res = self.retrieve_recent_tracklets(
-                job_id,
-                as_of_timestamp=causal_cutoff,
-                mode=cfg.reconciliation_mode,
-                max_short_window_seconds=short_window_sec,
+            # The rolling cache is always taken at the query's own first_seen time (bounded by as_of_timestamp
+            # when given), in both modes. RETROSPECTIVE differs from CAUSAL only in keeping review labels in
+            # the cache; it must not read the end-of-match cache (D1).
+            recent_cutoff = (
+                min(float(cfg.as_of_timestamp), float(q_span.first_seen_timestamp))
+                if cfg.as_of_timestamp is not None
+                else float(q_span.first_seen_timestamp)
             )
-            recent_entries = recent_res.get("tracklets", [])
+            recent_entries = rolling_sweep.advance_to(recent_cutoff)
             recent_examined_total += len(recent_entries)
 
             for rec in recent_entries:
@@ -1429,6 +1461,8 @@ class ShadowReconciliationService:
                 sum(1 for c in candidates_out if c["candidate_type"] == ReconciliationCandidateType.TRACKLET_REAPPEARANCE_CANDIDATE.value)
             ),
             "conflict_exclusions": int(len(exclusions_out)),
+            "reconciliation_algorithm_version": RECONCILIATION_ALGORITHM_VERSION,
+            "rolling_memory_replay": rolling_sweep.get_statistics(),
             "candidate_generation_seconds": gen_duration,
             "persistence_seconds": 0.0,
             "persisted_bytes": 0,
@@ -1483,6 +1517,7 @@ class ShadowReconciliationService:
             "top_k": int(cfg.top_k),
             "ambiguity_margin": float(cfg.ambiguity_margin),
             "input_signature": input_sig,
+            "reconciliation_algorithm_version": RECONCILIATION_ALGORITHM_VERSION,
             "calibration_status": safety["calibration_status"],
             "shadow_mode": True,
             "auto_confirm_enabled": False,
@@ -1573,6 +1608,14 @@ class ShadowReconciliationService:
             staleness = "STALE"
             run_health = "STALE_MEMORY_REVISION"
             warnings.append("Identity memory revision changed since this reconciliation run was generated.")
+        run_algorithm = man.get("reconciliation_algorithm_version") or "1.0.0"
+        if run_algorithm != RECONCILIATION_ALGORITHM_VERSION:
+            staleness = "STALE"
+            run_health = "STALE_ALGORITHM_VERSION"
+            warnings.append(
+                f"Run was generated by reconciliation algorithm {run_algorithm}; current is "
+                f"{RECONCILIATION_ALGORITHM_VERSION}. Re-run reconciliation."
+            )
 
         out_dir = output_directory(self.store, self.match_id, job_id)
         ev_sha = artifact_hash(out_dir / EVIDENCE_MANIFEST)
@@ -1591,6 +1634,8 @@ class ShadowReconciliationService:
             "reconciliation_mode": man["reconciliation_mode"],
             "as_of_timestamp": man.get("as_of_timestamp"),
             "max_short_window_seconds": man.get("max_short_window_seconds"),
+            "reconciliation_algorithm_version": run_algorithm,
+            "current_reconciliation_algorithm_version": RECONCILIATION_ALGORITHM_VERSION,
             "calibration_status": man["calibration_status"],
             "shadow_mode": man["shadow_mode"],
             "candidate_count": man["candidate_count"],
