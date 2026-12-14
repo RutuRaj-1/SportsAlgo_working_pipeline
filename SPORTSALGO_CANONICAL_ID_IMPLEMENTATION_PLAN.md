@@ -89,7 +89,7 @@ membership on top of this ledger.
 
 ---
 
-## Phase 2: Hierarchical identity memory — 2.1 DONE, 2.2–2.4 open
+## Phase 2: Hierarchical identity memory — 2.1 and 2.2 DONE, 2.3–2.4 open
 
 **Objective.** Make the rolling and persistent memory correct for completed-match (RETROSPECTIVE) use and
 cheaper to refresh. Do not redesign it.
@@ -113,11 +113,17 @@ cheaper to refresh. Do not redesign it.
   **Necessary correction found by the real-match benchmark:** temporal validity used evidence-crop times
   (≤5 crops), so 262 of 2,390 candidates paired tracklets that were on screen together. Spans now use the
   union of the crop extent and the full tracklet-index extent; co-present candidates dropped to 0.
-- **2.2** Anchor rolling-cache expiry on the tracklet's true `last_timestamp_s` from `tracklets_index.json`,
-  not the last evidence-crop timestamp (R6). Record both in the cache entry. (2.1 fixed temporal *validity*
-  with true extents; cache *expiry* still uses crop times, which can drop an earlier tracklet whose last crop
-  is >30 s before the query even though the tracklet itself ended <30 s before. This is a recall limitation, not a
-  validity one.)
+- **2.2 (DONE)** Anchor rolling-cache expiry on the tracklet's last **genuine** observation (R6). Note:
+  `tracklets_index.json` `last_timestamp_s` spans synthetic rows too, so it is *not* used as the anchor.
+  `GenuineRetentionIndex` is built from Stage 9 rows with `is_synthetic is False` (frame/FPS, the index
+  convention); genuine intervals whose gap is <= the window form one retention segment.
+  `RetentionAnchoredRollingMemory` (subclass of `RollingAppearanceMemory`) expires an entry when
+  `now - end_of_its_sample's_genuine_segment > window` (inclusive, 1e-9), evicts by the genuine observation
+  known *at the current time*, and falls back to the crop-time rule (reported) when Stage 9 is unusable or a
+  tracklet has no genuine rows. Crop capture times stay as provenance (`last_evidence_timestamp`). Full-extent
+  overlap checks from 2.1 are unchanged (they include synthetic rows, which is conservative). Algorithm
+  `2.2.0`; the run signature records `rolling_retention_anchor` and `rolling_retention_status`. The legacy path
+  (`retention=None`) is unchanged, so identity-memory snapshots and revisions do not move.
 - **2.3** Project `link_tracklets`, `cannot_link_tracklets` and `revoke` events into memory: cannot-link becomes
   tracklet↔tracklet as well as tracklet↔player. A confirmed gallery is still admitted only via a roster binding.
 - **2.4** Incremental refresh (R1): skip the rebuild when the event delta touches no gallery-affecting fields.
@@ -364,8 +370,8 @@ roster; a confirm action on a cannot-link pair stays disabled.
 
 ---
 
-## Next task (Phase 2, Task 2.2, not started)
+## Next task (Phase 2, Task 2.3, not started)
 
-Phase 1 and Task 2.1 are complete. The next task is **Task 2.2**: anchor rolling-cache expiry on each
-tracklet's true `last_timestamp_s` (R6), with tests T-2.4 and a re-run of the scratch-copy benchmark
-(TEST_MATRIX §1.3, §2.1 baseline). Do not start it without approval.
+Phase 1 and Tasks 2.1–2.2 are complete. The next task is **Task 2.3**: project the Phase 1 identity events
+(`link_tracklets`, `cannot_link_tracklets`, `revoke`) into identity memory, with tests T-2.7. Nothing writes those
+events yet (Phase 6), so 2.3 is reader-side only and needs fixtures. Do not start it without approval.

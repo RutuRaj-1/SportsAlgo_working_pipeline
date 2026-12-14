@@ -262,8 +262,27 @@ def _setup_prompt08_workspace(
                 rejected_observation_counts={},
             )
         )
-        f0, f1 = min(valid_frames), max(valid_frames)
-        t0, t1 = min(valid_ts), max(valid_ts)
+        # Optional synthetic (backfilled/interpolated) Stage 9 rows: no detection index, no embedding, no crop.
+        # Like the real tracklet index, the tracklet extent spans genuine and synthetic rows.
+        synthetic_frames = sorted(int(f) for f in spec.get("synthetic_frames", []))
+        for sf in synthetic_frames:
+            s9_rows.append(
+                {
+                    "frame_id": sf,
+                    "track_id": tid,
+                    "x1": 10.0,
+                    "y1": 10.0,
+                    "x2": 70.0,
+                    "y2": 130.0,
+                    "conf": 0.0,
+                    "box_source": "backfill",
+                    "is_synthetic": True,
+                    "track_confidence": 0.5,
+                    "src_det_idx": -1,
+                }
+            )
+        f0, f1 = min(valid_frames + synthetic_frames), max(valid_frames + synthetic_frames)
+        t0, t1 = min(valid_ts + [f / fps for f in synthetic_frames]), max(valid_ts + [f / fps for f in synthetic_frames])
         idx_tracklets.append(
             {
                 "tracklet_id": trk_id,
@@ -278,7 +297,7 @@ def _setup_prompt08_workspace(
                 "unique_observed_frames": len(set(valid_frames)),
                 "observation_count": len(raw_samples),
                 "genuine_observation_count": len(raw_samples),
-                "synthetic_observation_count": 0,
+                "synthetic_observation_count": len(synthetic_frames),
                 "span_frames": f1 - f0 + 1,
                 "observed_duration_s": round(len(set(valid_frames)) / fps, 3),
                 "first_to_last_span_s": round(t1 - t0, 3),

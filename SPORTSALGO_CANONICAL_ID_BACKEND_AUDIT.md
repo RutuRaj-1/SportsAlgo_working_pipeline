@@ -237,7 +237,7 @@ Identifier levels in practice:
 | R3 | Reconciliation loads up to 200 candidates per page in `canonical_mapping` for every GET; all canonical views recompute per request. |
 | R4 | Path 1 calls `retrieve_recent_tracklets` (a full replay) once per query tracklet: O(tracklets × samples). Measured: 838 s for 513 tracklets with an empty roster. |
 | R5 | The worker renders the overlay before any identity exists, so the default overlay never has canonical labels; re-render is manual. |
-| R6 | Rolling expiry is keyed on the last *evidence sample* timestamp (≤5 crops per tracklet), not the tracklet's true last frame, so the effective window can be shorter than configured. Needs measurement. |
+| R6 | Rolling expiry is keyed on the last *evidence sample* timestamp (≤5 crops per tracklet), not the tracklet's true last frame, so the effective window can be shorter than configured. Needs measurement. **Fixed 2026-12-15 (Task 2.2, §12).** |
 | R7 | All matches are `Standard Jerseys` with all-zero visibility masks: appearance alone is weak for teammates. Ranking quality on real data is unknown. |
 
 ---
@@ -390,3 +390,92 @@ dataset exists (Phase 7).
   memory manifest verification, including hashing the video.
 - D7: reconciliation still runs inside the HTTP request (28–31 s here).
 - Tasks 2.3 and 2.4 and Phases 3–10 are open.
+
+---
+
+## 12. Task 2.2 result (2026-12-15): rolling-memory expiry anchored on the genuine tracklet end (R6)
+
+### 12.1 Root cause
+
+`RollingAppearanceMemory` keeps one entry per tracklet whose `last_seen_timestamp` is the capture time of its
+latest evidence crop, and expires it when `now − last_seen_timestamp > window`. The sampler keeps at most five
+crops per tracklet, chosen from early, middle and late thirds, so a tracklet stayed in the cache only until 30 s
+after its last crop, not 30 s after it actually left the screen. Capacity eviction used the same crop time.
+The rule was identical in CAUSAL and RETROSPECTIVE. No stored field held the last *genuine* observation:
+`tracklets_index.json` extents include synthetic Stage 7/8 rows, and the authoritative source is Stage 9
+`is_synthetic`.
+
+### 12.2 Correction
+
+| Timestamp | Source | Used for |
+|---|---|---|
+| Evidence crop capture time | Evidence sample `timestamp_seconds` (decoder PTS) | Provenance (`last_evidence_timestamp`), unchanged |
+| Tracklet full extent | `tracklets_index.json` (genuine + synthetic rows) | Gap / overlap / co-presence checks (Task 2.1), unchanged |
+| Last genuine observation | Stage 9 rows with `is_synthetic is False`, frame / FPS | Retention anchor (new) |
+| Query time | Query `first_seen` (bounded by `as_of_timestamp`) | Sweep cutoff (Task 2.1) |
+
+- `GenuineRetentionIndex` holds genuine frame runs per tracklet; runs separated by <= the window form one
+  retention segment. `RetentionAnchoredRollingMemory` (subclass of `RollingAppearanceMemory`) expires an entry
+  when `now − end of the genuine segment containing its latest sample > window` (inclusive). That decision uses
+  only observations up to `now`, so it is causal (property-tested), and the sweep still equals a from-scratch
+  reference replay (tested with capacity and byte limits).
+- Synthetic rows never extend retention. If Stage 9 is not the evidence source, lacks `is_synthetic`, or FPS is
+  unknown, retention is `UNAVAILABLE_*` and the cache keeps the pre-2.2 crop-time rule. A tracklet without
+  genuine rows falls back per tracklet. Both cases are reported.
+- Entry cap (256) and byte budget (1 MiB) unchanged. Capacity eviction now removes the entry with the oldest
+  genuine observation known at the current time, and is counted separately from time expiry.
+- Algorithm `2.2.0`; signature adds `rolling_retention_anchor` and `rolling_retention_status`; 2.1 runs report
+  `STALE_ALGORITHM_VERSION` and are kept. Candidates gain `target_last_evidence_timestamp`,
+  `target_last_genuine_observation_timestamp`, `genuine_temporal_gap_seconds` and
+  `retained_by_genuine_observation_anchor` (additive).
+
+### 12.3 Real-match comparison (scratch copy of `match_5e40ba80/job_e9f2f4b9`, RETROSPECTIVE, 30 s, top-K 5)
+
+| Metric | Task 2.1 (§11) | Task 2.2 |
+|---|---|---|
+| Inspected / eligible / ineligible | 513 / 489 / 24 | 513 / 489 / 24 |
+| Candidates | 2,371 | 2,371 |
+| Query tracklets with candidates | 477 | 477 |
+| Eligible coverage | 97.5% | 97.5% |
+| Unresolved eligible tracklets | 12 | 12 |
+| Ambiguous candidates | 804 | 804 |
+| Negative-gap / overlap exclusions | 0 / 4,010 | 0 / 4,011 |
+| Co-present candidates | 0 | 0 |
+| Recent-tracklet examinations | 24,248 | 24,914 |
+| Time-expired / capacity-evicted cache entries | NOT_MEASURED | 421 / 0 |
+| Tracklets retained beyond their last crop | NOT_MEASURED | 141 |
+| Tracklets without a genuine endpoint (fallback) | NOT_MEASURED | 0 |
+| Candidates recovered by the genuine anchor | — | 74 (in 71 queries) |
+| Peak cache entries / bytes | NOT_MEASURED | 83 / 302,212 |
+| Query start range with candidates | 0.7–300.8 s | 0.7–300.8 s |
+| RETROSPECTIVE / CAUSAL wall clock | 28.4 s / 31.1 s | 20.5 s / 22.7 s |
+| Peak process working set | 1,029 MB | 1,037 MB (CAUSAL 1,048 MB) |
+| Idempotent reuse | 7.2 s | 3.8 s (CAUSAL 4.3 s) |
+
+Query tracklets with candidates by 30 s interval are unchanged: 41, 48, 40, 46, 51, 61, 51, 46, 35, 57, 1.
+Gap buckets 0–2 / 2–5 / 5–10 / 10–15 / **15–20** / 20–30 / >30 s: 2.1 = 413 / 291 / 381 / 324 / **381** / 581 / 0;
+2.2 = 403 / 284 / 366 / 316 / **370** / 632 / 0.
+
+**Interpretation.** Totals did not change because top-5 per query was already saturated: the 74 recovered
+candidates replaced lower-ranked ones. All 74 have genuine gaps of 20–30 s. On this video the "late" crop is
+usually close to the tracklet end (lag 0.07–12 s among recovered pairs), so the correction only matters near
+the window edge here; no 15–20 s candidate was recovered. The faster 2.2 timings (20.5 s vs 28.4 s) come from single runs
+on a shared machine; run-to-run variance was not measured, so no speed-up is claimed. The new work (one Stage 9
+read, per-entry expiry checks over <= 83 entries) did not cause a measurable regression. Accuracy remains `NOT_MEASURED`.
+
+Recovered examples. Same-person status is unknown without labels; all used the `ALL_ZERO_UNAVAILABLE`
+unmasked fallback, and all passed full-extent overlap checks.
+
+| Query | Source | Query start | Source last crop | Source last genuine | Crop-rule gap (2.1: expired) | Genuine gap (2.2: eligible) | Similarity, rank |
+|---|---|---|---|---|---|---|---|
+| trk_1098 | trk_0937 | 217.80 s | 181.87 s | 193.83 s | 35.93 s | 23.97 s | 0.866, 5 |
+| trk_1102 | trk_0937 | 218.53 s | 181.87 s | 193.83 s | 36.67 s | 24.70 s | 0.762, 2 (ambiguous) |
+| trk_200041 | trk_1089 | 279.73 s | 242.83 s | 251.17 s | 36.90 s | 28.57 s | 0.918, 3 |
+
+### 12.4 Remaining limitations
+
+- CAUSAL is an offline causal replay: evidence crops were selected after the whole tracklet was known, and the
+  full-extent overlap check uses each tracklet's final extent. It is not a live-streaming guarantee.
+- Genuine-observation times use frame / FPS while crop times use decoder PTS; equal for this constant-frame-rate
+  video, not verified for variable-frame-rate input.
+- R1 / Task 2.4 (full memory rebuild per review), Task 2.3 (identity-event projection), D7 (synchronous HTTP).

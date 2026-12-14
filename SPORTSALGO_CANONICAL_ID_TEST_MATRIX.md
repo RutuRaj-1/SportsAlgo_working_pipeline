@@ -96,7 +96,7 @@ metrics and algorithm version do not exist). F2 was shown to fail with only the 
 | T-2.1h | H `test_h_determinism_idempotency_and_algorithm_invalidation` | Identical ordering; idempotent reuse; pre-2.1 run not reused, reported `STALE_ALGORITHM_VERSION`, kept on disk | Pass |
 | T-2.1i | I `test_i_single_sweep_no_per_query_replay` | `replay_evidence`/`retrieve_recent_tracklets` never called; advance calls = eligible queries; each sample applied ≤1×; memory verification ≤6 calls | Pass |
 | T-2.1j | I `test_i_sweep_state_equals_fresh_replay` (4 parametrisations × 5 seeds × 40 cutoffs, incl. eviction) | Sweep state equals a fresh replay at every cutoff; a decreasing cutoff rebuilds | Pass |
-| T-2.4 | Expiry anchored on tracklet `last_timestamp_s` | Last crop at 100 s but tracklet ends at 115 s → still present at 140 s | Open (Task 2.2) |
+| T-2.4 | Expiry anchored on the genuine tracklet end | See Task 2.2 table below | Pass (Task 2.2) |
 | T-2.6 | Incremental refresh equals full rebuild | Same `memory_revision` | Open (Task 2.4) |
 | T-2.7 | Tracklet↔tracklet cannot-link projected | Appears in `get_cannot_link_history` | Open (Task 2.3) |
 
@@ -105,6 +105,34 @@ metrics and algorithm version do not exist). F2 was shown to fail with only the 
 Baseline = TEST_MATRIX §1.3 (algorithm 1.0.0). After = algorithm 2.1.0, 2026-12-15. Full table in the audit
 §11. Re-run after Task 2.2 for comparison: 2,371 candidates from 477 query tracklets (0.7–300.8 s), 0
 co-present candidates, 28.4 s wall clock, idempotent reuse 7.2 s.
+
+### Phase 2: Memory — Task 2.2 implemented
+
+File: `tests/test_genuine_retention.py` (19 tests). Against the Task 2.1 code (`e815d45`), A, B and C fail with the
+premature-expiry symptom ("expired at its last crop instead of its genuine end"); the others fail on missing
+2.2 fields/classes; D passes on both, as expected. `tests/test_canonical_player_mapping.py` fixture gained an
+optional `synthetic_frames` spec (Stage 9 rows with `is_synthetic=True`, included in the index extent).
+
+| ID | Test | Pass condition | Result |
+|---|---|---|---|
+| T-2.2a | A sparse evidence, long trajectory (crops 80–100 s, genuine end 120 s, query 138 s) | Candidate in both modes; gap 18 s; last crop 100 s kept as provenance; genuine end 120 s; flagged as retained by the genuine anchor; not confirmed | Pass |
+| T-2.2b | B long active trajectory (0–100 s, crops 0–10 s) | Query at 115 s retrieved; query at 50 s (while active) excluded `TEMPORAL_OVERLAP_CONFLICT` | Pass |
+| T-2.2c | C boundary | Genuine gap 30.0 s retrieved, 30.5 s not | Pass |
+| T-2.2d | D 35 s after genuine end | No recent-tracklet candidate | Pass |
+| T-2.2e | E synthetic tail (genuine end 120 s, synthetic to 140 s, query 160 s) | No candidate; genuine end 120 s; full extent still 140 s | Pass |
+| T-2.2f | F sparse evidence vs overlapping trajectories | `TEMPORAL_OVERLAP_CONFLICT`, no candidate | Pass |
+| T-2.2g | G CAUSAL: integration + property test (6 random worlds × 60 cutoffs, gaps up to 40 s) | No future targets; membership equals a rule computed from observations <= t only; exposed genuine time <= t | Pass |
+| T-2.2h | H sweep vs reference `replay_evidence(..., retention)` (3 policies incl. cap 3 and 6 KB budget × 2 modes × 5 seeds) | Identical state at every cutoff; no rewinds | Pass |
+| T-2.2i | I entry cap and byte budget | Never exceeded; capacity eviction counted separately from time expiry; evicted entries not resurrected | Pass |
+| T-2.2j | J persistent gallery | Memory files and review log byte-identical; confirmed player still proposed via Path 2 | Pass |
+| T-2.2k | K invalid FPS / overlapping / inverted intervals rejected; missing and inconsistent endpoints fall back to crop time (counted); Stage 9 not the evidence source / no `is_synthetic` / no FPS → explicit `UNAVAILABLE_*` | As stated | Pass |
+| T-2.2l | L determinism, signature (`2.2.0`, retention anchor/status), 2.1 runs `STALE_ALGORITHM_VERSION`, not reused, kept | As stated | Pass |
+
+### 2.2 Real-match benchmark (scratch copy, RETROSPECTIVE, window 30 s, top-K 5)
+
+2,371 candidates from 477 queries (unchanged totals; top-5 was already saturated); 74 candidates in 71 queries
+recovered by the genuine anchor, all with genuine gaps of 20–30 s; 0 co-present; 20.5 s wall clock; full table
+in audit §12.
 
 ### Phase 3: Evidence orchestration
 

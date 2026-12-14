@@ -18,6 +18,7 @@ from time import perf_counter
 from typing import Any, Dict, Iterable, List, Literal, Optional, Sequence, Set, Tuple
 
 import numpy as np
+import pyarrow.parquet as pq
 from pydantic import BaseModel, Field
 
 from src.exp_det_track.identity_reconciliation import ReconciliationMode
@@ -40,7 +41,8 @@ from .evidence_provenance import STAGE2B, STAGE9, artifact_hash
 from .human_review import IdentityDecisionState, get_job_decision_state_map, list_review_audit_history
 from .memory_sources import feature_space, load_tracklet_evidence
 from .player_memory import PlayerIdentityMemory, _digest
-from .rolling_memory import ChronologicalRollingReplay, MemoryPolicy, json_bytes
+from .rolling_memory import ChronologicalRollingReplay, GenuineRetentionIndex, MemoryPolicy, json_bytes
+from .tracklet_layer import make_tracklet_id
 from .roster_manager import RosterManager
 
 RECONCILIATION_SCHEMA_VERSION = "1.0.0"
@@ -49,7 +51,9 @@ RECONCILIATION_SCHEMA_VERSION = "1.0.0"
 #   1.0.0 (implicit, no field): RETROSPECTIVE Path 1 replayed the rolling cache to the end of the match (D1).
 #   2.1.0: Path 1 uses one chronological sweep; each query sees the cache as of its own first_seen time.
 #          Temporal validity (gap/overlap/co-presence) uses the full tracklet-index extent, not crop times.
-RECONCILIATION_ALGORITHM_VERSION = "2.1.0"
+#   2.2.0: Rolling-cache expiry is anchored on the tracklet's last genuine (non-synthetic) Stage 9 observation,
+#          not on its last evidence-crop capture time (R6). Falls back to crop time, reported, when unavailable.
+RECONCILIATION_ALGORITHM_VERSION = "2.2.0"
 DEFAULT_AMBIGUITY_MARGIN = 0.04
 
 
@@ -728,6 +732,36 @@ class ShadowReconciliationService:
                 )
         return conflicts
 
+    @staticmethod
+    def _build_genuine_retention(
+        out_dir: Path,
+        evidence: Any,
+        fps: Optional[float],
+        window_seconds: float,
+    ) -> Tuple[Optional[GenuineRetentionIndex], str]:
+        """Genuine-observation retention index from Stage 9 (``is_synthetic is False`` rows only).
+
+        Returns (None, reason) instead of guessing when Stage 9 cannot be trusted for this evidence, has no
+        synthetic flag, or FPS is unknown; the rolling cache then keeps the pre-2.2 crop-time expiry.
+        """
+        if fps is None or not math.isfinite(float(fps)) or float(fps) <= 0:
+            return None, "UNAVAILABLE_NO_VALID_FPS"
+        stage9 = out_dir / STAGE9
+        if artifact_hash(stage9) != evidence.sources.stage_9_sha256:
+            return None, "UNAVAILABLE_STAGE9_NOT_EVIDENCE_SOURCE"
+        try:
+            schema_names = pq.read_schema(stage9).names
+            if "is_synthetic" not in schema_names:
+                return None, "UNAVAILABLE_NO_SYNTHETIC_FLAG"
+            table = pq.read_table(stage9, columns=["track_id", "frame_id", "is_synthetic"])
+        except (OSError, ValueError) as exc:
+            return None, f"UNAVAILABLE_STAGE9_UNREADABLE: {type(exc).__name__}"
+        frames: Dict[str, List[int]] = {}
+        for tid, fid, synthetic in zip(*(col.to_pylist() for col in table.columns)):
+            if synthetic is False and tid is not None and fid is not None:
+                frames.setdefault(make_tracklet_id(int(tid)), []).append(int(fid))
+        return GenuineRetentionIndex.from_genuine_frames(frames, float(fps), float(window_seconds)), "AVAILABLE"
+
     def _compute_run_id(
         self,
         *,
@@ -736,6 +770,7 @@ class ShadowReconciliationService:
         evidence_sha: str,
         config: ReconciliationConfig,
         effective_policy: Dict[str, Any],
+        retention_status: str = "AVAILABLE",
     ) -> Tuple[str, Dict[str, Any]]:
         input_sig = {
             "schema_version": RECONCILIATION_SCHEMA_VERSION,
@@ -752,6 +787,8 @@ class ShadowReconciliationService:
             "ambiguity_margin": float(config.ambiguity_margin),
             "min_sample_comparisons": int(config.min_sample_comparisons),
             "target_tracklet_ids": sorted(config.target_tracklet_ids) if config.target_tracklet_ids else None,
+            "rolling_retention_anchor": "GENUINE_TRACKLET_OBSERVATION",
+            "rolling_retention_status": retention_status,
         }
         digest = _digest(input_sig)
         return f"recon_{digest[:16]}", input_sig
@@ -807,12 +844,23 @@ class ShadowReconciliationService:
         evidence_sha = artifact_hash(out_dir / EVIDENCE_MANIFEST) or ""
         short_window_sec = float(effective_policy["identity_memory_short_window_seconds"])
 
+        idx_path = out_dir / "identity" / "tracklets_index.json"
+        idx_data = json.loads(idx_path.read_text(encoding="utf-8")) if idx_path.is_file() else {"tracklets": []}
+        video_meta = self.store.get_video_metadata(self.match_id)
+        fps_hint = (
+            float(idx_data.get("fps_verified"))
+            if idx_data.get("fps_verified")
+            else (float(video_meta.fps) if video_meta and video_meta.fps else None)
+        )
+        retention_index, retention_status = self._build_genuine_retention(out_dir, evidence, fps_hint, short_window_sec)
+
         run_id, input_sig = self._compute_run_id(
             job_id=job_id,
             mem_manifest=mem_manifest,
             evidence_sha=evidence_sha,
             config=cfg,
             effective_policy=effective_policy,
+            retention_status=retention_status,
         )
 
         # Deterministic idempotency check
@@ -847,15 +895,7 @@ class ShadowReconciliationService:
         for rej in rejected_items:
             rejected_by_trk.setdefault(rej["tracklet_id"], []).append(rej)
 
-        idx_path = out_dir / "identity" / "tracklets_index.json"
-        idx_data = json.loads(idx_path.read_text(encoding="utf-8")) if idx_path.is_file() else {"tracklets": []}
         trk_meta_by_id = {t["tracklet_id"]: t for t in idx_data.get("tracklets", [])}
-        video_meta = self.store.get_video_metadata(self.match_id)
-        fps_hint = (
-            float(idx_data.get("fps_verified"))
-            if idx_data.get("fps_verified")
-            else (float(video_meta.fps) if video_meta and video_meta.fps else None)
-        )
 
         # Build tracklet spans sorted deterministically in media time
         spans_by_trk: Dict[str, TrackletSpanSummary] = {}
@@ -931,7 +971,9 @@ class ShadowReconciliationService:
             job_id,
             MemoryPolicy.model_validate(effective_policy),
             cfg.reconciliation_mode,
+            retention=retention_index,
         )
+        recovered_by_retention = 0
 
         ordered_tracklets = sorted(
             evidence.tracklets,
@@ -1289,6 +1331,11 @@ class ShadowReconciliationService:
                     )
                     continue
 
+                # True when the pre-2.2 crop-time rule would already have expired this entry at the query cutoff.
+                retained_by_anchor = bool(
+                    float(recent_cutoff) - float(rec.get("last_evidence_timestamp", rec.get("last_seen_timestamp")))
+                    > short_window_sec + 1e-9
+                )
                 marked_prev_tuples = [({**p_it, "collection": "RECENT_TRACKLET"}, p_ft) for p_it, p_ft in prev_tuples]
                 cmp_trk = compare_tracklet_evidence(
                     q_samples,
@@ -1351,6 +1398,14 @@ class ShadowReconciliationService:
                         "canonical_player_id": canonical_pid,
                         "source_gallery_type": "RECENT_ROLLING_MEMORY",
                         "temporal_gap_seconds": t_check["gap_seconds"],
+                        "target_last_evidence_timestamp": rec.get("last_evidence_timestamp", rec.get("last_seen_timestamp")),
+                        "target_last_genuine_observation_timestamp": rec.get("last_genuine_observation_timestamp"),
+                        "genuine_temporal_gap_seconds": (
+                            round(float(recent_cutoff) - float(rec["last_genuine_observation_timestamp"]), 6)
+                            if rec.get("last_genuine_observation_timestamp") is not None
+                            else None
+                        ),
+                        "retained_by_genuine_observation_anchor": retained_by_anchor,
                         "retrieved_after_short_window_expiry": False,
                         "appearance_similarity": cmp_trk["appearance_similarity"],
                         "best_exemplar_similarity": cmp_trk["best_exemplar_similarity"],
@@ -1432,6 +1487,8 @@ class ShadowReconciliationService:
 
             for r_idx, cand in enumerate(generated_for_trk, 1):
                 cand["candidate_rank"] = r_idx
+                if cand.get("retained_by_genuine_observation_anchor"):
+                    recovered_by_retention += 1
             candidates_out.extend(generated_for_trk)
 
             if canonical_pid:
@@ -1463,6 +1520,8 @@ class ShadowReconciliationService:
             "conflict_exclusions": int(len(exclusions_out)),
             "reconciliation_algorithm_version": RECONCILIATION_ALGORITHM_VERSION,
             "rolling_memory_replay": rolling_sweep.get_statistics(),
+            "rolling_retention_status": retention_status,
+            "candidates_recovered_by_genuine_retention": int(recovered_by_retention),
             "candidate_generation_seconds": gen_duration,
             "persistence_seconds": 0.0,
             "persisted_bytes": 0,
