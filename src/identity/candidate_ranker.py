@@ -75,7 +75,7 @@ def generate_candidates_for_job(
     tracklets = tracklets_idx.get("tracklets", [])
     trk_features = load_tracklet_feature_map(match_id, job_id, store=st)
 
-    roster = RosterManager(st).get_roster(match_id)
+    roster = RosterManager(st).read_roster(match_id)  # D17: derived identity work must not rewrite roster/knowledge
     teams_by_id = {t.team_id: t for t in roster.teams}
     active_players = [p for p in roster.players if p.status == "active"]
     conflicted_jerseys = {(c.team_id, c.jersey_number): c for c in roster.jersey_conflicts}

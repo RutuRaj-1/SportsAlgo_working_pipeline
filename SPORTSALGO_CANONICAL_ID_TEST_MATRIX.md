@@ -196,6 +196,23 @@ prototypes and a static reference). Gallery work is counted by wrapping `load_tr
 | T-3.4 | I | Two processes write reviews concurrently | No lost or interleaved audit lines; both events present — **Pass (Task 3.3)** |
 | T-3.5 | I | Synthetic-only tracklet | `NO_GENUINE_OBSERVATIONS`; never in the gallery — **Pass (Task 3.1)** |
 
+### Phase 3: Phase 3D safety checks and backlog validation
+
+File: `tests/test_phase3d_safety.py` (5 tests). Each failed on the pre-fix code (B/C: 4 failed before the fixes; D17
+failed with the three `read_roster` calls reverted).
+
+| ID | Test | Pass condition | Result |
+|---|---|---|---|
+| T-3D.B | `sync: true` without `SPORTSALGO_ALLOW_SYNC_IDENTITY` | 403 on both reconciliation routes and generation; nothing executed; with the setting → legacy 200 | Pass |
+| T-3D.C1 | tampered `candidates.jsonl` of a completed run | resubmission → new job (not 200), recomputes and republishes a verifying bundle | Pass |
+| T-3D.C2 | roster player added after a completed reconciliation | new job (not reused); worker reports `MEMORY_STALE` | Pass |
+| T-3D.C3 | evidence manifest changed after a completed generation | `RERUN_RESULT_INVALID` on the same job; regenerated result matches the manifest; then `REUSED_COMPLETED` | Pass |
+| T-3D.D17 | identity generation on a match without team records and with preprocessing | roster, knowledge and preprocessing bytes unchanged; `is_stale` stays false | Pass |
+
+Operational validation (real store, production API + runner, `sync` disabled; audit §18.3): two generation and two
+reconciliation jobs completed; duplicate submissions deduplicated (including via the `/run` alias); completed
+resubmissions returned 200 `REUSED_COMPLETED`; production `sync` returned 403; polling median 13–32 ms.
+
 ### Phase 3: Phase 3C implemented (reconciliation as background jobs)
 
 Files: `tests/test_reconciliation_jobs.py` (14; child entry points in `tests/reconciliation_job_workers.py`) and

@@ -944,3 +944,119 @@ not faster. Single runs; no performance claim.
   the video once more than the synchronous path. One Uvicorn worker, single host, local NTFS/ext4 only; Linux
   runtime not verified. Automatic Stage 9 chaining is not implemented. CAUSAL remains review-constrained offline
   replay. Real-match Re-ID accuracy `NOT_MEASURED`.
+
+## 18. Phase 3D result (2026-12-15): real-match evidence backlog (Task 3.2), safety checks, gallery design (3.4)
+
+### 18.1 Actual state before processing (read-only inspection)
+
+| | Daytime `match_9eacf882/job_b582a02f` | Night Trial 4 `match_a09ff1b0/job_d64aec91` | Legacy `match_5a8abb57/job_6fb903d0` |
+|---|---|---|---|
+| Video | 1920×1200, 2,652 frames @ 28.518 fps (93.0 s) | 1920×1066, 3,103 @ 30 fps (103.4 s) | 1920×1080, 9,049 @ 30 fps (301.6 s) |
+| Stage 9 | 444 tracklets, 59,074 rows (9,410 synthetic), 0 synthetic-only | 204 tracklets, 42,659 rows (4,455 synthetic), 0 synthetic-only | 513 tracklets, 91,302 rows (8,499 synthetic) |
+| Genuine bbox height p10/p50/p90 | 52 / 93 / 179 px | 65 / 110 / 191 px | 109 / 158 / 277 px |
+| Stage 2b valid embeddings / genuine Stage 9 rows | 23,615 / 49,664 (47.5 %) | 24,939 / 38,204 (65.3 %) | 79,492 / 82,803 (96.0 %) |
+| Non-zero visibility masks | 8 of 55,826 rows | 2 of 40,886 rows | 0 of 85,857 rows |
+| Stage 2b feature-space metadata | present (`bpbreid_swin6_candidate`, ckpt `ed8820fe…`, 384×128, `stage2b_rgb_imagenet_v1`, `bpbreid_parts_v1`) | present (same) | **absent** (no `sportsalgo.*` schema metadata) |
+| Lineage (Stage 5/6) | available | available | **unavailable** |
+| Models | YOLO26 `401cea9a…`, Swin6 `ed8820fe…`, min crop height 96 | same | same |
+| Roster players / reviews / references | 0 / 0 / 4 | 0 / 0 / 2 | 0 / 0 / 2 |
+| Evidence / memory / reconciliation | none / UNINITIALIZED / none | none / UNINITIALIZED / none | none / UNINITIALIZED / none |
+
+The legacy job is the **same footage** as the reference night match `match_5e40ba80` (identical video SHA
+`2a2ae97b…`, 9,049 frames), which already has a lineage-enabled job (`job_e9f2f4b9`) with feature-space metadata.
+Without that metadata the legacy Stage 2b has no verified feature space (`memory_sources.feature_space` → None), so
+identity memory could not form a compatible scope; with no lineage it stays `lineage_available=false`. It was left
+untouched (no fabricated lineage, no forced workflow) and is superseded by `match_5e40ba80/job_e9f2f4b9`.
+
+### 18.2 Safety checks before the run (§5) and fixes
+
+- A (both POST routes → one submission service) and D/E (resources, ownership, read-only polling): confirmed by
+  the existing Phase 3C tests.
+- **B — defect:** `sync: true` let any production client bypass background execution. Now honoured only with
+  `SPORTSALGO_ALLOW_SYNC_IDENTITY=1` (403 otherwise); `tests/conftest.py` enables it for the suite.
+- **C — defects (each demonstrated by a failing test first):** (1) a reconciliation run bundle failing checksum
+  verification was still reused as a healthy 200 `REUSED_COMPLETED`; reuse now requires the bundle to verify, and
+  the engine recomputes a corrupt deterministic bundle instead of failing; (2) a roster/reference/video change
+  without a memory refresh reused a completed reconciliation; the job fingerprint now includes the cheap match
+  source digest (same one generation uses); (3) a completed generation job was reused after its evidence manifest
+  changed; reuse now requires the on-disk manifest to equal the result's, else `RERUN_RESULT_INVALID`.
+- **D17 — found during the backlog run:** identity generation called `RosterManager.get_roster()` (reference index,
+  candidate ranker, workflow), which materialised team records, rewrote `roster.json` and
+  `operator_knowledge.json`, and **marked input-analysis preprocessing stale** ("Operator knowledge updated") although
+  no operator input changed. Fixed: those three read-only uses now call `read_roster()` (same deterministic IDs;
+  regression test fails on the old code). Effect already applied to the two processed matches (not reverted by hand,
+  no pre-run copies of those operator files exist): daytime — `roster/roster.json` and two default team records
+  created (team names = the match's teams, 0 players), `operator_knowledge.json` rewritten (0 players, same teams),
+  `preprocessing/latest.json` + `runs/ana_221695dca0/input_analysis.json` flagged stale; Night Trial 4 —
+  `roster/roster.json` and `operator_knowledge.json` rewritten (0 players), `preprocessing/latest.json` +
+  `runs/ana_51fb92e89d/input_analysis.json` flagged stale. No roster decision, player, review or reference changed.
+  Re-running input analysis (or clearing the flag) is the user's decision.
+- Remaining (not changed): `GET /matches/{id}/roster` still calls `get_roster()` (writes on a GET; roster-editing
+  page) — record as **D18**, Phase 6/9.
+
+### 18.3 Backlog execution (production API + runner + worker subprocesses; real store; `sync` disabled)
+
+| | Daytime `match_9eacf882` | Night Trial 4 `match_a09ff1b0` |
+|---|---|---|
+| Generation job | `igj_3cc934ae998953697510` | `igj_14d188974bf5e3709cc0` |
+| Submit → 202 / duplicate submit | 0.131 s / 0.019 s `DEDUPLICATED` | 0.053 s / 0.018 s `DEDUPLICATED` |
+| Worker (queue→start, total) | 4.7 s, 162.6 s: sources 68.1, tracklets 87.3, validation 2.0, index 1.7, memory 3.4 | 5.2 s, 176.7 s: sources 52.5, tracklets 118.7, validation 1.0, index 1.6, memory 2.9 |
+| Resubmission after completion | 200 `REUSED_COMPLETED` 0.022 s | 200 `REUSED_COMPLETED` 0.021 s |
+| Tracklets / READY / NO_ELIGIBLE / NO_GENUINE | 444 / 151 / 293 / 0 | 204 / 120 / 84 / 0 |
+| Crops selected (reused / new) | 465 (0 / 465; no prior evidence) | 354 (0 / 354) |
+| Top rejection reasons (observations) | LOW_RESOLUTION 26,157; OUTSIDE_BOUNDED_SHORTLIST 21,508; SYNTHETIC 9,410; INVALID_EMBEDDING 626; TEMPORAL_DIVERSITY 601; APPEARANCE_DIVERSITY 147; CROP_LIMIT 82; BLURRY 78 | OUTSIDE_BOUNDED_SHORTLIST 23,266; LOW_RESOLUTION 13,294; SYNTHETIC 4,455; TEMPORAL_DIVERSITY 518; INVALID_EMBEDDING 516; APPEARANCE_DIVERSITY 206; CROP_LIMIT 41; BLURRY 9 |
+| Selected-crop bbox height p10/p50/p90 | 99 / 118 / 203 px | 100 / 124 / 182 px |
+| Evidence manifest SHA | `609cd706a6888f94…` | `3bea18f399733e7a…` |
+| Visibility masks of selected samples | 465/465 `ALL_ZERO_UNAVAILABLE` | 354/354 `ALL_ZERO_UNAVAILABLE` |
+| Memory | READY `17759c7e…`; prototypes 0, static refs 0, quarantine 758 (465 unverified + 293 no-eligible), replay 465 | READY `b0ee70c8…`; 0 / 0 / 438 (354 + 84), replay 354 |
+| Reconciliation job / run | `irj_93f236140553e9f6ce64` / `recon_02ff792dbc41377d` | `irj_6508ffbb4682243d7fae` / `recon_68bfb30049c3a10c` |
+| Submit / alias duplicate / resubmit | 0.079 s 202 / `DEDUPLICATED` / 200 `REUSED_COMPLETED` 0.133 s | 0.065 s / `DEDUPLICATED` / 200 0.122 s |
+| Worker (start, total, computation) | 5.3 s, 10.2 s, candidate generation 7.6 s; job wall 16.2 s | 5.8 s, 8.9 s, 6.1 s; wall 16.3 s |
+| RETROSPECTIVE, window 30 s, top-5, algorithm 2.3.0 | inspected 444, eligible 151, candidates 644, queries 133 (88.1 %), unresolved eligible 18, ambiguous 180 | 204, 120, 507, 104 (86.7 %), 16, 154 |
+| Exclusions | 1,964: TEMPORAL_OVERLAP_CONFLICT 1,671, NO_COMPATIBLE_VALID_EMBEDDINGS 293 | 1,191: 1,107 / 84 |
+| Invalid co-present candidates | 0 | 0 |
+| Comparison mode | unmasked fallback for 644/644 | 507/507 |
+| `sync: true` in production | 403 | 403 |
+
+Negative-gap exclusions are not a separate reason code: co-present pairs are excluded as
+`TEMPORAL_OVERLAP_CONFLICT`; no candidate has a negative gap.
+
+**Gap buckets (candidates).** `temporal_gap_seconds` = full-extent gap (query first-seen minus target last-seen over the
+whole tracklet extent; the window is enforced on this). `genuine_temporal_gap_seconds` = query cutoff minus the target's
+last *genuine* (non-synthetic) observation timestamp (diagnostic; different timestamp source).
+
+| Bucket (s) | Daytime full / genuine | Night Trial 4 full / genuine |
+|---|---|---|
+| 0–2 | 74 / 74 | 81 / 81 |
+| 2–5 | 88 / 87 | 77 / 77 |
+| 5–10 | 134 / 135 | 114 / 114 |
+| 10–15 | 88 / 88 | 81 / 81 |
+| 15–20 | 103 / 103 | 66 / 66 |
+| 20–30 | 157 / 156 | 88 / 88 |
+| ≥ 30 | 0 / 1 | 0 / 0 |
+
+Observation O-1: one daytime candidate (`trk_1175` → `trk_0007`) has full gap 29.979 s (inside the window) but genuine
+gap 30.471 s; on this non-integer-fps video the two timestamp sources differ by ~0.5 s. Candidate semantics are
+unchanged (window enforced on the full-extent gap); the genuine field is a diagnostic and must be labelled as such.
+Reference night match (`match_5e40ba80`, scratch copy): 15–20 s 370 full / 366 genuine; 20–30 s 632 / 632.
+
+### 18.4 Day vs night evidence (read-only diagnostic; no model, gate or threshold changed)
+
+- Resolution dominates eligibility: the daytime camera sees smaller players (genuine bbox median 93 px vs 110 px
+  Night Trial 4 vs 158 px night match) against the unchanged 96 px gate, so 66 % of daytime tracklets (293/444)
+  have no eligible observation vs 41 % (84/204) for Night Trial 4.
+- Stage 2b produced valid embeddings for only 47.5 % (day) and 65.3 % (Night Trial 4) of genuine Stage 9 rows vs
+  96 % on the night match.
+- Swin6 visibility masks are effectively unavailable everywhere (≤ 8 non-zero rows per job); every candidate uses the
+  flagged unmasked fallback. Feature space is identical and verified across the three modern jobs.
+- Candidate counts across these videos are **not** accuracy comparisons (different footage, durations, resolution and
+  eligibility); real-match Re-ID accuracy remains `NOT_MEASURED`.
+
+### 18.5 Recommended matches for Phase 4/7 work
+
+| Purpose | Match | Why |
+|---|---|---|
+| Blind pilot ground-truth annotation | `match_a09ff1b0/job_d64aec91` (Night Trial 4) | shortest (103 s), 204 tracklets / 120 eligible, full lineage + evidence + memory |
+| Small-player appearance analysis | `match_9eacf882/job_b582a02f` (daytime) | smallest players, 66 % appearance-ineligible tracklets |
+| Motion and spatial cue experiments | `match_9eacf882/job_b582a02f` | the 293 appearance-ineligible tracklets can only be linked by motion/space |
+| Long-gap reappearance evaluation | `match_5e40ba80/job_e9f2f4b9` (night, 302 s) | longest, 2,371 candidates incl. 370/632 in the 15–30 s bands |

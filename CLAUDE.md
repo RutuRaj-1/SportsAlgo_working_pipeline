@@ -53,7 +53,8 @@ Permanent instructions for agents working in this repository. Keep this file sho
    Merge keeps the earliest-allocated identity; split keeps the source identity.
 10. Read paths must be side-effect free. Use `RosterManager.read_roster()` in any GET or projection code;
     `get_roster()` rewrites `roster.json` and operator knowledge (which marks preprocessing stale) and is only
-    for authorised roster writes and identity generation.
+    for authorised roster writes. Identity generation, ranking and reference indexing are derived work and use
+    `read_roster()` (D17).
 11. Identity writes (review append, `decisions.json`, memory publication, reconciliation publication) run under
     `identity_write_section(store, match_id)`. Lock order: `identity_generation_lock` → `REVIEW_MEMORY_LOCK` →
     `identity_writer_lock`; never acquire outward, never hold the writer lock across long computation or while

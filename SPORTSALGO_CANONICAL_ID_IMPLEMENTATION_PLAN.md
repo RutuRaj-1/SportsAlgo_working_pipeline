@@ -160,7 +160,7 @@ retrospective tracklet candidates distributed across the whole match, not only t
 
 ---
 
-## Phase 3: Evidence and gallery integration — Tasks 3.3, 3.1 and 3C DONE
+## Phase 3: Evidence and gallery integration — COMPLETE (3.3, 3.1, 3C, 3.2, 3.4)
 
 **Objective.** Make evidence generation a tracked, resumable job. Let verified identities seed the
 gallery across jobs of the same match, and later across matches.
@@ -196,9 +196,10 @@ gallery across jobs of the same match, and later across matches.
   `ensure_prerequisites` combined workflow: evidence-generation dependency → memory refresh → reconcile. Automatic
   Stage 9 chaining deferred (not default; would need an opt-in hook in `worker_entry`). `sync: true` keeps the
   legacy synchronous path. D7 resolved; D9 consolidated.
-- **3.2** Process the backlog: `match_9eacf882/job_b582a02f` and `match_a09ff1b0/job_d64aec91` have lineage but no
-  evidence. `match_5a8abb57/job_6fb903d0` is a legacy job without lineage and stays marked
-  `lineage_available=false`.
+- **3.2 — DONE (Phase 3D).** Backlog processed through the production background services: daytime
+  `match_9eacf882/job_b582a02f` and Night Trial 4 `match_a09ff1b0/job_d64aec91` now have evidence, READY memory and a
+  RETROSPECTIVE reconciliation run (audit §18). `match_5a8abb57/job_6fb903d0` stays `lineage_available=false` with no
+  verified feature space; it is the same footage as `match_5e40ba80` and is superseded by `job_e9f2f4b9`.
 - **3.3 — DONE (implemented before 3.1, deliberately).** Cross-process file lock for identity writers (R2).
   Order changed so that background identity workers (3.1) are introduced only once filesystem writers are
   coordinated across processes. Implementation: `src/storage/process_lock.py` (`msvcrt.locking` / `fcntl.flock`
@@ -208,8 +209,62 @@ gallery across jobs of the same match, and later across matches.
   (idempotency check, both audit appends, `decisions.json`, memory refresh), memory refresh/rebuild/publication,
   reconciliation run + latest-pointer publication (computed outside the lock, revalidated under it), and
   identity generation (single-flight per match). Reads take no lock. See audit §15 for residual risks.
-- **3.4** Cross-match roster registry design note only (no code): which feature-space fields must match for a
-  gallery to carry over. Implementation is deferred to Phase 10.
+- **3.4 — DONE (design only; implementation deferred to Phase 10).** See "Task 3.4 design: cross-match roster
+  gallery" below.
+
+#### Task 3.4 design: cross-match roster gallery (no code; deferred to Phase 10)
+
+**Identity levels (unchanged and kept separate).**
+
+| Level | Scope | Allocated by | Persists across matches |
+|---|---|---|---|
+| Detection `(job, frame, det_idx)` | one CV job | Stage 1–9 | no |
+| Tracklet `trk_XXXX` | one CV job | Stage 9 | no |
+| Match canonical identity `cid_…` + display number | one match | first allocating human event (`CanonicalIdentityLedger`) | **no** — never transferred, even when a later match looks identical |
+| Verified roster player | registry entry, optionally bound to a `cid_` per match | a human review binding a `cid_`/tracklet to a roster player | yes (the only cross-match identity) |
+
+**Cross-match player registry (future).** A filesystem record per verified player (`registry/players/<rpid>.json`, no
+new database or service), holding stable attributes (name, optional external ID) and a list of per-match
+*memberships*: `{match_id, roster_player_id, team_id, jersey_number, kit, valid_from/to, binding_event_id}`.
+Jersey number, team and kit are **per-match attributes**, never identity keys: a player can change number or kit
+between matches, and two matches can reuse a number. Registry writes are human-review events only (append-only,
+revocable), mirroring invariant 3.
+
+**Galleries.**
+- *Match gallery* (exists): `identity_memory/<scope>/` where `scope = digest(match_id, source_video_sha256,
+  feature_space)`; confirmed prototypes come only from genuine, quality-gated, roster-confirmed tracklets of that
+  match; static references from that match's reference photos.
+- *Optional cross-match trusted gallery* (future): read-only, derived per player from match galleries; each
+  prototype keeps full provenance: `{source_match_id, source_job_id, tracklet_id, sample_id, crop_sha256,
+  evidence_manifest_sha256, memory_revision, binding_event_id, feature_space}`. It never feeds the match ledger
+  directly: a cross-match match is only ever a *candidate* for human review (shadow mode, `NOT_CALIBRATED`).
+
+**Feature-space compatibility (actual fingerprint, `memory_sources.feature_space`).** A prototype may be compared
+across matches only if *all* of these are equal; otherwise it is ineligible (no fallback, no re-normalisation):
+- `checkpoint_sha256` (Swin6 weights; different weights = different embedding space, even with the same
+  architecture) and `backend` (∈ `REID_SWIN_BACKENDS`);
+- `embedding_dimension` (3072 = 6 parts × 512) and the part layout implied by the backend;
+- `preprocessing`: `input_h`, `input_w`, `aspect_preserve`, `imagenet_normalized` (must be true),
+  `preprocessing_version` (`stage2b_rgb_imagenet_v1`), `feature_extraction_version` (`bpbreid_parts_v1`);
+- the comparison policy: vectors are L2-normalised per part in float32 (`embedding_dtype`; float16 storage is
+  allowed because it is upcast before normalisation), masked cosine with the same visibility-mask semantics; when
+  masks are `ALL_ZERO_UNAVAILABLE` the unmasked fallback must be flagged on both sides;
+- `evidence_schema_version` compatible.
+A Stage 2b artifact without `sportsalgo.feature_space` metadata (e.g. legacy `match_5a8abb57/job_6fb903d0`) has an
+unverified feature space and can never contribute or be compared.
+
+**Static references.** Cross-match reuse only for reference *photos* tied to a verified registry player, re-embedded
+under the target feature space (the image is reusable; a stored embedding is reusable only under an identical
+fingerprint). Team/kit references are match-scoped (kits change).
+
+**Quarantine and revocation.** Quarantine is per match and per prototype and propagates: a prototype quarantined
+or revoked in its source match is removed from every derived cross-match gallery (derivation is a projection,
+rebuildable from match galleries + registry events). Revoking a registry binding removes that match's prototypes
+from the player's cross-match gallery; it never rewrites the source match's ledger or review history.
+
+**Explicitly out of scope until evaluated:** automatic cross-match identity transfer, anonymous `cid_` carry-over,
+jersey-number-based linking, and any confirmation from similarity. Prerequisite: blind ground truth on at least two
+matches with the same verified players (Phase 7) to measure whether cross-match appearance similarity is reliable.
 
 **Acceptance criteria:** a client receives 202 within 1 s; progress is visible; killing the API mid-run and
 restarting resumes without duplicating crops; identical inputs give an identical evidence manifest SHA.
@@ -417,9 +472,14 @@ roster; a confirm action on a cannot-link pair stays disabled.
 
 ---
 
-## Next task (Phase 3D, not started)
+## Next task (Phase 4, not started)
 
-Phase 1, Phase 2 (2.1–2.4) and Phase 3 Tasks 3.3, 3.1 and 3C are complete; evidence generation and reconciliation
-both run as persistent, recoverable background jobs (D7 resolved). Next: **Phase 3D** as scoped by the user (e.g.
-3.2 backlog evidence runs, user-executed; 3.4 design note; optional opt-in Stage 9 chaining). Do not start without
+Phase 3 is complete (3.3, 3.1, 3C, 3.2, 3.4). **Recommended first Phase 4 task: 4.0 — Swin6 visibility-mask
+diagnostic (read-only prerequisite).** On every modern job ≤ 8 of ~40–86 k Stage 2b rows have a non-zero
+`part_visibility` mask, so all candidates use the unmasked fallback. Before any multi-cue ranking work, determine on
+a small crop sample from the three matches whether the masks are lost in the Stage 2b producer (export/serialisation)
+or are genuinely zero from the visibility head, without changing models, gates or thresholds. Then Phase 4 multi-cue
+ranking (motion/spatial cues first on the daytime match) and, in parallel, the human pilot ground-truth annotation of
+Night Trial 4 (Phase 7). Prerequisites: D18 (GET roster writes) scheduled for Phase 6/9; strict causal evaluation
+mode (Phase 7); Linux runtime verification of locking/recovery before any Linux deployment. Do not start without
 approval.

@@ -173,10 +173,9 @@ def read_events(store: LocalStorageService, match_id: str, job_id: str, limit: O
 # ---------------------------------------------------------------------------------------------------------------
 # Submission fingerprint (cheap: small files and recorded hashes only; the worker verifies the large artifacts)
 # ---------------------------------------------------------------------------------------------------------------
-def submission_fingerprint(store: LocalStorageService, match_id: str, source_job_id: str,
-                           config: IdentityGenerationConfig) -> Tuple[str, Dict[str, Any]]:
-    job = store.get_job(source_job_id, match_id=match_id)
-    output = store.get_job_output_dir(match_id, source_job_id)
+def match_source_digest(store: LocalStorageService, match_id: str) -> Dict[str, Any]:
+    """Cheap digest of match-level identity sources (no video hashing): recorded video SHA + size, roster
+    content (timestamps excluded) and the reference set. Shared by generation and reconciliation job identity."""
     video = store.get_video_metadata(match_id)
     video_path = store.get_match_video_abs_path(match_id)
     manifest = RosterManager(store).read_roster(match_id)
@@ -189,6 +188,18 @@ def submission_fingerprint(store: LocalStorageService, match_id: str, source_job
                                 key=lambda item: item["player_id"])}
     references = sorted((item["image_id"], item.get("sha256"), item.get("category"))
                         for item in store.list_reference_images(match_id))
+    return {
+        "recorded_video_sha256": video.sha256 if video else None,
+        "video_size_bytes": video_path.stat().st_size if video_path and video_path.is_file() else None,
+        "roster_sha256": hashlib.sha256(_canonical(roster)).hexdigest(),
+        "references_sha256": hashlib.sha256(_canonical(references)).hexdigest(),
+    }
+
+
+def submission_fingerprint(store: LocalStorageService, match_id: str, source_job_id: str,
+                           config: IdentityGenerationConfig) -> Tuple[str, Dict[str, Any]]:
+    job = store.get_job(source_job_id, match_id=match_id)
+    output = store.get_job_output_dir(match_id, source_job_id)
     provenance = {
         "schema_version": SCHEMA_VERSION,
         "match_id": match_id,
@@ -197,10 +208,7 @@ def submission_fingerprint(store: LocalStorageService, match_id: str, source_job
         "pipeline_manifest_sha256": artifact_hash(output / "pipeline_manifest.json"),
         "effective_config_sha256": artifact_hash(output / "effective_config.json"),
         "stage_9_size_bytes": (output / STAGE9).stat().st_size if (output / STAGE9).is_file() else None,
-        "recorded_video_sha256": video.sha256 if video else None,
-        "video_size_bytes": video_path.stat().st_size if video_path and video_path.is_file() else None,
-        "roster_sha256": hashlib.sha256(_canonical(roster)).hexdigest(),
-        "references_sha256": hashlib.sha256(_canonical(references)).hexdigest(),
+        **match_source_digest(store, match_id),
         "request": config.model_dump(mode="json", exclude={"job_id"}),
     }
     return hashlib.sha256(_canonical(provenance)).hexdigest(), provenance
@@ -320,6 +328,18 @@ def _requeue(store: LocalStorageService, match_id: str, job_id: str, *, reason: 
     return "REQUEUED"
 
 
+def _completed_result_valid(store: LocalStorageService, match_id: str, job: JobManifest) -> bool:
+    """A completed generation is reusable only if its result exists and the evidence manifest on disk is the one
+    it published (missing, replaced or tampered evidence -> not reusable)."""
+    from .evidence_contracts import EVIDENCE_MANIFEST
+
+    result = _read_json(job_dir(store, match_id, job.job_id) / "result.json")
+    if not result:
+        return False
+    output = store.get_job_output_dir(match_id, job.configuration["source_job_id"])
+    return artifact_hash(output / EVIDENCE_MANIFEST) == result.get("evidence_manifest_sha256")
+
+
 def submit(store: LocalStorageService, match_id: str, config: IdentityGenerationConfig, *,
            enqueue: Optional[Callable[[Path, str, str], Any]] = None) -> Tuple[int, Dict[str, Any]]:
     """Validate, create or reuse a persistent job, enqueue it, and return (HTTP status, body).
@@ -339,8 +359,19 @@ def submit(store: LocalStorageService, match_id: str, config: IdentityGeneration
             job = read_job(store, match_id, job_id)
             if job.status in ACTIVE:
                 outcome = "DEDUPLICATED"
-            elif job.status == JobStatus.COMPLETED:
+            elif job.status == JobStatus.COMPLETED and _completed_result_valid(store, match_id, job):
                 outcome = "REUSED_COMPLETED"
+            elif job.status == JobStatus.COMPLETED:
+                # Phase 3D: never present a completed job whose published evidence no longer matches its result.
+                try:
+                    with interprocess_lock(ownership_lock_path(store, match_id, job_id), timeout=0.0,
+                                           label="identity job ownership"):
+                        _requeue(store, match_id, job_id, reason="published evidence no longer matches the "
+                                 "completed result; regenerating from verified checkpoints",
+                                 event_type="job_requeued", automatic=False)
+                except StorageLockTimeoutError:
+                    raise StorageConflictError("Identity generation job is busy; retry shortly.") from None
+                outcome, should_enqueue = "RERUN_RESULT_INVALID", True
             else:
                 try:
                     with interprocess_lock(ownership_lock_path(store, match_id, job_id), timeout=0.0,

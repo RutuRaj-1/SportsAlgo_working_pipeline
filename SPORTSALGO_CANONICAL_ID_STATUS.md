@@ -1,13 +1,22 @@
 # SportsAlgo Canonical Player Identity Backend: Status
 
-Last updated: 2026-12-15 (Phase 3 Tasks 3.3, 3.1 and 3C complete). Branch `semiautomated-workflow`; Phase 0 baseline `07cb9ed`.
+Last updated: 2026-12-15 (Phase 3 complete: 3.3, 3.1, 3C, 3.2, 3.4). Branch `semiautomated-workflow`; Phase 0 baseline `07cb9ed`.
 Update this file whenever a plan task lands: task ID, commit, tests run, and result.
 
 ## Current phase
 
 **Phase 1: complete** (`ac645b3`). **Phase 2: complete** — 2.1 (`e815d45`), 2.2 (`aa1186d`), 2.3 (`0da00f6`),
 2.4 (`f7d55ab`). **Phase 3: Task 3.3 complete** (`c35179b`, implemented before 3.1 on purpose); **Task 3.1
-complete** (`57e81cb`); **Phase 3C complete**. Next: **Phase 3D** (as scoped by the user), awaiting approval.
+complete** (`57e81cb`); **Phase 3C complete** (`c5f5d5f`); **Phase 3D complete** (3.2 backlog + 3.4 design).
+**Phase 3 complete.** Next: **Phase 4**, first task 4.0 Swin6 visibility-mask diagnostic (plan), awaiting approval.
+
+Phase 3D delivered: the daytime (`match_9eacf882/job_b582a02f`) and Night Trial 4 (`match_a09ff1b0/job_d64aec91`)
+backlog processed through the production background services (evidence, READY memory, RETROSPECTIVE runs
+`recon_02ff792dbc41377d` / `recon_68bfb30049c3a10c`); legacy `match_5a8abb57` left unprocessed (no lineage, no
+feature-space metadata; same footage as `match_5e40ba80`). Fixed before/while running: production `sync` bypass,
+three completed-reuse validation gaps, and D17 (generation rewrote roster/knowledge and marked preprocessing stale;
+already applied once to the two processed matches, documented, not hand-reverted). Cross-match gallery design in the
+plan (implementation deferred to Phase 10). Audit §18.
 
 Phase 3C delivered: reconciliation as persistent background jobs on the Task 3.1 architecture (`irj_` jobs, CPU
 lane, no GPU slot). Both POST routes share one submission service → 202 (0.09–0.17 s on the real match); explicit
@@ -59,7 +68,8 @@ D2, D3, D6, D10 and the newly found D13. No canonical store, no new write paths 
 ## Headline facts
 
 - Canonical identities on real data: **0**. Reviews on real data: **0**. Roster players on any real match:
-  **0**. Every real match is blocked at `canonical_state = ROSTER_EMPTY`.
+  **0**. Identity evidence + READY memory + a RETROSPECTIVE run now exist for `match_9eacf882` and `match_a09ff1b0`
+  (Phase 3D). Every real match is blocked at `canonical_state = ROSTER_EMPTY`.
 - Reconciliation runs, GT datasets and evaluation runs on real data: **0 / 0 / 0**. (One audit run on a
   scratch copy of `match_5e40ba80`: 838 s, 282 tracklet candidates, all from the last ~26 s of the video,
   which confirmed D1. Phase 2.1 scratch-copy run: 28.4 s, 2,371 candidates from 477 queries across the whole
@@ -67,6 +77,7 @@ D2, D3, D6, D10 and the newly found D13. No canonical store, no new write paths 
 - `REAL_MATCH_REID_ACCURACY = NOT_MEASURED`.
 - Visibility masks: 1,450 of 1,450 evidence samples are `ALL_ZERO_UNAVAILABLE` (unmasked fallback, flagged).
 - Tests at Phase 0 baseline: Python 315 passed; frontend 15 passed; `tsc -b` exit 0.
+- Tests after Phase 3D: Python 473 passed (468 + 5 new), 0 failed; frontend 22 passed; `tsc -b` exit 0; `git diff --check` clean.
 - Tests after Phase 3C: Python 468 passed (454 + 14 new), 0 failed; frontend 22 passed (19 + 3 new); `tsc -b` exit 0; `git diff --check` clean.
 - Tests after Task 3.1: Python 454 passed (439 + 15 new), 0 failed; frontend 19 passed (15 + 4 new); `tsc -b` exit 0; `git diff --check` clean.
 - Tests after Task 3.3: Python 439 passed (414 + 25 new), 0 failed; frontend 15 passed; `tsc -b` exit 0; `git diff --check` clean. Negative control (lock disabled): 7 concurrency tests failed.
@@ -113,6 +124,8 @@ Disconnected research implementations to reuse: `exp_det_track/candidate_generat
 | D14 | Medium | Memory revision depended on whether a previous manifest existed (`MemoryPolicy` default 30 vs 30.0) | 2.4 | Fixed (Task 2.4) |
 | D15 | Medium | Evidence manifest embedded wall-clock timings, so identical inputs never gave an identical manifest SHA | 3.1 | Fixed (Task 3.1) |
 | D16 | Medium | Windows concurrency: `resolve()` returned `\\?\` paths (false path-escape) and `os.replace`/reads hit transient sharing violations | 3C | Fixed (Phase 3C) |
+| D17 | Medium | Identity generation used `get_roster()`: rewrote roster/knowledge and marked preprocessing stale | 3D | Fixed (Phase 3D); already applied once to the two backlog matches (audit §18.2) |
+| D18 | Low | `GET /matches/{id}/roster` calls `get_roster()` (writes on a GET) | 6/9 | Open |
 | D11 | Low | Dead `src/identity.py` shadowed by package | later cleanup (needs user approval) | Open |
 | D12 | Info | Architecture doc out of date | 1 (doc) | Open |
 
@@ -123,7 +136,7 @@ Disconnected research implementations to reuse: `exp_det_track/candidate_generat
 | 0 | Audit and blueprint | Done | This file + audit, plan, test matrix, `CLAUDE.md` |
 | 1 | Domain models and persistence contracts | Done | T-1.1–T-1.7 pass; commit `ac645b3` (pushed) |
 | 2 | Hierarchical memory fixes | Done: 2.1 (`e815d45`), 2.2 (`aa1186d`), 2.3 (`0da00f6`), 2.4 (`f7d55ab`) | 2.1: 14 tests, §11; 2.2: 19, §12; 2.3: 17, §13; 2.4: 26, §14 |
-| 3 | Evidence and gallery orchestration | 3.3 (`c35179b`), 3.1 (`57e81cb`), 3C done; 3.2, 3.4 not started | 3.3: 25 tests, §15; 3.1: 15 + 4, §16; 3C: 14 + 3, §17 |
+| 3 | Evidence and gallery orchestration | Done: 3.3 (`c35179b`), 3.1 (`57e81cb`), 3C (`c5f5d5f`), 3.2 + 3.4 (3D) | §15–§18; 3D: 5 safety tests + operational backlog |
 | 4 | Candidate generation and ranking | Not started | — |
 | 5 | Canonical store and reconciliation | Not started | — |
 | 6 | Review events and APIs | Not started | — |

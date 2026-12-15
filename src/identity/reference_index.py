@@ -168,7 +168,7 @@ def build_reference_embedding_index(
     target_backend = requested_reid_backend or job_manifest.get("reid_backend") or job_cfg.get("reid_backend")
     job_ckpt_sha = expected_checkpoint_sha256 or job_manifest.get("reid_sha256") or job_cfg.get("reid_sha256")
 
-    roster = RosterManager(st).get_roster(match_id)
+    roster = RosterManager(st).read_roster(match_id)  # D17: derived identity work must not rewrite roster/knowledge
     # Map reference asset_id -> linked active PlayerRecord (explicit linkage preferred)
     asset_to_player: Dict[str, PlayerRecord] = {}
     player_by_name_team: Dict[Tuple[str, str], PlayerRecord] = {}

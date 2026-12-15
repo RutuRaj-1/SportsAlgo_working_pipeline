@@ -212,6 +212,9 @@ def _fingerprint(store, match_id, source, request: ReconciliationJobRequest, sta
         "memory_revision": state.get("memory_revision"),
         "review_log_sha256": artifact_hash(audit),
         "dependency_job_id": state.get("dependency_job_id"),
+        # Phase 3D: roster / reference / video changes invalidate memory without moving its pointer until a
+        # refresh, so they must also produce a new execution rather than reuse of a completed one.
+        **gj.match_source_digest(store, match_id),
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
@@ -284,13 +287,18 @@ def submit(store: LocalStorageService, match_id: str, source: str, request: Reco
 
 
 def _run_still_exists(store, match_id, job: JobManifest) -> bool:
+    """Reusable only if the published run bundle still verifies (manifest scope + every artifact checksum)."""
     result = gj._read_json(gj.job_dir(store, match_id, job.job_id) / "result.json") or {}
     run_id = result.get("reconciliation_run_id")
     if not run_id:
         return False
     from .reconciliation import ShadowReconciliationService
 
-    return (ShadowReconciliationService(match_id, store=store)._run_dir(run_id) / "manifest.json").is_file()
+    try:
+        bundle = ShadowReconciliationService(match_id, store=store)._load_run_bundle(run_id)
+    except (StorageConflictError, StorageNotFoundError, StorageValidationError, OSError, ValueError):
+        return False
+    return bundle["manifest"].get("memory_revision") == result.get("memory_revision")
 
 
 def _create(store, match_id, job_id, source, request, key, state) -> None:

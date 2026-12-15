@@ -891,8 +891,15 @@ class ShadowReconciliationService:
 
         # Deterministic idempotency check
         existing_run_dir = self._run_dir(run_id)
+        existing = None
         if not cfg.force_rebuild and (existing_run_dir / "manifest.json").is_file():
-            existing = self._load_run_bundle(run_id)
+            try:
+                existing = self._load_run_bundle(run_id)
+            except StorageConflictError:
+                # Phase 3D: a deterministic run whose bundle fails verification is recomputed and republished
+                # (same run ID, same inputs) instead of blocking every non-forced request.
+                existing = None
+        if existing is not None:
             report("artifact_publication", 0, 1, {"idempotent_reuse": True, "reconciliation_run_id": run_id})
             with identity_write_section(self.store, self.match_id):
                 self._revalidate_publication(out_dir, mem_manifest, evidence_sha)

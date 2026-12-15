@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import os
 import logging
 from pathlib import Path
 from threading import Lock
@@ -1993,6 +1994,20 @@ def archive_match_player(match_id: str, player_id: str):
         raise _handle_storage_error(exc)
 
 
+SYNC_IDENTITY_ENV = "SPORTSALGO_ALLOW_SYNC_IDENTITY"
+
+
+def _require_sync_identity_allowed() -> None:
+    """Phase 3D: ``sync: true`` runs identity work inside the request; production must use background jobs.
+    Honoured only when SPORTSALGO_ALLOW_SYNC_IDENTITY=1 (development / tests; enabled by tests/conftest.py)."""
+    if os.environ.get(SYNC_IDENTITY_ENV, "").strip().lower() not in {"1", "true", "yes"}:
+        raise HTTPException(
+            status_code=403,
+            detail=(f"Synchronous identity execution is disabled; it requires {SYNC_IDENTITY_ENV}=1 "
+                    "(development/testing). Submit without 'sync' to run it as a background job."),
+        )
+
+
 @router.post("/matches/{match_id}/identity/generate")
 def generate_match_identity(match_id: str, payload: Optional[IdentityGenerateRequest] = None):
     """Submit identity evidence generation.
@@ -2017,6 +2032,7 @@ def generate_match_identity(match_id: str, payload: Optional[IdentityGenerateReq
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         return JSONResponse(status_code=code, content=body)
+    _require_sync_identity_allowed()
     return _generate_match_identity_sync(match_id, store, req)
 
 
@@ -2244,6 +2260,7 @@ def run_job_shadow_reconciliation(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         return JSONResponse(status_code=code, content=body)
+    _require_sync_identity_allowed()
     try:
         target_ids = None
         if req.tracklet_id:

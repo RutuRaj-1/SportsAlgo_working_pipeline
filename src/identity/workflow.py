@@ -182,7 +182,7 @@ def _run_identity_generation_locked(
     )
 
     analytics = compute_player_analytics(match_id, job_id, store=st)
-    roster = RosterManager(st).get_roster(match_id)
+    roster = RosterManager(st).read_roster(match_id)  # D17: derived identity work must not rewrite roster/knowledge
     video_meta = st.get_video_metadata(match_id)
     job_manifest = st.get_job_output_manifest(match_id, job_id) or {}
     if read_job_sources(st, match_id, job_id, allow_missing_legacy_video=not extract_crops) != sources:
