@@ -20,7 +20,7 @@ from threading import Lock
 from typing import Any, Dict, List, Optional
 
 import pandas as pd
-from fastapi import APIRouter, File, Form, HTTPException, Query, Response, UploadFile
+from fastapi import APIRouter, Body, File, Form, HTTPException, Query, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field, ValidationError
 
@@ -235,6 +235,11 @@ class AnnotatedVideoRenderRequest(BaseModel):
 
 
 def _handle_storage_error(exc: Exception) -> HTTPException:
+    from src.identity.identity_transactions import IdentityTransactionError
+
+    if isinstance(exc, IdentityTransactionError):
+        # Phase 6: refused identity mutations carry a machine-readable code; nothing was committed.
+        return HTTPException(status_code=exc.http_status, detail=exc.as_detail())
     if isinstance(exc, StorageNotFoundError):
         return HTTPException(status_code=404, detail=str(exc))
     if isinstance(exc, StorageSecurityError):
@@ -1757,7 +1762,11 @@ def list_match_tracklets(
             "tracklets": [],
         }
 
-    reviews_map = {r["track_id"]: r for r in reviews}
+    # D4: a job-scoped review record only applies to its own job; unscoped (pre-Phase 6) records keep the old behaviour.
+    reviews_map = {}
+    for r in sorted(reviews, key=lambda r: r.get("job_id") is not None):
+        if r.get("job_id") in (None, target_job_id):
+            reviews_map[r["track_id"]] = r
     tracks_jsonl, _ = _locate_match_outputs(match_id)
 
     tracklets: List[Dict[str, Any]] = []
@@ -2741,7 +2750,8 @@ def list_job_unassigned_tracklets(
     )
 
 
-@router.post("/matches/{match_id}/jobs/{job_id}/identity/reconciliation/run")
+@router.post("/matches/{match_id}/jobs/{job_id}/identity/reconciliation/run", deprecated=True,
+             description="Deprecated alias (D9) of POST /matches/{match_id}/jobs/{job_id}/identity/reconciliation.")
 def run_job_shadow_reconciliation_alias(
     match_id: str,
     job_id: str,
@@ -2860,20 +2870,44 @@ def list_human_reviews(match_id: str):
         raise _handle_storage_error(exc)
 
 
+def _review_eligible_jobs(store, match_id: str) -> List[str]:
+    """Completed CV jobs of the match with an initialised tracklet index (targets of identity reviews)."""
+    out = []
+    for job in store.list_match_jobs(match_id):
+        if job.get("status") != "completed" or job.get("pipeline_id") == "input_analysis":
+            continue
+        if (store.get_job_output_dir(match_id, job["job_id"]) / "identity" / "tracklets_index.json").is_file():
+            out.append(job["job_id"])
+    return sorted(out)
+
+
 @router.post("/matches/{match_id}/reviews")
 def record_human_review(match_id: str, payload: HumanReviewRequest):
-    from src.identity import resolve_latest_cv_job, submit_identity_decision
+    """Legacy per-tracklet review (Phase 6: same event-first write path as /identity/events).
+
+    D8 compatibility policy when ``job_id`` is omitted: exactly one eligible CV job -> that job, with the warning
+    ``JOB_ID_INFERRED_SINGLE_ELIGIBLE_JOB``; several eligible jobs -> HTTP 422 ``JOB_ID_REQUIRED`` (never an arbitrary
+    or "latest" job); no eligible job -> the pre-CV match-level record only, flagged ``identity_decision_recorded:
+    false`` with the warning ``JOB_ID_OMITTED_NO_CV_JOB``.
+    """
+    from src.identity import submit_identity_decision
 
     store = get_local_store()
+    warnings: List[str] = []
     try:
         store.get_match(match_id)
         target_job_id = payload.job_id
         if not target_job_id:
-            latest = resolve_latest_cv_job(match_id, store=store)
-            if latest:
-                out_dir = store.get_job_output_dir(match_id, latest["job_id"])
-                if (out_dir / "identity" / "tracklets_index.json").is_file():
-                    target_job_id = latest["job_id"]
+            eligible = _review_eligible_jobs(store, match_id)
+            if len(eligible) == 1:
+                target_job_id = eligible[0]
+                warnings.append("JOB_ID_INFERRED_SINGLE_ELIGIBLE_JOB")
+            elif len(eligible) > 1:
+                raise HTTPException(status_code=422, detail={
+                    "code": "JOB_ID_REQUIRED", "committed": False, "eligible_job_ids": eligible,
+                    "message": "This match has several CV jobs with tracklets; job_id is required (D8)."})
+            else:
+                warnings.append("JOB_ID_OMITTED_NO_CV_JOB")
 
         if target_job_id:
             decision = submit_identity_decision(
@@ -2903,9 +2937,21 @@ def record_human_review(match_id: str, payload: HumanReviewRequest):
                 "identity_memory": decision.get("identity_memory"),
                 "previous_decision_id": decision.get("previous_decision_id"),
                 "message": f"Recorded {decision['lifecycle_state']} for {decision['tracklet_id']}.",
+                # Phase 6 additive fields
+                "identity_decision_recorded": True,
+                "warnings": warnings,
+                "commit_status": decision.get("commit_status"),
+                "idempotent_replay": decision.get("idempotent_replay"),
+                "canonical_identity": decision.get("canonical_identity"),
+                "canonical_validation": decision.get("canonical_validation"),
+                "projection_status": decision.get("projection_status"),
+                "projection_recovery_required": decision.get("projection_recovery_required"),
+                "projections": decision.get("projections"),
+                "projection_errors": decision.get("projection_errors"),
             }
 
-        # Fallback for pre-CV review API compatibility (Prompt 03 tests)
+        # Pre-CV review API compatibility (Prompt 03): a match-level record only. It names no CV job or tracklet, so
+        # it is not an identity decision and is not written to the identity audit (D8: never guess a job).
         rec = store.save_review(
             match_id,
             track_id=payload.track_id,
@@ -2925,7 +2971,225 @@ def record_human_review(match_id: str, payload: HumanReviewRequest):
             "decision": rec.action,
             "assigned_player": rec.assigned_player_name,
             "message": f"Review action '{rec.action}' recorded for tracklet #{rec.track_id}.",
+            "identity_decision_recorded": False,
+            "warnings": warnings,
         }
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+# ---------------------------------------------------------------------------
+# Phase 6: Canonical identity events (event-first) and side-effect-free canonical reads
+# ---------------------------------------------------------------------------
+class IdentityRecoveryRequest(BaseModel):
+    action: str = Field(..., description="rebuild_projections or quarantine_torn_audit_tail")
+    reviewer: str = Field(..., min_length=1, max_length=120)
+    expected_audit_sha256: Optional[str] = Field(None, min_length=64, max_length=64)
+
+
+@router.post("/matches/{match_id}/identity/events")
+def submit_canonical_identity_event(match_id: str, payload: Dict[str, Any] = Body(...)):
+    """Append one authoritative identity event (link_tracklets, cannot_link_tracklets, assign_identity_to_roster,
+    merge_identities, split_identity, revoke) and publish the derived projections.
+
+    201: committed now. 200: idempotent replay of an already committed event (same idempotency key and payload).
+    4xx: refused, nothing committed (``detail.code``). ``projection_status=RECOVERY_REQUIRED`` in a 2xx response means
+    the event IS committed and a derived projection still has to be rebuilt (retry or POST /identity/recovery).
+    """
+    from src.identity.identity_transactions import IdentityEventSubmission, submit_identity_event
+
+    try:
+        submission = IdentityEventSubmission.model_validate(payload)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail={
+            "code": "INVALID_REQUEST", "committed": False, "message": "Invalid identity event request.",
+            "errors": json.loads(exc.json(include_url=False))})
+    try:
+        code, body = submit_identity_event(match_id, submission, store=get_local_store())
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+    return JSONResponse(status_code=code, content=body)
+
+
+def _canonical_projection_payload(projection: Dict[str, Any]) -> Dict[str, Any]:
+    content = projection.get("content") or {}
+    return {"status": projection.get("status"), "source": projection.get("source"),
+            "persisted_status": projection.get("persisted_status"), "revision": projection.get("revision"),
+            "initialized": projection.get("persisted_status") == "READY",
+            "last_event_id": content.get("last_event_id"), "event_count": content.get("event_count"),
+            "history_status": content.get("history_status"),
+            "event_log_sha256": (content.get("dependencies") or {}).get("event_log_sha256")}
+
+
+def _identity_list_row(record: Dict[str, Any], players: Dict[str, Any]) -> Dict[str, Any]:
+    from src.identity.canonical_store import display_label
+
+    player = players.get(record.get("roster_player_id"))
+    return {
+        "canonical_identity_id": record["canonical_identity_id"],
+        "display_player_number": record["display_player_number"],
+        "state": record["state"], "trusted": record.get("trusted"),
+        "display_label": display_label(record["state"], record["display_player_number"],
+                                       player_name=player.player_name if player else None,
+                                       jersey_number=player.jersey_number if player else None),
+        "roster_player_id": record.get("roster_player_id"),
+        "roster_player_name": player.player_name if player else None,
+        "member_count": len(record["members"]),
+        "members": [{k: m[k] for k in ("job_id", "tracklet_id", "source_track_id")} for m in record["members"]],
+        "source_job_ids": sorted({m["job_id"] for m in record["members"]}),
+        "conflict_count": len(record["conflicts"]),
+        "conflict_types": sorted({c["type"] for c in record["conflicts"]}),
+        "aliases": record.get("aliases", []),
+        "allocating_event_id": record.get("allocating_event_id"),
+    }
+
+
+def _canonical_read(match_id: str):
+    from src.identity.canonical_store import CanonicalIdentityStore
+    from src.identity.roster_manager import RosterManager
+
+    store = get_local_store()
+    projection = CanonicalIdentityStore(match_id, store=store).current()
+    players = {p.player_id: p for p in RosterManager(store).read_roster(match_id).players}
+    return store, projection, players
+
+
+@router.get("/matches/{match_id}/canonical-identities")
+def list_canonical_identities(
+    match_id: str,
+    state: Optional[str] = Query(None, description="PROVISIONAL, VERIFIED, AMBIGUOUS, or RETIRED/SUPERSEDED for "
+                                                   "inactive allocations; comma-separated"),
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+):
+    """Persistent canonical identities of the match (side-effect free: never builds, migrates or writes)."""
+    try:
+        _, projection, players = _canonical_read(match_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+    content = projection["content"]
+    wanted = {s.strip().upper() for s in state.split(",")} if state else None
+    allowed = {"PROVISIONAL", "VERIFIED", "AMBIGUOUS", "RETIRED", "SUPERSEDED"}
+    if wanted and not wanted <= allowed:
+        raise HTTPException(status_code=422, detail={"code": "INVALID_STATE_FILTER", "allowed": sorted(allowed)})
+    rows = [_identity_list_row(r, players) for r in content["identities"] if not wanted or r["state"] in wanted]
+    if wanted and wanted & {"RETIRED", "SUPERSEDED"}:
+        rows.extend({"canonical_identity_id": a["canonical_identity_id"],
+                     "display_player_number": a["display_player_number"], "state": a["status"], "trusted": False,
+                     "superseded_by_canonical_identity_id": a["superseded_by_canonical_identity_id"],
+                     "retired_by_event_id": a["retired_by_event_id"], "allocating_event_id": a["allocating_event_id"],
+                     "member_count": 0, "members": []}
+                    for a in content["allocations"] if a["status"] in wanted)
+        rows.sort(key=lambda r: r["display_player_number"])
+    return {
+        "match_id": match_id, "projection": _canonical_projection_payload(projection),
+        "state_filter": sorted(wanted) if wanted else None,
+        "total": len(rows), "limit": limit, "offset": offset, "identities": rows[offset: offset + limit],
+        "summary": content["summary"], "unresolved_tracklets": content["summary"]["unresolved_tracklets"],
+    }
+
+
+@router.get("/matches/{match_id}/canonical-identities/{canonical_identity_id}")
+def get_canonical_identity(match_id: str, canonical_identity_id: str):
+    """One canonical identity with members, genuine gaps, supporting events and conflicts. An absorbed (merged)
+    identity resolves to its survivor (``resolved_from_alias``); a retired one is reported, never reused."""
+    from src.identity.identity_events import read_identity_events
+
+    try:
+        store, projection, players = _canonical_read(match_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+    content = projection["content"]
+    allocations = {a["canonical_identity_id"]: a for a in content["allocations"]}
+    if canonical_identity_id not in allocations:
+        raise HTTPException(status_code=404, detail={"code": "CANONICAL_IDENTITY_NOT_FOUND",
+                                                     "canonical_identity_id": canonical_identity_id})
+    chain = [canonical_identity_id]
+    while allocations[chain[-1]]["status"] == "SUPERSEDED":
+        chain.append(allocations[chain[-1]]["superseded_by_canonical_identity_id"])
+    by_cid = {r["canonical_identity_id"]: r for r in content["identities"]}
+    record = by_cid.get(chain[-1])
+    base = {"match_id": match_id, "requested_canonical_identity_id": canonical_identity_id,
+            "resolved_canonical_identity_id": chain[-1] if record else None,
+            "resolved_from_alias": len(chain) > 1, "alias_chain": chain,
+            "allocation": allocations[canonical_identity_id],
+            "projection": _canonical_projection_payload(projection)}
+    if record is None:
+        return {**base, "allocation_status": allocations[chain[-1]]["status"], "identity": None}
+    event_ids = set(record["supporting_event_ids"]) | {record.get("allocating_event_id")}
+    for conflict in record["conflicts"]:
+        event_ids |= set(conflict.get("conflicting_event_ids") or []) | set(conflict.get("supporting_event_ids") or [])
+    events = [e.model_dump(mode="json") for e in read_identity_events(store, match_id).events if e.event_id in event_ids]
+    player = players.get(record.get("roster_player_id"))
+    return {
+        **base, "allocation_status": "ACTIVE",
+        "identity": {**_identity_list_row(record, players), "members": record["members"],
+                     "member_details": record["member_details"], "segment_gaps": record["segment_gaps"],
+                     "conflicts": record["conflicts"], "warnings": record["warnings"],
+                     "temporal_validation_status": record["temporal_validation_status"],
+                     "relationships": record["relationships"], "supporting_event_ids": record["supporting_event_ids"],
+                     "bound_roster_player_ids": record["bound_roster_player_ids"], "history": record["history"],
+                     "roster_binding": ({"player_id": player.player_id, "player_name": player.player_name,
+                                         "jersey_number": player.jersey_number, "team_id": player.team_id}
+                                        if player else None)},
+        "events": events,
+    }
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/tracklets/{tracklet_id}/canonical")
+def get_tracklet_canonical_identity(match_id: str, job_id: str, tracklet_id: str):
+    """Canonical identity of one job-scoped tracklet (``trk_0015`` or ``15``), or its explicit unresolved state."""
+    from src.identity.canonical_store import display_label
+    from src.identity.tracklet_layer import make_tracklet_id
+
+    try:
+        store, projection, players = _canonical_read(match_id)
+        store.get_job(job_id, match_id=match_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+    tid = make_tracklet_id(int(tracklet_id)) if tracklet_id.isdigit() else tracklet_id
+    content = projection["content"]
+    row = next((r for r in (content["tracklets"].get(job_id) or []) if r["tracklet_id"] == tid), None)
+    if row is None:
+        raise HTTPException(status_code=404, detail={"code": "TRACKLET_NOT_FOUND", "job_id": job_id,
+                                                     "tracklet_id": tid})
+    record = next((r for r in content["identities"] if r["canonical_identity_id"] == row["canonical_identity_id"]),
+                  None) if row.get("canonical_identity_id") else None
+    player = players.get(row.get("roster_player_id"))
+    return {
+        "match_id": match_id, "job_id": job_id, "tracklet_id": tid, "source_track_id": row["source_track_id"],
+        "state": row["state"], "canonical_identity_id": row.get("canonical_identity_id"),
+        "display_player_number": row.get("display_player_number"), "roster_player_id": row.get("roster_player_id"),
+        "display_label": display_label(row["state"], row.get("display_player_number"),
+                                       player_name=player.player_name if player else None,
+                                       jersey_number=player.jersey_number if player else None,
+                                       track_id=row["source_track_id"]),
+        "review_lifecycle_state": row.get("review_lifecycle_state"),
+        "identity": _identity_list_row(record, players) if record else None,
+        "projection": _canonical_projection_payload(projection),
+    }
+
+
+@router.get("/matches/{match_id}/identity/projection-status")
+def get_identity_projection_status(match_id: str, include_memory: bool = Query(True)):
+    """Read-only: authoritative log integrity and whether each derived projection includes its whole history."""
+    from src.identity.identity_transactions import identity_projection_status
+
+    try:
+        return identity_projection_status(get_local_store(), match_id, include_memory=include_memory)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.post("/matches/{match_id}/identity/recovery")
+def recover_identity_state(match_id: str, payload: IdentityRecoveryRequest):
+    """Explicit recovery: ``rebuild_projections`` (also initialises the canonical projection of a match) or
+    ``quarantine_torn_audit_tail`` (preserve and remove an incomplete, never-committed final record)."""
+    from src.identity.identity_transactions import recover_match_identity
+
+    try:
+        return recover_match_identity(get_local_store(), match_id, action=payload.action, reviewer=payload.reviewer,
+                                      expected_audit_sha256=payload.expected_audit_sha256)
     except StorageError as exc:
         raise _handle_storage_error(exc)
 

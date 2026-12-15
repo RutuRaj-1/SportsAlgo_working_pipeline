@@ -1,6 +1,6 @@
 # SportsAlgo Canonical Player Identity Backend: Status
 
-Last updated: 2026-12-15 (Phase 5 complete: persistent canonical identity store). Branch `semiautomated-workflow`; Phase 0 baseline `07cb9ed`.
+Last updated: 2026-12-15 (Phase 6 complete: event-first identity transactions and production identity APIs). Branch `semiautomated-workflow`; Phase 0 baseline `07cb9ed`.
 Update this file whenever a plan task lands: task ID, commit, tests run, and result.
 
 ## Current phase
@@ -9,8 +9,33 @@ Update this file whenever a plan task lands: task ID, commit, tests run, and res
 2.4 (`f7d55ab`). **Phase 3: Task 3.3 complete** (`c35179b`, implemented before 3.1 on purpose); **Task 3.1
 complete** (`57e81cb`); **Phase 3C complete** (`c5f5d5f`); **Phase 3D complete** (3.2 backlog + 3.4 design).
 **Phase 3 complete.** **Phase 4A (visibility diagnostic) complete.** **Phase 4.1 (D19) complete.** **Phase 4.2 (D20) complete.**
-**Phase 5 (canonical identity store) complete.** Next (decision): **Phase 6 event-writing APIs**, then a persistent-ID
-annotated video demonstration; awaiting approval.
+**Phase 5 (canonical identity store) complete.** **Phase 6 (identity event APIs, event-first transactions, D4/D5/D8)
+complete.** Next (decision): the first persistent-ID annotated video demonstration with real human decisions; awaiting
+approval.
+
+Phase 6 delivered: `src/identity/identity_transactions.py` and the production identity APIs.
+- **Event-first commit.** The authoritative audit append + fsync is the commit point. Projections follow in a fixed order
+  (decisions/mirror/record view → canonical → memory) and record the history they include. A failure after the commit is
+  reported as `projection_status=RECOVERY_REQUIRED`, never as a failed write.
+- **Torn-log protection.** A lost newline is terminated safely. A torn final record blocks writes until the explicit
+  quarantine (bytes preserved). Interior corruption blocks writes with no automatic repair.
+- **APIs.**
+  - `POST /identity/events` (link, cannot-link, assign, merge, split, revoke) with required `job_id`, idempotency key and
+    reviewer, plus optional expected revision. Positive operations that would create or extend an AMBIGUOUS identity are
+    refused; cannot-link is always recorded.
+  - Side-effect-free `GET /canonical-identities` (paginated, state filter), `/canonical-identities/{cid}` (aliases,
+    retirement, gaps, events, conflicts) and `/jobs/{j}/tracklets/{t}/canonical`.
+  - `GET /identity/projection-status` and `POST /identity/recovery`.
+- **Legacy `/reviews`.** Uses the same write path with the global canonical check.
+- **D4 fixed** (job-scoped review records). **D8 fixed** (422 when several jobs are eligible). **D9** alias deprecated.
+- **Verification.**
+  - Production-API A–B–C acceptance passed.
+  - Process-level crash recovery at all six boundaries (A–F): the event stays committed when the crash is after the append,
+    the lag is detected, startup recovery repairs it, the retry reuses the event, and the final state equals a
+    deterministic replay.
+  - Real matches (scratch copies): reads are side-effect free, every tracklet is UNKNOWN, candidates are identical, and no
+    events were appended.
+  - Audit §23.
 
 Phase 5 delivered: `src/identity/canonical_store.py`, persistent match-scoped canonical identities projected from the
 audit log through the Phase 1 ledger.
@@ -98,6 +123,8 @@ D2, D3, D6, D10 and the newly found D13. No canonical store, no new write paths 
 
 ## Headline facts
 
+- Production identity event APIs exist (Phase 6) but **no real-match decision has been recorded** (by design: the next
+  demonstration uses actual human-inspected relationships).
 - Canonical identities on real data: **0** (no authoritative link/review events exist; the store represents every
   Stage 9 tracklet as UNKNOWN — 513 / 444 / 204 on the three scratch-verified matches). Reviews on real data: **0**. Roster players on any real match:
   **0**. Identity evidence + READY memory + a RETROSPECTIVE run now exist for `match_9eacf882` and `match_a09ff1b0`
@@ -109,6 +136,7 @@ D2, D3, D6, D10 and the newly found D13. No canonical store, no new write paths 
 - `REAL_MATCH_REID_ACCURACY = NOT_MEASURED`.
 - Visibility masks: 1,450 of 1,450 evidence samples are `ALL_ZERO_UNAVAILABLE` (unmasked fallback, flagged).
 - Tests at Phase 0 baseline: Python 315 passed; frontend 15 passed; `tsc -b` exit 0.
+- Tests after Phase 6: Python 563 passed (527 + 36 new: 28 API, 8 process-level crash recovery), 0 failed; frontend 26 passed (22 + 4 new); `tsc -b` exit 0; `git diff --check` clean. Negative controls: torn-log guard disabled → 2/2 torn tests fail; deterministic event IDs + idempotency scan disabled → 5/5 idempotency/acceptance tests fail.
 - Tests after Phase 5: Python 527 passed (492 + 35 new; 1 expectation updated in `test_memory_refresh.py` for the gallery gate), 0 failed; frontend 22 passed; `tsc -b` exit 0; `git diff --check` clean.
 - Tests after Phase 4.2: Python 492 passed (480 + 12 new), 0 failed; frontend 22 passed; `tsc -b` exit 0;
   `git diff --check` clean.
@@ -136,10 +164,10 @@ D2, D3, D6, D10 and the newly found D13. No canonical store, no new write paths 
 | 4 | Candidate Generation | PARTIAL (appearance + time only) | — |
 | 5 | Candidate Ranking | PARTIAL (single cue, uncalibrated) | — |
 | 6 | Reappearance Reconciliation | PARTIAL (whole-video retrieval 2.1, genuine-end retention 2.2; no global consistency yet) | D7 |
-| 7 | Canonical Identity Store | VERIFIED (fixtures): event-sourced projection, global validation, persistence/recovery (Phase 5); no production event writer yet (Phase 6) | — |
-| 8 | Human Review and Governance | PARTIAL (decisions.json rebuildable; write ordering open) | D4, D5 (partial), D8 |
+| 7 | Canonical Identity Store | VERIFIED (fixtures + production API): event-sourced projection, global validation, persistence/recovery (Phase 5); production event writer and read APIs (Phase 6) | — |
+| 8 | Human Review and Governance | VERIFIED (fixtures): event-first transactions, torn-log protection, crash recovery A–F, job-scoped records; no real decisions yet | — |
 | 9 | GT and Re-ID Evaluation | VERIFIED (unit) / NOT MEASURABLE (real) | needs frozen GT |
-| 10 | API and Orchestration | PARTIAL | D7, D9 |
+| 10 | API and Orchestration | PARTIAL (identity event + canonical read APIs done; overlay-map latency open) | D18 |
 
 Disconnected research implementations to reuse: `exp_det_track/candidate_generator.py`,
 `exp_det_track/multi_cue_fusion.py`, `exp_det_track/identity_reconciliation.py`
@@ -152,19 +180,19 @@ Disconnected research implementations to reuse: `exp_det_track/candidate_generat
 | D1 | High | RETROSPECTIVE rolling cache holds only the last 30 s of the match | 2.1 | Fixed (Phase 2.1) |
 | D2 | High | Canonical views read status keys that reconciliation never returns | 1.2 | Fixed (Phase 1) |
 | D3 | Medium | Canonical views swallow errors as `NOT_RUN` | 1.3 | Fixed (Phase 1) |
-| D4 | Medium | Legacy review record keyed by (match, track_id), not job | 6.3 | Open |
-| D5 | Medium | Multi-file review write is not transactional; decisions.json not rebuildable | 5.3, 6.1 | Partially fixed (Phase 5: projection rebuild + startup repair); write ordering open (6.1) |
+| D4 | Medium | Legacy review record keyed by (match, track_id), not job | 6.3 | Fixed (Phase 6): records job-scoped; unscoped legacy records kept in their own scope |
+| D5 | Medium | Multi-file review write is not transactional; decisions.json not rebuildable | 5.3, 6.1 | Resolved for the identity write path (Phase 6): event-first commit, torn-log guard, projection provenance, recovery verified at crash boundaries A–F. Projections remain independent writes (not atomic); interior log corruption needs manual inspection |
 | D6 | High | GET paths rewrite roster/knowledge files and mark preprocessing stale | 1.5 (new `RosterManager.read_roster`) | Fixed (Phase 1) |
 | D7 | Medium | Identity generation and reconciliation run synchronously in HTTP handlers | 3.1, 3C | Fixed (Task 3.1 + Phase 3C) |
-| D8 | Low | `/reviews` falls back to the latest job | 6.3 | Open |
-| D9 | Low | Duplicate reconciliation POST route | 3C | Consolidated (one submission service; alias kept) |
+| D8 | Low | `/reviews` falls back to the latest job | 6.3 | Fixed (Phase 6): one eligible job → inferred with warning; several → 422 `JOB_ID_REQUIRED`; required on `/identity/events` |
+| D9 | Low | Duplicate reconciliation POST route | 3C, 6 | Consolidated (one submission service); alias marked deprecated in OpenAPI (Phase 6) |
 | D10 | Low | Missing `Tuple` import in canonical_mapping | 1.4 | Fixed (Phase 1) |
 | D13 | Medium | Candidates route raised `NameError` (HTTP 500) when memory not READY | 1 (found during D3) | Fixed (Phase 1) |
 | D14 | Medium | Memory revision depended on whether a previous manifest existed (`MemoryPolicy` default 30 vs 30.0) | 2.4 | Fixed (Task 2.4) |
 | D15 | Medium | Evidence manifest embedded wall-clock timings, so identical inputs never gave an identical manifest SHA | 3.1 | Fixed (Task 3.1) |
 | D16 | Medium | Windows concurrency: `resolve()` returned `\\?\` paths (false path-escape) and `os.replace`/reads hit transient sharing violations | 3C | Fixed (Phase 3C) |
 | D17 | Medium | Identity generation used `get_roster()`: rewrote roster/knowledge and marked preprocessing stale | 3D | Fixed (Phase 3D); already applied once to the two backlog matches (audit §18.2) |
-| D18 | Low | `GET /matches/{id}/roster` calls `get_roster()` (writes on a GET) | 6/9 | Open |
+| D18 | Low | `GET /matches/{id}/roster` calls `get_roster()` (writes on a GET) | 9 | Open (new Phase 6 routes use `read_roster()` only) |
 | D19 | High | Evidence crops read by frame-index seek: wrong frame on VFR video (daytime: 439/465 crops, timestamps −0.8 s) | 4.1 | Fixed (Phase 4.1); daytime regenerated, 472/472 exact |
 | D20 | Medium | Mixed media-time bases (frame/fps vs decoder PTS) — up to 1.5 s error on VFR video | 4.2 | Fixed (Phase 4.2); three matches migrated |
 | D11 | Low | Dead `src/identity.py` shadowed by package | later cleanup (needs user approval) | Open |
@@ -180,7 +208,7 @@ Disconnected research implementations to reuse: `exp_det_track/candidate_generat
 | 3 | Evidence and gallery orchestration | Done: 3.3 (`c35179b`), 3.1 (`57e81cb`), 3C (`c5f5d5f`), 3.2 + 3.4 (3D) | §15–§18; 3D: 5 safety tests + operational backlog |
 | 4 | Candidate generation and ranking | 4A, 4.1 (D19), 4.2 (D20) done; 4B deferred (needs GT) | audit §19–§21 |
 | 5 | Canonical store and reconciliation | Done | T-5.1–T-5.9 + regressions (35 tests); audit §22 |
-| 6 | Review events and APIs | Not started | — |
+| 6 | Review events and APIs | Done | 28 API + 8 process-level crash tests + 4 frontend; audit §23 |
 | 7 | GT and evaluation integration | Not started (annotation can start now) | — |
 | 8 | End-to-end validation | Not started | — |
 | 9 | Frontend integration | Not started | — |
@@ -188,7 +216,7 @@ Disconnected research implementations to reuse: `exp_det_track/candidate_generat
 
 ## Human actions needed (cannot be automated)
 
-1. Approve Phase 6 (event-writing APIs) so reviewers can create PROVISIONAL links without a roster; optionally enter a
-   roster (players, jersey numbers, reference photos) for at least one night match for VERIFIED identities.
+1. Approve the persistent-ID video demonstration and record real human-inspected link / cannot-link decisions through
+   `POST /identity/events` (Phase 6 APIs); optionally enter a roster for VERIFIED identities.
 2. Ground-truth annotation of `match_5e40ba80/job_e9f2f4b9` (Phase 7.2).
 3. Decide whether to remove the dead `src/identity.py` (D11).

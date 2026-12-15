@@ -20,6 +20,16 @@ from .canonical_store import (
     project_canonical_identities,
     recover_identity_projections,
 )
+from .identity_transactions import (
+    IdentityEventSubmission,
+    IdentityTransactionError,
+    identity_projection_status,
+    inspect_audit_bytes,
+    publish_identity_projections,
+    quarantine_torn_audit_tail,
+    recover_match_identity,
+    submit_identity_event,
+)
 from .contracts import (
     CANONICAL_IDENTITY_SCHEMA_VERSION,
     IDENTITY_CONTRACT_SCHEMA_VERSION,
@@ -111,6 +121,14 @@ __all__ = [
     "project_canonical_identities",
     "recover_identity_projections",
     "rebuild_decisions_from_audit",
+    "IdentityEventSubmission",
+    "IdentityTransactionError",
+    "identity_projection_status",
+    "inspect_audit_bytes",
+    "publish_identity_projections",
+    "quarantine_torn_audit_tail",
+    "recover_match_identity",
+    "submit_identity_event",
     "CANONICAL_IDENTITY_SCHEMA_VERSION",
     "CanonicalIdentity",
     "CanonicalIdentityLedger",

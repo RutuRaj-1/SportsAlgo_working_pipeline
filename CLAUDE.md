@@ -81,6 +81,12 @@ Permanent instructions for agents working in this repository. Keep this file sho
     make an identity AMBIGUOUS and are never auto-resolved or cleared by acknowledgement; AMBIGUOUS members never enter the
     trusted gallery. `decisions.json` is derived (`rebuild_decisions_from_audit`). Reads use `current()`/`canonical_lookup`
     and never publish; candidate canonical references are display-only and never confirm.
+17. Identity decisions are written event-first through `src/identity/identity_transactions.py` only (`POST /identity/events`,
+    legacy `POST /reviews` → `submit_identity_decision`): the fsynced append of one complete record to the match audit is the
+    commit point; projections (decisions/mirror/record view → canonical → memory) follow and a failure there is reported as
+    `projection_status=RECOVERY_REQUIRED`, never as an uncommitted write. Never append to the audit any other way, never append
+    after a torn final record (blocked until the explicit `quarantine_torn_audit_tail`), and never truncate or rewrite it
+    otherwise. New mutations require an explicit `job_id` and an idempotency key (event ID = hash of match + key).
 
 ## Working rules
 

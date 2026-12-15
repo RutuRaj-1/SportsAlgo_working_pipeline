@@ -881,14 +881,21 @@ class CanonicalIdentityStore:
     def revision_of(dependencies: Dict[str, Any]) -> str:
         return _sha(json_bytes(dependencies))
 
-    def compute(self, dependencies: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """Compute the projection for the current inputs in memory. Raises if the event log changes meanwhile."""
+    def compute(self, dependencies: Optional[Dict[str, Any]] = None, *, raw: Optional[bytes] = None,
+                extra_events: Sequence[IdentityEvent] = ()) -> Dict[str, Any]:
+        """Compute the projection for the current inputs in memory. Raises if the event log changes meanwhile.
+
+        Phase 6: ``raw`` pins the exact log bytes a writer validated, and ``extra_events`` appends not-yet-committed
+        candidate events to simulate their effect (the result is never published; its revision is ``SIMULATED``)."""
         deps = dependencies or self.dependencies()
-        revision = self.revision_of(deps)
-        raw = self.audit.read_bytes() if self.audit.is_file() else b""
+        revision = self.revision_of(deps) if not extra_events else "SIMULATED"
+        if raw is None:
+            raw = self.audit.read_bytes() if self.audit.is_file() else b""
         if _sha(raw) != deps["event_log_sha256"]:
             raise StorageConflictError("Identity event log changed while the canonical projection was computed.")
         log = parse_identity_event_log(raw)
+        if extra_events:
+            log.events = [*log.events, *extra_events]
         observations = {jid: load_job_observations(self.store, self.match_id, jid) for jid in deps["jobs"]}
         for jid, obs in observations.items():
             if obs.stage_9_sha256 != deps["jobs"][jid]["stage_9_sha256"]:
@@ -897,7 +904,8 @@ class CanonicalIdentityStore:
                     for tid, obs in index.tracklets.items()}
         content = project_canonical_identities(
             self.match_id, log.events, universe=universe, active_players=self._active_players(),
-            observations=observations, skipped=log.skipped, projection_revision=revision, dependencies=deps,
+            observations=observations, skipped=log.skipped, projection_revision=revision,
+            dependencies=deps if not extra_events else None,
         )
         content["observation_sources"] = {
             jid: {"status": obs.status, "stage_9_sha256": obs.stage_9_sha256, "has_synthetic_flag": obs.has_synthetic_flag,
@@ -1093,6 +1101,8 @@ def recover_identity_projections(store: Optional[LocalStorageService] = None, *,
     * A canonical projection is rebuilt only where one was already published (``active.json`` or a revision
       directory exists) and it is now STALE, CORRUPT or missing its pointer. Matches that never had a canonical
       projection are not migrated.
+    * Phase 6: the authoritative log integrity is reported (a torn or corrupt log is never repaired here; mutations stay
+      blocked until the explicit recovery), and a published identity memory built from an older log is refreshed.
     """
     from .human_review import rebuild_decisions_from_audit
 
@@ -1101,6 +1111,12 @@ def recover_identity_projections(store: Optional[LocalStorageService] = None, *,
     ids = list(match_ids) if match_ids is not None else [m["match_id"] for m in st.list_matches()]
     for match_id in ids:
         entry: Dict[str, Any] = {"match_id": match_id}
+        try:
+            from .identity_transactions import public_log_state, read_audit_log
+
+            entry["audit_log"] = public_log_state(read_audit_log(st, match_id))
+        except (StorageError, OSError, ValueError) as exc:
+            entry["audit_log"] = {"status": "ERROR", "error": f"{type(exc).__name__}: {exc}"}
         try:
             entry["decisions"] = rebuild_decisions_from_audit(match_id, repair=repair, store=st)
         except (StorageError, OSError, ValueError) as exc:
@@ -1117,5 +1133,31 @@ def recover_identity_projections(store: Optional[LocalStorageService] = None, *,
                 entry["canonical_before"] = "NOT_BUILT"
         except (StorageError, OSError, ValueError) as exc:
             entry["canonical"] = {"status": "ERROR", "error": f"{type(exc).__name__}: {exc}"}
+        try:
+            entry["memory"] = _recover_memory(st, match_id, repair)
+        except (StorageError, OSError, ValueError, KeyError) as exc:
+            entry["memory"] = {"status": "ERROR", "error": f"{type(exc).__name__}: {exc}"}
         outcomes.append(entry)
     return outcomes
+
+
+def _recover_memory(store: LocalStorageService, match_id: str, repair: bool) -> Dict[str, Any]:
+    """Phase 6: refresh identity memory only when a published memory projection exists and was built from an older
+    authoritative log (its recorded audit checksum differs). Cheap provenance check: never verifies the gallery
+    dependencies at startup and never initialises memory for a match that has none."""
+    from .player_memory import PlayerIdentityMemory, refresh_player_memory
+
+    memory = PlayerIdentityMemory(match_id, store=store)
+    if not memory.active.is_file():
+        return {"status": "NOT_BUILT"}
+    pointer = json.loads(memory.active.read_bytes())
+    manifest = json.loads((memory._directory(pointer["memory_scope_id"]) / "manifest.json").read_bytes())
+    recorded = (manifest.get("inputs") or {}).get("review")
+    current = artifact_hash(store.safe_resolve(Path("matches") / match_id / "reviews" / "audit_history.jsonl"))
+    if recorded == current:
+        return {"status": "CURRENT_WITH_AUDIT"}
+    if not repair:
+        return {"status": "LAGS_AUDIT"}
+    summary = refresh_player_memory(store, match_id, manifest.get("active_job_id"))
+    return {"status": "REFRESHED", "memory_health": summary.get("memory_health"),
+            "refresh_path": (summary.get("refresh") or {}).get("refresh_path")}

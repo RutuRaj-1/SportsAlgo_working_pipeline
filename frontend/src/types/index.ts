@@ -368,6 +368,7 @@ export interface HumanReviewSubmitPayload {
   notes?: string
   reviewer?: string
   acknowledge_overlap?: boolean
+  idempotency_key?: string
 }
 
 export interface TrackletLineageSummary {
@@ -1710,4 +1711,149 @@ export interface ReIDEvaluationQueriesResponse {
   limit: number
   offset: number
   queries: ReIDEvaluationQueryRecord[]
+}
+
+// ---------------------------------------------------------------------------
+// Phase 6: canonical identity events (event-first) and canonical identity reads
+// ---------------------------------------------------------------------------
+export type CanonicalIdentityEventType =
+  | 'link_tracklets'
+  | 'cannot_link_tracklets'
+  | 'assign_identity_to_roster'
+  | 'merge_identities'
+  | 'split_identity'
+  | 'revoke'
+
+export type CanonicalIdentityStateValue = 'UNKNOWN' | 'PROVISIONAL' | 'VERIFIED' | 'AMBIGUOUS'
+
+export interface TrackletReferenceInput {
+  tracklet_id?: string
+  source_track_id?: number
+  job_id?: string
+}
+
+export interface IdentityEventSubmitPayload {
+  event_type: CanonicalIdentityEventType
+  job_id: string
+  idempotency_key: string
+  reviewer: string
+  subject?: TrackletReferenceInput
+  object?: TrackletReferenceInput
+  canonical_identity_id?: string
+  other_canonical_identity_id?: string
+  roster_player_id?: string
+  departing_members?: TrackletReferenceInput[]
+  revokes_event_id?: string
+  acknowledge_conflict?: boolean
+  expected_canonical_revision?: string
+  candidate_id?: string
+  reconciliation_run_id?: string
+  notes?: string
+}
+
+export interface CanonicalTrackletMember {
+  job_id: string
+  tracklet_id: string
+  source_track_id: number
+}
+
+export interface CanonicalIdentityConflict {
+  type: string
+  tracklets?: Array<{ job_id: string; tracklet_id: string }>
+  roster_player_ids?: string[]
+  conflicting_event_ids?: string[]
+  supporting_event_ids?: string[]
+  [key: string]: unknown
+}
+
+export interface CanonicalIdentitySummary {
+  canonical_identity_id: string
+  display_player_number: number
+  state: CanonicalIdentityStateValue | 'RETIRED' | 'SUPERSEDED'
+  trusted?: boolean
+  roster_player_id?: string | null
+  roster_player_name?: string | null
+  display_label?: string
+  member_count: number
+  members: CanonicalTrackletMember[]
+  source_job_ids?: string[]
+  conflict_count?: number
+  conflict_types?: string[]
+  aliases?: Array<{ canonical_identity_id: string; display_player_number: number; superseded_by_event_id?: string }>
+  allocating_event_id?: string
+}
+
+export interface CanonicalProjectionInfo {
+  status: string
+  source: 'PERSISTED' | 'EPHEMERAL' | string
+  persisted_status: 'READY' | 'NOT_BUILT' | 'STALE' | 'CORRUPT' | string
+  revision: string
+  initialized: boolean
+  last_event_id?: string | null
+  event_count?: number
+  history_status?: string
+}
+
+export interface CanonicalIdentityListResponse {
+  match_id: string
+  projection: CanonicalProjectionInfo
+  state_filter: string[] | null
+  total: number
+  limit: number
+  offset: number
+  identities: CanonicalIdentitySummary[]
+  unresolved_tracklets: number
+}
+
+export interface CanonicalIdentityDetailResponse {
+  match_id: string
+  requested_canonical_identity_id: string
+  resolved_canonical_identity_id: string | null
+  resolved_from_alias: boolean
+  allocation_status: 'ACTIVE' | 'RETIRED' | 'SUPERSEDED'
+  projection: CanonicalProjectionInfo
+  identity: (CanonicalIdentitySummary & {
+    member_details: Array<Record<string, unknown>>
+    segment_gaps: Array<Record<string, unknown>>
+    conflicts: CanonicalIdentityConflict[]
+    warnings: Array<Record<string, unknown>>
+    supporting_event_ids: string[]
+  }) | null
+  events?: Array<Record<string, unknown>>
+}
+
+export interface TrackletCanonicalResponse {
+  match_id: string
+  job_id: string
+  tracklet_id: string
+  source_track_id: number
+  state: CanonicalIdentityStateValue
+  canonical_identity_id: string | null
+  display_player_number: number | null
+  display_label: string
+  identity: CanonicalIdentitySummary | null
+  projection: CanonicalProjectionInfo
+}
+
+export interface IdentityEventResult {
+  ok: boolean
+  commit_status: 'COMMITTED' | 'ALREADY_COMMITTED'
+  idempotent_replay: boolean
+  event_id: string
+  event_type: CanonicalIdentityEventType
+  job_id: string
+  affected_canonical_identity_ids: string[]
+  canonical_revision: string | null
+  memory_revision: string | null
+  projection_status: 'CONSISTENT' | 'RECOVERY_REQUIRED'
+  projection_recovery_required: boolean
+  projection_errors: Array<{ projection: string; error: string }>
+  new_conflicts: CanonicalIdentityConflict[]
+  resulting_state: {
+    canonical_revision?: string
+    identities?: Array<CanonicalIdentitySummary & { conflicts: CanonicalIdentityConflict[] }>
+    tracklets?: Array<CanonicalTrackletMember & { state: CanonicalIdentityStateValue; canonical_identity_id: string | null; display_player_number: number | null }>
+  }
+  /** Client-side classification of the HTTP outcome (added by submitIdentityEvent). */
+  outcome: 'COMMITTED' | 'IDEMPOTENT_REPLAY' | 'COMMITTED_PROJECTION_RECOVERY_REQUIRED'
 }

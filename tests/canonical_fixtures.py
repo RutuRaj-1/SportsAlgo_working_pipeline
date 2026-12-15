@@ -1,7 +1,8 @@
 """Controlled temporary-storage fixtures for Phase 5 canonical identity tests.
 
-Events appended here are *fixture* identity events in a temporary store (Phase 6 has no production writer for
-schema-2 events yet). They never touch ``data/sportsalgo_local``.
+Events appended here are *fixture* identity events in a temporary store. Since Phase 6 the production writer is
+``POST /identity/events`` (``identity_transactions``); tests use these helpers only for setup rows a scenario does not
+exercise. They never touch ``data/sportsalgo_local``.
 """
 
 from __future__ import annotations

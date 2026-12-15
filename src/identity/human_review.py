@@ -6,7 +6,6 @@ import json
 import os
 import uuid
 from enum import Enum
-from functools import wraps
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -23,21 +22,6 @@ from src.pipeline.image_artifacts import atomic_write
 from .identity_lock import REVIEW_MEMORY_LOCK, identity_write_section
 
 REVIEW_SCHEMA_VERSION = "1.0.0"
-
-
-def _serialized_review(func):
-    """Serialise a review write across threads (REVIEW_MEMORY_LOCK) and processes (match writer lock, R2).
-
-    The idempotency check, both audit appends, the decisions.json read-modify-write and the memory refresh run
-    inside one critical section. A crash between those writes is NOT rolled back (transactional projection
-    recovery is D5, Phases 5-6); the append-only match audit remains authoritative and memory detects it.
-    """
-    @wraps(func)
-    def wrapped(match_id, *args, **kwargs):
-        st = kwargs.get("store") or get_local_store()
-        with identity_write_section(st, match_id):
-            return func(match_id, *args, **kwargs)
-    return wrapped
 
 
 class IdentityDecisionState(str, Enum):
@@ -190,7 +174,62 @@ def get_player_tracklet_associations(
     return grouped
 
 
-@_serialized_review
+LEGACY_HARD_CONFLICTS = {"CANNOT_LINK_VIOLATION", "ROSTER_BINDING_CONFLICT", "ROSTER_REJECTION_VIOLATION"}
+LEGACY_TEMPORAL_CONFLICTS = {"GENUINE_CO_PRESENCE", "FULL_EXTENT_OVERLAP_GENUINE_UNVERIFIED"}
+
+
+def _legacy_canonical_validation(st: LocalStorageService, match_id: str, row: Dict[str, Any], log: Dict[str, Any],
+                                 acknowledge_overlap: bool) -> Dict[str, Any]:
+    """Phase 6 global check of a roster-assigning legacy review against the canonical projection.
+
+    The review is simulated on the exact log bytes it will be appended to. New roster / cannot-link / rejection
+    conflicts are refused. New temporal conflicts follow the existing ``acknowledge_overlap`` contract: refused
+    unless acknowledged, and an acknowledged one is recorded and leaves the identity AMBIGUOUS and untrusted."""
+    from .canonical_store import CanonicalIdentityStore
+    from .identity_events import parse_identity_event
+    from .identity_transactions import IdentityTransactionError, StaleAuditLog, _conflict_key
+
+    cstore = CanonicalIdentityStore(match_id, store=st)
+    deps = cstore.dependencies()
+    if row["job_id"] not in deps["jobs"]:
+        return {"status": "UNAVAILABLE_NO_STAGE9", "new_conflicts": []}
+    if deps["event_log_sha256"] != log["sha256"]:
+        raise StaleAuditLog(log)
+    before = cstore.compute(deps, raw=log["raw"])
+    after = cstore.compute(deps, raw=log["raw"], extra_events=[parse_identity_event(row)])
+    known = {_conflict_key(c) for r in before["identities"] for c in r["conflicts"]}
+    new = [c for r in after["identities"] for c in r["conflicts"] if _conflict_key(c) not in known]
+    hard = [c for c in new if c["type"] in LEGACY_HARD_CONFLICTS]
+    temporal = [c for c in new if c["type"] in LEGACY_TEMPORAL_CONFLICTS]
+    if hard or (temporal and not acknowledge_overlap):
+        raise IdentityTransactionError(
+            "IDENTITY_CONFLICT",
+            f"Assigning {row['tracklet_id']} to {row.get('assigned_player_name') or row.get('assigned_player_id')} "
+            "conflicts with the canonical identity of a linked tracklet; nothing was recorded.",
+            http_status=409, details={"new_conflicts": hard + temporal})
+    return {"status": "VERIFIED", "new_conflicts": new}
+
+
+def legacy_review_record_fields(row: Dict[str, Any]) -> Dict[str, Any]:
+    """Fields of the legacy ``reviews/<review_id>.json`` view derived from one schema-1 audit row (writer + recovery)."""
+    action = row["action"]
+    compat = ("confirm" if action == "confirm" else "manual_assign" if action in {"manual_assign", "reassign"}
+              else "reject" if action == "reject" else "unresolved")
+    candidate = (row.get("evidence_snapshot") or {}).get("candidate_snapshot")
+    return {
+        "track_id": int(row["track_id"]), "action": compat, "candidate_id": row.get("candidate_id"),
+        "assigned_player_id": row.get("assigned_player_id"), "assigned_player_name": row.get("assigned_player_name"),
+        "confidence": float(candidate.get("appearance_similarity_mean", 0.0)) if candidate else 0.0,
+        "reviewer": row.get("reviewer") or "Analyst", "notes": row.get("notes"), "review_id": row["review_id"],
+        "created_at": row.get("timestamp"), "job_id": row["job_id"], "tracklet_id": row.get("tracklet_id"),
+    }
+
+
+def _save_review_record(st: LocalStorageService, match_id: str, row: Dict[str, Any]) -> Dict[str, Any]:
+    rec = st.save_review(match_id, **legacy_review_record_fields(row))
+    return {"status": "WRITTEN", "review_id": rec.review_id}
+
+
 def submit_identity_decision(
     match_id: str,
     *,
@@ -212,23 +251,105 @@ def submit_identity_decision(
       - Rejected candidate cannot silently become confirmed.
       - Reassigning an already confirmed identity requires explicit action='reassign'.
       - Simultaneous frame-overlapping tracklets for the same player raise conflict unless acknowledged.
+      - Phase 6: no new canonical identity conflict (cannot-link / two roster players / rejection) via linked tracklets.
+
+    Phase 6 (D5) write order: under the identity writer lock the authoritative log is integrity-checked, the request
+    is validated against the state *projected from that log* (never from decisions.json), and one complete record
+    is appended and fsynced: the commit point. Afterwards the derived projections are published (job mirror +
+    decisions.json, the legacy review record, the canonical projection, identity memory). A projection failure after
+    the commit is reported (``projection_status=RECOVERY_REQUIRED``), never turned into a failed request.
     """
+    from .identity_transactions import (
+        StaleAuditLog,
+        append_authoritative_record,
+        ensure_log_writable,
+        read_audit_log,
+    )
+
     st = store or get_local_store()
     st.get_match(match_id)
     st.get_job(job_id, match_id=match_id)
-    if idempotency_key:
-        request = [job_id, track_id, action.strip().lower(), player_id, candidate_id, reviewer, notes, acknowledge_overlap]
-        for event in list_review_audit_history(match_id, store=st):
-            if event.get("idempotency_key") == idempotency_key:
-                if event.get("idempotency_request") != request:
-                    raise StorageConflictError("Review idempotency key was used for another request.")
-                from .player_memory import refresh_player_memory
-                return {**event, "identity_memory": refresh_player_memory(st, match_id, job_id, review_id=event["review_id"])}
-
     norm_action = action.strip().lower()
+    request = [job_id, track_id, norm_action, player_id, candidate_id, reviewer, notes, acknowledge_overlap]
+    for _attempt in range(4):
+        with identity_write_section(st, match_id):
+            log = read_audit_log(st, match_id)
+            ensure_log_writable(log)
+            if idempotency_key:
+                for event in log["rows"]:
+                    if event.get("idempotency_key") == idempotency_key:
+                        if event.get("idempotency_request") != request:
+                            raise StorageConflictError("Review idempotency key was used for another request.")
+                        replay = event
+                        break
+                else:
+                    replay = None
+                if replay is not None:
+                    break
+            try:
+                audit_entry, canonical_check = _validate_legacy_review(
+                    st, match_id, log, job_id=job_id, track_id=track_id, norm_action=norm_action,
+                    player_id=player_id, candidate_id=candidate_id, reviewer=reviewer, notes=notes,
+                    acknowledge_overlap=acknowledge_overlap)
+                if idempotency_key:
+                    audit_entry.update(idempotency_key=idempotency_key, idempotency_request=request)
+                commit = append_authoritative_record(st, match_id, audit_entry, expected_sha256=log["sha256"])
+            except StaleAuditLog:
+                continue
+        return _legacy_result(st, match_id, audit_entry, commit=commit, canonical_check=canonical_check)
+    else:
+        raise StorageConflictError("Identity review history kept changing; nothing was recorded. Retry.")
+    return _legacy_result(st, match_id, replay, commit=None, canonical_check=None)
+
+
+def _legacy_result(st: LocalStorageService, match_id: str, row: Dict[str, Any], *, commit: Optional[Dict[str, Any]],
+                   canonical_check: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    from .identity_transactions import publish_identity_projections
+
+    record_step: Dict[str, Any]
+    try:
+        record_step = _save_review_record(st, match_id, row)
+    except Exception as exc:  # committed: report, never raise
+        record_step = {"status": "FAILED", "error": f"{type(exc).__name__}: {exc}"[:300]}
+    projections = publish_identity_projections(st, match_id, job_id=row["job_id"])
+    projections["steps"] = {"review_record": record_step, **projections["steps"]}
+    if record_step["status"] == "FAILED":
+        projections["status"] = "RECOVERY_REQUIRED"
+        projections["errors"].insert(0, {"projection": "review_record", "error": record_step["error"]})
+    memory = projections["steps"].get("memory") or {}
+    identity_memory = memory.get("summary") if "summary" in memory else {"initialized": False,
+                                                                         "memory_health": "NEEDS_REBUILD"}
+    canonical = None
+    try:
+        from .canonical_store import canonical_lookup
+
+        lookup = canonical_lookup(st, match_id)
+        resolution = lookup.resolution(row["job_id"], row["tracklet_id"])
+        if resolution:
+            canonical = {**resolution, "projection_revision": lookup.revision}
+    except Exception:  # read-side enrichment only
+        canonical = None
+    return {
+        **row,
+        "identity_memory": identity_memory,
+        "commit_status": "COMMITTED" if commit is not None else "ALREADY_COMMITTED",
+        "idempotent_replay": commit is None,
+        "commit": commit,
+        "canonical_validation": canonical_check,
+        "canonical_identity": canonical,
+        "projection_status": projections["status"],
+        "projection_recovery_required": projections["status"] != "CONSISTENT",
+        "projections": {k: {kk: vv for kk, vv in v.items() if kk != "summary"} for k, v in projections["steps"].items()},
+        "projection_errors": projections["errors"],
+    }
+
+
+def _validate_legacy_review(st: LocalStorageService, match_id: str, log: Dict[str, Any], *, job_id: str, track_id: int,
+                            norm_action: str, player_id: Optional[str], candidate_id: Optional[str], reviewer: str,
+                            notes: Optional[str], acknowledge_overlap: bool):
     if norm_action not in VALID_REVIEW_ACTIONS:
         raise StorageValidationError(
-            f"Unsupported review action '{action}'. Must be one of: {sorted(VALID_REVIEW_ACTIONS)}"
+            f"Unsupported review action '{norm_action}'. Must be one of: {sorted(VALID_REVIEW_ACTIONS)}"
         )
 
     out_dir = st.get_job_output_dir(match_id, job_id)
@@ -250,11 +371,9 @@ def submit_identity_decision(
     cand_path = identity_dir / "player_candidates" / f"{trk_id}.json"
     cand_data = json.loads(cand_path.read_text(encoding="utf-8")) if cand_path.is_file() else {"candidates": []}
 
-    rev_dir = identity_dir / "review_results"
-    rev_dir.mkdir(parents=True, exist_ok=True)
-    dec_path = rev_dir / "decisions.json"
-    dec_store = json.loads(dec_path.read_text(encoding="utf-8")) if dec_path.is_file() else {"by_tracklet": {}}
-    by_tracklet: Dict[str, Dict[str, Any]] = dec_store.get("by_tracklet", {})
+    # Current decision state comes from the authoritative log (decisions.json is only a projection of it).
+    by_tracklet: Dict[str, Dict[str, Any]] = (
+        project_decisions_from_audit_rows(log["rows"], match_id).get(job_id) or {}).get("by_tracklet", {})
     prev_dec = by_tracklet.get(trk_id)
     rejected_cands: List[str] = list((prev_dec or {}).get("rejected_candidate_ids", []))
     rejected_players: List[str] = list((prev_dec or {}).get("rejected_player_ids", []))
@@ -300,7 +419,6 @@ def submit_identity_decision(
     rejected_player_id = None
 
     if norm_action in PLAYER_ASSIGNING_ACTIONS:
-        # Resolve candidate if provided
         if candidate_id:
             matched_cand = _resolve_candidate(candidate_id)
             if not matched_cand:
@@ -391,28 +509,6 @@ def submit_identity_decision(
     else:
         new_state = IdentityDecisionState.DEFERRED.value
 
-    # Persist backward-compatible active record in matches/<MATCH_ID>/reviews/
-    rev_action_compat = (
-        "confirm"
-        if norm_action == "confirm"
-        else "manual_assign"
-        if norm_action in {"manual_assign", "reassign"}
-        else "reject"
-        if norm_action == "reject"
-        else "unresolved"
-    )
-    saved_rec = st.save_review(
-        match_id,
-        track_id=int(track_id),
-        action=rev_action_compat,
-        candidate_id=candidate_id,
-        assigned_player_id=target_player.player_id if target_player else None,
-        assigned_player_name=target_player.player_name if target_player else None,
-        confidence=float(matched_cand.get("appearance_similarity_mean", 0.0)) if matched_cand else 0.0,
-        reviewer=reviewer,
-        notes=notes,
-    )
-
     now_ts = _utc_now()
     evidence_snapshot = {
         "tracklet_id": trk_id,
@@ -426,7 +522,7 @@ def submit_identity_decision(
 
     audit_entry = {
         "schema_version": REVIEW_SCHEMA_VERSION,
-        "review_id": saved_rec.review_id,
+        "review_id": f"rev_{uuid.uuid4().hex[:8]}",
         "match_id": match_id,
         "job_id": job_id,
         "tracklet_id": trk_id,
@@ -450,30 +546,10 @@ def submit_identity_decision(
         "rejected_player_ids": rejected_players,
         "temporal_conflict_warning": bool(overlap_conflicts),
     }
-    if idempotency_key:
-        audit_entry.update(idempotency_key=idempotency_key, idempotency_request=request)
-
-    # Append to non-destructive immutable audit logs (both match-level and job-level)
-    for log_path in (_audit_jsonl_path(st, match_id), rev_dir / "audit_history.jsonl"):
-        with open(log_path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(audit_entry) + "\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-
-    # Update active decision state map for this job
-    state_entry = audit_entry
-    by_tracklet[trk_id] = state_entry
-    dec_store = {
-        "schema_version": REVIEW_SCHEMA_VERSION,
-        "match_id": match_id,
-        "job_id": job_id,
-        "updated_at": now_ts,
-        "by_tracklet": by_tracklet,
-    }
-    atomic_write(dec_path, json.dumps(dec_store, indent=2).encode())
-
-    from .player_memory import refresh_player_memory
-    return {**state_entry, "identity_memory": refresh_player_memory(st, match_id, job_id, review_id=saved_rec.review_id)}
+    canonical_check = None
+    if norm_action in PLAYER_ASSIGNING_ACTIONS:
+        canonical_check = _legacy_canonical_validation(st, match_id, audit_entry, log, acknowledge_overlap)
+    return audit_entry, canonical_check
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -492,8 +568,9 @@ def _decision_projection_status(existing: Optional[bytes], expected: Optional[Di
 
 
 def project_decisions_from_audit_rows(rows: List[Dict[str, Any]], match_id: str) -> Dict[str, Dict[str, Any]]:
-    """Replay schema-1 review rows in append order exactly as ``submit_identity_decision`` writes decisions.json:
-    one entry per tracklet (latest row wins, first-seen key order kept), ``updated_at`` = last applied row."""
+    """Replay schema-1 review rows in append order into each job's decisions.json (the only writer since Phase 6):
+    one entry per tracklet (latest row wins, first-seen key order kept), ``updated_at`` = last applied row, plus the
+    provenance ``last_review_id`` / ``applied_review_rows`` identifying the authoritative history it includes."""
     by_job: Dict[str, Dict[str, Any]] = {}
     seen: set = set()
     for row in rows:
@@ -507,6 +584,9 @@ def project_decisions_from_audit_rows(rows: List[Dict[str, Any]], match_id: str)
                                                 "job_id": row["job_id"], "updated_at": None, "by_tracklet": {}})
         job["by_tracklet"][row["tracklet_id"]] = row
         job["updated_at"] = row.get("timestamp")
+        # Phase 6 provenance: which authoritative history this projection includes (lag detection, D5).
+        job["last_review_id"] = review_id
+        job["applied_review_rows"] = job.get("applied_review_rows", 0) + 1
     return by_job
 
 
@@ -552,6 +632,7 @@ def rebuild_decisions_from_audit(
     st.get_match(match_id)
     clean = st.validate_identifier(match_id, "match_id")
     audit_path = st.safe_resolve(Path("matches") / clean / "reviews" / "audit_history.jsonl")
+    records_dir = audit_path.parent
 
     def inspect() -> Dict[str, Any]:
         raw = audit_path.read_bytes() if audit_path.is_file() else b""
@@ -596,10 +677,22 @@ def rebuild_decisions_from_audit(
             else:
                 entry["mirror_status"] = "DIVERGENT"
             entry["_mirror_suffix"] = job_lines[len(mirror):] if entry["mirror_status"] in ("LAGGING", "MISSING") else []
+            # Phase 6: the legacy review record view (reviews/<review_id>.json) of the latest row per track.
+            latest = {}
+            for row in parsed["rows"]:
+                if row.get("job_id") == jid and str(row.get("schema_version", "1.0.0")).startswith("1") \
+                        and row.get("review_id") and row.get("match_id") == match_id:
+                    latest[int(row["track_id"])] = row
+            missing = [row for _, row in sorted(latest.items())
+                       if not (records_dir / f"{row['review_id']}.json").is_file()]
+            entry["review_records_status"] = ("NOT_APPLICABLE" if not latest else "MISSING" if missing
+                                              else "CONSISTENT")
+            entry["missing_review_records"] = [row["review_id"] for row in missing]
+            entry["_missing_records"] = missing
             report["jobs"][jid] = entry
         needs = [j for j, e in report["jobs"].items()
                  if e["status"] in ("MISSING", "DIVERGENT", "UNREADABLE_PROJECTION")
-                 or e.get("mirror_status") in ("LAGGING", "MISSING")]
+                 or e.get("mirror_status") in ("LAGGING", "MISSING") or e.get("_missing_records")]
         report["status"] = "EMPTY" if not parsed["rows"] and not report["jobs"] else (
             "DIVERGENCE_DETECTED" if needs else "CONSISTENT")
         report["_needs"] = needs
@@ -624,6 +717,10 @@ def rebuild_decisions_from_audit(
                         fh.flush()
                         os.fsync(fh.fileno())
                     entry["mirror_repaired_rows"] = len(entry["_mirror_suffix"])
+                for row in entry["_missing_records"]:
+                    st.save_review(match_id, **legacy_review_record_fields(row))
+                if entry["_missing_records"]:
+                    entry["review_records_repaired"] = [row["review_id"] for row in entry["_missing_records"]]
                 repaired.append(jid)
             if repaired:
                 report["status"] = "REPAIRED"
@@ -631,6 +728,7 @@ def rebuild_decisions_from_audit(
         report.pop(key, None)
     for entry in report["jobs"].values():
         entry.pop("_mirror_suffix", None)
+        entry.pop("_missing_records", None)
     report["repaired_jobs"] = repaired
     report["seconds"] = perf_counter() - start
     return report

@@ -1634,3 +1634,215 @@ for 12 pages; the canonical lookup is 0.012 s of each page. This is left for Pha
 | Decisions check | 0.026 s |
 
 A first attempt whose consecutive tracklets shared a boundary frame came out entirely AMBIGUOUS through genuine co-presence. That is the validator working as specified.
+
+## 23. Phase 6 result (2026-12-15): event-first identity transactions, production identity event APIs, D4/D5/D8
+
+### 23.1 Starting point (legacy write path at `9619045`)
+
+`submit_identity_decision` ran the following under `identity_write_section`, in this order:
+1. Idempotency scan of the audit.
+2. Validation against `decisions.json` (a derived file).
+3. `save_review` (match-level record view; it superseded **any** record with the same `track_id`, across jobs — D4).
+4. Match audit append + fsync.
+5. Job mirror append.
+6. `decisions.json` write.
+7. Memory refresh.
+
+Problems with that order:
+- **Not event-first.** The derived record was written before the authoritative event.
+- **No torn-tail guard.** An append after a torn final line would merge two records into one invalid line.
+- **No writer for schema-2 events.** Canonical identities could only come from fixture events.
+- **`POST /reviews` without `job_id`** silently used the latest CV job (D8).
+
+### 23.2 Architecture (`src/identity/identity_transactions.py`)
+
+- **Commit point.** One complete, newline-terminated JSON record appended to `matches/<m>/reviews/audit_history.jsonl` and fsynced (`durable_append`; on POSIX the directory is also fsynced when the file is created). Nothing else is authoritative.
+- **Order.**
+  1. Writer lock (`identity_write_section`: REVIEW_MEMORY_LOCK → match writer lock; the generation lock is never taken).
+  2. Validate the request and its references.
+  3. Idempotency check against the log.
+  4. Validate against the effective state.
+  5. Log integrity check.
+  6. Append.
+  7. fsync.
+  8. Release the lock.
+  9. Publish projections in a fixed order: `decisions.json` + job mirror + legacy record view → canonical projection → identity memory (decision-only refresh or full rebuild by the Task 2.4 rules). Stale reconciliation runs need no write: a new memory revision makes them `STALE_MEMORY_REVISION`.
+  10. Return the committed event and its state.
+- **Not one atomic transaction.** These are independent file writes. After the commit point the event stays committed whatever happens to the projections. A projection failure is returned as `commit_status=COMMITTED` + `projection_status=RECOVERY_REQUIRED` (with `projection_errors`), never as a failed write.
+- **New events (`submit_identity_event`).** Validation is computed **outside** the lock: the candidate event is simulated on the exact log bytes (`CanonicalIdentityStore.compute(raw=…, extra_events=[…])`). Under the lock the log checksum and every projection input (roster, Stage 9, media index, source video) are re-verified before the append; any change means recompute (up to 4 attempts, then 503 `WRITE_CONTENTION`).
+- **Legacy reviews.** `submit_identity_decision` validates under the lock against the state projected from the log (not `decisions.json`), runs the global canonical check, appends, then publishes the same projections. There is a single authoritative write path.
+
+### 23.3 Torn-log policy
+
+| Log state (`inspect_audit_bytes`) | Writes | Recovery |
+|---|---|---|
+| `EMPTY` / `INTACT` | allowed | — |
+| `UNTERMINATED_COMPLETE_FINAL_RECORD` (complete JSON, lost newline; every reader already counts it) | allowed | the writer adds `\n` first (`log_repair` in the response); no byte removed, two records never merged |
+| `TORN_FINAL_RECORD` (incomplete tail: never committed, since the commit needs the whole record) | 409 `AUTHORITATIVE_LOG_RECOVERY_REQUIRED` | explicit only: `POST /identity/recovery {action: quarantine_torn_audit_tail, expected_audit_sha256}`. The exact tail bytes go to `reviews/quarantine/torn_tail_<ts>_<sha>.bin`, with a JSON record (original checksum, offset, base64 tail, reviewer). Both are fsynced, then the log is cut at the last newline. Startup only reports. |
+| `CORRUPT_INTERIOR_RECORD` | 409 | none automatic (`MANUAL_RECOVERY_REQUIRED`); the damaged log is never rewritten |
+
+### 23.4 Projection provenance and recovery
+
+| Projection | Provenance of the history it includes | Lag detection | Repair |
+|---|---|---|---|
+| `decisions.json` (per job) | new `last_review_id`, `applied_review_rows` (projected from the log; the writer *is* the projector) | full comparison with the log replay | `rebuild_decisions_from_audit(repair=True)` |
+| Job audit mirror | prefix of the job's schema-1 rows | LAGGING / DIVERGENT | missing suffix appended |
+| Legacy record view `reviews/<review_id>.json` | `review_id` = audit row; new `job_id`, `tracklet_id` | `missing_review_records` | rewritten from the row (`legacy_review_record_fields`) |
+| Canonical projection | `dependencies.event_log_sha256`, `last_event_id`, `event_count` | `load()` STALE / CORRUPT / NOT_BUILT | `CanonicalIdentityStore.rebuild()` |
+| Identity memory | `inputs.review` (audit sha256), `last_review_id` | `_load()` STALE; startup compares `inputs.review` with the log checksum only (cheap) | `refresh_player_memory` |
+
+- **Read-only report.** `GET /identity/projection-status` reports all of the above, plus the log state, with `status` = CONSISTENT / RECOVERY_REQUIRED / AUTHORITATIVE_LOG_RECOVERY_REQUIRED and `lagging_projections`.
+- **Startup recovery (`recover_identity_projections`).**
+  - It reports the log state, repairs decisions, mirrors and records, and rebuilds an existing canonical projection that is not READY.
+  - It refreshes a published memory whose recorded audit checksum differs.
+  - It never initialises a canonical projection or memory for a match that has none, and never touches a torn or corrupt log.
+- **Explicit initialisation.** `POST /identity/recovery {action: rebuild_projections}` initialises or rebuilds all projections of one match (no hand-editing of `identity_canonical/`).
+- **Historical revisions.** Canonical revisions remain immutable and kept.
+
+### 23.5 API contract
+
+- **`POST /api/matches/{m}/identity/events`.** Body (`IdentityEventSubmission`):
+  - `event_type`, `job_id` (required, D8), `idempotency_key` (8–128 chars, required) and `reviewer` (required);
+  - `subject` / `object` / `departing_members` as `{tracklet_id | source_track_id [, job_id]}`;
+  - `canonical_identity_id`, `other_canonical_identity_id`, `roster_player_id`, `revokes_event_id`;
+  - `acknowledge_conflict`, `expected_canonical_revision`, provenance `candidate_id` / `reconciliation_run_id`, and `notes`.
+  - Omitted subjects are derived (assign/merge: the identity's member in the job; split: the first departing member; revoke: the target's subject).
+- **Responses.**
+  - 201 committed now; 200 idempotent replay.
+  - Response body: `commit_status`, `event_id`, `event`, `commit` (`audit_sequence`, checksums, `append_seconds`, `log_repair`, `attempts`), `affected_canonical_identity_ids`, `resulting_state` (identities and tracklets), `canonical_revision`, `memory_revision`, `memory_health`, `new_conflicts`, `new_warnings`, `projection_status`, `projections`, `projection_errors`.
+  - Refusals return `detail = {code, message, committed: false, …}`: 404 / 422 / 409 / 503.
+- **Event IDs.** `ide_` + sha256(match, idempotency key)[:24]: a retry or a concurrent duplicate can never produce a second equivalent event. The request fingerprint (`evidence_snapshot.request_sha256`) excludes the key and `expected_canonical_revision`.
+- **`GET /canonical-identities`.**
+  - Paginated (`limit`, `offset`); `state` filter PROVISIONAL, VERIFIED, AMBIGUOUS, RETIRED, SUPERSEDED (comma-separated).
+  - Returns `projection` (`source`, `persisted_status`, `initialized`, `revision`, `last_event_id`) and `unresolved_tracklets`.
+- **`GET /canonical-identities/{cid}`.**
+  - Returns the identity record, members (with job), `member_details`, `segment_gaps`, `conflicts`, `warnings`, relationships, supporting events (full rows), `roster_binding` and `history`.
+  - An alias resolves to its survivor (`resolved_from_alias`, `alias_chain`); a retired identity returns `identity: null` + `allocation_status: RETIRED`.
+- **`GET /jobs/{j}/tracklets/{tid}/canonical`.** `tid` is `trk_0015` or `15`; returns the state, ID, number, `display_label`, the identity summary or the explicit UNKNOWN state.
+- **`GET /identity/projection-status` and `POST /identity/recovery`.** As in §23.3–23.4.
+- **Reads are side-effect free.** All GETs serve `CanonicalIdentityStore.current()`: the persisted projection when READY, otherwise an in-memory EPHEMERAL one. They never build, initialise, append or call `get_roster()` (`read_roster()` only).
+
+### 23.6 Validation and global conflict rules
+
+- **Scope.** Tracklets must exist in the job's Stage 9 universe with the given `source_track_id`. Links are same-job (cross-job → 422; use merge). Self links → 422.
+- **Positive operations** (link, merge, assign): refused (409 `IDENTITY_CONFLICT`, with `new_conflicts` and the resulting identity) if an affected identity would be AMBIGUOUS. That covers new conflicts and extending an already AMBIGUOUS identity: transitive cannot-link, genuine co-presence, two roster players, assignment contradicting a rejection.
+- **`acknowledge_conflict`** never overrides a hard conflict. It only acknowledges new warnings (synthetic-only overlap, unverified cross-job alignment, missing temporal evidence: 409 `ACKNOWLEDGEMENT_REQUIRED` without it) and is recorded in the event.
+- **Split and revoke** are refused only if they would add a conflict. A split blocked by an active roster relationship → 409 `SPLIT_BLOCKED_BY_ACTIVE_RELATIONSHIP`.
+- **Cannot-link** is always recorded; a contradicted group becomes AMBIGUOUS (untrusted, gallery-excluded) and is never auto-resolved.
+- **Legacy roster reviews.** New cannot-link / roster / rejection conflicts → 409. A new temporal conflict follows the existing `acknowledge_overlap` contract: refused unless acknowledged, and an acknowledged one is kept AMBIGUOUS and untrusted.
+- **Idempotency.**
+  - Key reuse with a different payload → 409 `IDEMPOTENCY_KEY_REUSED`.
+  - A stale `expected_canonical_revision` → 409 `STALE_CANONICAL_REVISION` before any append.
+  - The idempotency check runs before the revision check, so an exact committed retry is still recognised after the projection moved on.
+  - A replay republishes any lagging projection.
+
+### 23.7 Production-API A–B–C acceptance (temporary storage; `test_production_api_abc_acceptance`)
+
+Setup: empty roster; A genuine 100–120 s, B 138–145 s, C 165–180 s (30 fps); no genuine overlap.
+
+| Step | Event ID | Result | Canonical revision (prefix) |
+|---|---|---|---|
+| 1 read | — | A, B, C UNKNOWN (`#1 unresolved`…), projection not initialised | — |
+| 2–3 link A–B (201) | `ide_c1e7fdb185d62446e0f52309` | `cid_0bdf3af13c2ad7e0432cfa04`, P1, PROVISIONAL {trk_0001, trk_0002}; overlay A, B `P1 (unverified)` | `8efd511e` |
+| 4–5 link B–C (201) | `ide_15377000f5125d9b28176085` | same ID, P1, {A, B, C} | `9dfe36d6` |
+| 6 detail | — | 3 members; genuine gaps 18.0 s, 20.0 s; supporting events = both links | — |
+| 7–8 tracklet endpoint + overlay | — | A, B, C → same ID, P1, `P1 (unverified)` | — |
+| 9–10 retry link A–B | `ide_c1e7…` (200, replay) | 2 audit rows, no duplicate | — |
+| 11 restart (caches dropped + startup hook) | — | READY from PERSISTED, same revision | `9dfe36d6` |
+| 12–13 cannot-link A–C (201) | `ide_f148897d23a853fdf8982824` | same ID AMBIGUOUS, `trusted=false`, `CANNOT_LINK_VIOLATION`; overlay `P1? CONFLICT (unresolved)`; PROVISIONAL/VERIFIED filter total 0 | `b9521b37` |
+| 14–15 revoke cannot-link (201) | `ide_a0e772f35f5ff974b468fece` | PROVISIONAL again | `d3d289e4` |
+| 16–17 revoke B–C (201) | `ide_656fc4736da370a75125b933` | {A, B} keep `cid_0bdf…`/P1; C UNKNOWN | `a09b7ddb` |
+| 18 (separate fixture) assign + revoke | — | VERIFIED `Alex Example #9 \| P1` → PROVISIONAL, same ID/number | — |
+
+Event IDs and revisions are from one recorded run. They depend on the fixture's match ID (random) and timestamps; the relations between them are asserted by the test on every run.
+
+### 23.8 Crash recovery (process-level; `tests/test_identity_crash_recovery.py`)
+
+A child process runs the real submission and dies with `os._exit(23)` (no cleanup) at each boundary. Workspace: READY memory, a persisted canonical projection and one prior decision.
+
+| Boundary | Committed? | Detected after the crash | Recovery | Retry |
+|---|---|---|---|---|
+| A before append | no | CONSISTENT (nothing happened) | — | 201, committed once |
+| B during append (half a record written) | no | `TORN_FINAL_RECORD`; writes 409; startup reports, does not repair | explicit quarantine (bytes preserved) | 201, committed once |
+| C after append, before decisions | yes | lagging {canonical, memory}; legacy variant: decisions DIVERGENT, mirror LAGGING, review record missing | startup hook | 200, original event |
+| D after decisions, before canonical | yes | lagging {canonical, memory} | startup hook | 200 |
+| E after canonical, before memory | yes | lagging {memory} | startup hook (memory REFRESHED) | 200 |
+| F after projections, before response | yes | CONSISTENT | — | 200 |
+
+In every case the final persisted canonical projection equals a fresh deterministic replay of the log. Decisions are CONSISTENT, memory is READY on the current log checksum, and the log holds exactly one copy of the event. The legacy route was verified at C and F.
+
+### 23.9 D4, D5, D8, D9, D18
+
+- **D4 — fixed.**
+  - Review records carry `job_id` + `tracklet_id`; supersession is per `(match, job, track_id)`.
+  - Unscoped pre-Phase 6 records keep their own scope and are never attributed to a job.
+  - The legacy tracklet listing applies only same-job or unscoped records.
+  - No migration was run: the real store has 0 review records.
+- **D5 — resolved for the identity write path.** Event-first commit, torn-tail protection, provenance on every projection, startup and explicit recovery, and verified recovery at boundaries A–F. Still not one atomic transaction (§23.2), and a corrupt interior record needs manual inspection.
+- **D8 — fixed.** `job_id` is required on `/identity/events`. Without `job_id`, `/reviews`:
+  - with exactly one eligible job, uses it with `JOB_ID_INFERRED_SINGLE_ELIGIBLE_JOB`;
+  - with several, returns 422 `JOB_ID_REQUIRED` + `eligible_job_ids`;
+  - with none, keeps the pre-CV match-level record only (`identity_decision_recorded=false`, `JOB_ID_OMITTED_NO_CV_JOB`).
+- **D9.** The alias route is marked `deprecated` in OpenAPI.
+- **D18 — open.** `GET /matches/{id}/roster` still calls `get_roster()`. The new routes use `read_roster()` only, so their read-only guarantee does not depend on D18.
+
+### 23.10 Real-match read-side validation (fresh scratch copies; no events appended)
+
+| | Night `5e40ba80/e9f2f4b9` | Day `9eacf882/b582a02f` | Night Trial 4 `a09ff1b0/d64aec91` |
+|---|---|---|---|
+| Canonical list before initialisation | 0 identities, 513 unresolved, EPHEMERAL / NOT_BUILT | 0, 444 unresolved | 0, 204 unresolved |
+| Tracklet endpoint | UNKNOWN `#n unresolved` | same | same |
+| GETs side-effect free (size + mtime of every match file) | yes | yes | yes |
+| Explicit initialisation | canonical PUBLISHED 0.053 s; memory UNCHANGED 2.39 s; total 4.45 s | 0.051 s; 0.74 s; 1.51 s | 0.037 s; 0.58 s; 1.16 s |
+| After initialisation / startup hook | READY PERSISTED, 0 identities; memory CURRENT_WITH_AUDIT | same | same |
+| Served candidates = stored run (order, IDs, scores, eligibility, gaps, rank) | 2,371 / 2,371 identical | 644 / 644 | 507 / 507 |
+| Stage 1–9 outputs | unchanged | unchanged | unchanged |
+| `identity_canonical/` | 107 KB | 93 KB | 45 KB |
+| Audit file | absent before and after | absent | absent |
+
+No identity groups exist or were fabricated. Real-match Re-ID accuracy remains `NOT_MEASURED`.
+
+### 23.11 Performance (temporary fixtures; HTTP end-to-end through the TestClient)
+
+| Measure | Small (4 tracklets) | ~500 tracklets (360 seeded events, 130 identities) |
+|---|---|---|
+| Event end-to-end, median / max | 0.18 / 0.36 s | 1.87 / 2.13 s |
+| Validation + commit (incl. simulation) | 0.036 s | 0.86 s |
+| Append + fsync | 0.003 s | 0.002 s |
+| Canonical projection publish | 0.042 s | 0.87 s |
+| Idempotent retry | 0.08 s | 0.12 s |
+| List / detail / tracklet | 0.023 / 0.023 / 0.025 s | 0.030 / 0.040 / 0.032 s |
+| Restart recovery | 0.020 s | 0.039 s |
+
+Memory refresh, measured per event type (READY-memory workspace):
+
+| Event | Refresh path | Time |
+|---|---|---|
+| link | DECISION_ONLY_REFRESH | 0.12 s |
+| assign | DECISION_ONLY_REFRESH | 0.11 s |
+| legacy confirmation | FULL_REBUILD `ROSTER_DECISION_APPENDED` | 0.22 s |
+| cannot-link that makes a confirmed member AMBIGUOUS | FULL_REBUILD `CANONICAL_CONFLICT_SET_CHANGED` | 0.25 s |
+
+On the real night match a decision-only refresh measured 1.1 s (Task 2.4).
+
+**Findings.**
+1. **Revision storage.** Every committed event publishes a new immutable canonical revision. At 500 tracklets that is about 0.7 MB each (14 MB after 20 events), and there is no retention policy yet.
+2. **Projection status.** `GET /identity/projection-status` verifies memory dependencies. On the night match: 21.7 s cold, 6.9 s on the day match. Use `include_memory=false` for a fast check.
+3. **Overlay latency (pre-existing).** `resolve_overlay_identity_map` pages candidates 200 at a time (`canonical_mapping.py` ~L296–302). Each page calls `get_reconciliation_status` → `PlayerIdentityMemory.get_memory_summary()` → `_load()` → `_dependencies_current` over about 2,900 files. The follow-up for the first real-video demonstration is to verify memory once per overlay request and page from that verified bundle (integrity check kept, run once). Not changed in Phase 6.
+
+### 23.12 Remaining limitations
+
+- **Accuracy and real data.** No real-match decisions exist, so real-match accuracy is `NOT_MEASURED`.
+- **Cross-job links** need merge, and alignment is only checked when both jobs come from the same source video.
+- **Identity-level roster assignment** deliberately does not promote unconfirmed member evidence into the trusted gallery. Gallery admission stays per-tracklet human confirmation (T-6.2 revised).
+- **D5 caveats.** Projections are independent writes (not atomic), and a corrupt interior log record has no automatic recovery.
+- **Platforms.** POSIX directory fsync is implemented but not runtime-verified (Windows only). One Uvicorn worker is still required.
+- **Open issues.** D18 and the revision retention, projection-status and overlay latency findings above.
+
+### 23.13 Regression results
+
+- **Python.** `python -m pytest tests -q -p no:cacheprovider --ignore=tests/validation` → **563 passed** (527 + 36 new), 0 failed, 954 s.
+- **Frontend.** `npm test` → 26 passed (22 + 4). `npx tsc -b --noEmit` → exit 0. `git diff --check` → exit 0.
+- **Negative controls** (safeguards monkeypatched off, temporary stores):
+  - torn-log guard disabled → 2/2 torn-log tests fail;
+  - deterministic event IDs + idempotency scan disabled → 5/5 idempotency / concurrency / acceptance tests fail.

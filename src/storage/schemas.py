@@ -192,3 +192,7 @@ class HumanReviewRecord(BaseModel):
     notes: Optional[str] = None
     created_at: str
     updated_at: str
+    # Phase 6 (D4): source-job scope. Records written before Phase 6 have no job_id; they are kept as-is (their job
+    # cannot be attributed) and only superseded by another unscoped record of the same track_id.
+    job_id: Optional[str] = None
+    tracklet_id: Optional[str] = None

@@ -356,7 +356,19 @@ unchanged after any number of rebuilds.
 
 ---
 
-## Phase 6: Human-review event integration and backend APIs
+## Phase 6: Human-review event integration and backend APIs — COMPLETE (2026-12-15, audit §23)
+
+**As built.**
+- **Event-first write path.** `src/identity/identity_transactions.py`: the authoritative audit append + fsync is the commit point. A torn final record blocks writes until the explicit quarantine. Projections are published afterwards in a fixed order (decisions/mirror/record view → canonical → memory); `projection_status` reports any that still need recovery.
+- **Routes.**
+  - `POST /identity/events`: required `job_id` / `idempotency_key` / `reviewer`, optional `expected_canonical_revision`. Positive operations are validated by simulating the Phase 5 projection.
+  - `GET /canonical-identities[/{cid}]`, `GET /jobs/{j}/tracklets/{t}/canonical`, `GET /identity/projection-status`, `POST /identity/recovery`.
+- **Legacy `/reviews`.** Runs on the same write path, adds the global canonical check, and follows the D8 policy.
+- **D4.** Records are job-scoped. **D9.** The alias route is deprecated.
+- **Deviations from the text below.**
+  - **6.4.** `acknowledge_conflict` never overrides a hard conflict (genuine co-presence, cannot-link, roster). It acknowledges warnings only.
+  - **T-6.2.** Identity-level roster assignment makes the identity VERIFIED but does not promote unconfirmed member evidence into the gallery. Admission stays per-tracklet human confirmation.
+  - **D8.** `/reviews` without `job_id` returns 422 when several jobs are eligible (more than a warning).
 
 **Objective.** Expose the new event types and canonical store safely, and harden the review write path.
 
@@ -486,30 +498,20 @@ roster; a confirm action on a cannot-link pair stays disabled.
 
 ---
 
-## Next task (Phase 5 done; next Phase 6, not started — awaiting approval)
+## Next task (Phase 6 done; next: first persistent-ID annotated video demonstration — awaiting approval)
 
-**4A / 4.1 / 4.2 — DONE (§19–§21).** **Phase 5 — DONE (§22).** A persistent canonical identity store with global
-conflict validation, D5 projection recovery, and read-side candidate/overlay integration.
+**4A / 4.1 / 4.2 — DONE (§19–§21).** **Phase 5 — DONE (§22).** **Phase 6 — DONE (§23).**
+Production APIs now create, validate, persist and recover human-authorised canonical identities without a roster.
 
 **Implementation order (decision recorded 2026-12-15):**
 1. ~~Phase 5 — canonical identity store~~ (done).
-2. **Phase 6 — identity event-writing APIs.** The exact requirements left by Phase 5:
-   - **Write ordering (D5 remainder).**
-     - Append the authoritative event first (fsync, the commit point). Newline-terminate a torn trailing line before appending.
-     - Move `save_review` after the append, or make it a projection.
-     - Then rebuild `decisions.json`, the canonical projection (`CanonicalIdentityStore.rebuild`) and memory under one `identity_write_section`.
-     - Record `last_event_id` in projections so a read can detect lag.
-   - **New routes.**
-     - `POST /matches/{m}/identity/events` for `link_tracklets`, `cannot_link_tracklets`, `assign_identity_to_roster`, `revoke`, `split_identity` and `merge_identities`.
-       - Validate against the current canonical projection: same job for anonymous links, members exist, identities active, and no conflicting active constraint unless `acknowledge_conflict`. Acknowledgement is recorded; it never makes a genuine co-presence trusted.
-       - Support idempotency keys.
-       - Return the new canonical revision.
-     - `GET /matches/{m}/canonical-identities` (paginated, state filter), `GET …/canonical-identities/{cid}` and `GET …/jobs/{j}/tracklets/{tid}/canonical`, served from `CanonicalIdentityStore.current()`.
-   - **D4.** Key legacy review records by `(job_id, track_id)`.
-   - **D8.** `job_id` is required on the new routes and warned on `/reviews` when omitted.
-   - **D9.** Mark the alias route deprecated.
-3. **Minimum viable persistent-ID annotated video demonstration.** Render a real match with human-authorised canonical identities; the renderer already supports PROVISIONAL / VERIFIED / AMBIGUOUS.
-
-Multi-cue ranking (4B), alternative model experiments and calibration proceed separately, and only against independently annotated ground truth (Phase 7 pilot: Night Trial 4).
+2. ~~Phase 6 — identity event-writing APIs, event-first transactions, D4/D5/D8~~ (done).
+3. **Minimum viable persistent-ID annotated video demonstration (next).** Requirements:
+   - **Real human decisions.** A reviewer inspects real tracklets of one match (recommended: Night Trial 4 `match_a09ff1b0/job_d64aec91`, 204 tracklets) and records decisions only through `POST /identity/events` with explicit `job_id`, a fresh `idempotency_key` per operation and a named reviewer. Each decision is `link_tracklets` / `cannot_link_tracklets`, optionally followed by `assign_identity_to_roster` after a roster exists.
+   - **Before rendering.** `GET /identity/projection-status` must be CONSISTENT.
+   - **Rendering.** Render the overlay with the PROVISIONAL / VERIFIED / AMBIGUOUS labels.
+   - **Overlay latency fix first.** Verify memory once per overlay request instead of per candidate page (§23.11).
+   - **Out of scope.** No automatic grouping or confirmation.
+4. **Revision retention policy** for `identity_canonical/` (keep the active revision plus N recent; never delete one referenced by a pointer), before long annotation sessions (§23.11).
 
 **Performance follow-up (Phase 10).** `PlayerIdentityMemory._load` re-verifies about 2,900 dependency files on every candidate page (90 s for the night overlay map).

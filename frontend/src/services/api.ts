@@ -34,6 +34,11 @@ import type {
   EvidenceSamplesResponse,
   EvidenceContactSheetsResponse,
   ContextSnapshotsResponse,
+  IdentityEventSubmitPayload,
+  IdentityEventResult,
+  CanonicalIdentityListResponse,
+  CanonicalIdentityDetailResponse,
+  TrackletCanonicalResponse,
 } from '@/types'
 
 const BASE_URL = import.meta.env?.VITE_API_URL || '/api'
@@ -43,14 +48,20 @@ export class ApiError extends Error {
   detail: string
   url?: string
   endpoint?: string
+  /** Machine-readable code of a structured error (Phase 6 identity routes), e.g. IDENTITY_CONFLICT. */
+  code?: string
+  /** Full structured error detail when the server returned an object. */
+  body?: any
 
-  constructor(status: number, detail: string, url?: string, endpoint?: string) {
+  constructor(status: number, detail: string, url?: string, endpoint?: string, code?: string, body?: any) {
     super(detail)
     this.name = 'ApiError'
     this.status = status
     this.detail = detail
     this.url = url
     this.endpoint = endpoint
+    this.code = code
+    this.body = body
   }
 }
 
@@ -68,13 +79,22 @@ async function request<T>(endpoint: string, options?: RequestInit): Promise<T> {
 
   if (!response.ok) {
     let errorDetail = response.statusText || 'Request failed'
+    let errorCode: string | undefined
+    let errorBody: any
     try {
       const errJson = await response.json()
+      const structured = errJson.detail && typeof errJson.detail === 'object' && !Array.isArray(errJson.detail)
+      if (structured) {
+        errorCode = errJson.detail.code
+        errorBody = errJson.detail
+      }
       errorDetail =
         typeof errJson.detail === 'string'
           ? errJson.detail
           : Array.isArray(errJson.detail)
           ? errJson.detail.map((e: any) => `${e.loc?.join('.')}: ${e.msg}`).join('; ')
+          : structured
+          ? errJson.detail.message || errJson.detail.code || errorDetail
           : errJson.message || errorDetail
     } catch {
       // ignore non-json error bodies
@@ -83,7 +103,9 @@ async function request<T>(endpoint: string, options?: RequestInit): Promise<T> {
       response.status,
       errorDetail || `Request failed with status ${response.status}`,
       url,
-      endpoint
+      endpoint,
+      errorCode,
+      errorBody
     )
   }
 
@@ -824,8 +846,90 @@ export async function submitIdentityReview(
       notes: payload.notes,
       reviewer: payload.reviewer || 'Analyst',
       acknowledge_overlap: Boolean(payload.acknowledge_overlap),
+      ...(payload.idempotency_key ? { idempotency_key: payload.idempotency_key } : {}),
     }),
   })
+}
+
+// ---------------------------------------------------------------------------
+// Phase 6: canonical identity events (event-first, idempotent) and canonical reads
+// ---------------------------------------------------------------------------
+
+/** A fresh idempotency key. Reuse the SAME key when retrying the same operation (network failure, timeout). */
+export function newIdempotencyKey(prefix = 'ide'): string {
+  const random =
+    (globalThis.crypto as Crypto | undefined)?.randomUUID?.() ??
+    `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`
+  return `${prefix}-${random}`
+}
+
+/**
+ * Submit one authoritative identity event. Resolves for 201 (committed) and 200 (idempotent replay of an already
+ * committed event). A resolved result with outcome COMMITTED_PROJECTION_RECOVERY_REQUIRED is still committed.
+ * Rejects with ApiError (code: IDENTITY_CONFLICT, STALE_CANONICAL_REVISION, IDEMPOTENCY_KEY_REUSED,
+ * AUTHORITATIVE_LOG_RECOVERY_REQUIRED, ...) when nothing was committed.
+ */
+export async function submitIdentityEvent(
+  matchId: string,
+  payload: IdentityEventSubmitPayload
+): Promise<IdentityEventResult> {
+  const res = await request<Omit<IdentityEventResult, 'outcome'>>(`/matches/${matchId}/identity/events`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+  const outcome: IdentityEventResult['outcome'] = res.projection_recovery_required
+    ? 'COMMITTED_PROJECTION_RECOVERY_REQUIRED'
+    : res.idempotent_replay
+    ? 'IDEMPOTENT_REPLAY'
+    : 'COMMITTED'
+  return { ...res, outcome }
+}
+
+export function identityErrorCode(error: unknown): string | undefined {
+  return error instanceof ApiError ? error.code : undefined
+}
+
+export function isStaleCanonicalRevision(error: unknown): boolean {
+  return identityErrorCode(error) === 'STALE_CANONICAL_REVISION'
+}
+
+export function isIdentityConflict(error: unknown): boolean {
+  return identityErrorCode(error) === 'IDENTITY_CONFLICT'
+}
+
+export async function fetchCanonicalIdentities(
+  matchId: string,
+  options: { state?: string | string[]; limit?: number; offset?: number } = {}
+): Promise<CanonicalIdentityListResponse> {
+  const params = new URLSearchParams()
+  if (options.state) params.set('state', Array.isArray(options.state) ? options.state.join(',') : options.state)
+  if (options.limit !== undefined) params.set('limit', String(options.limit))
+  if (options.offset !== undefined) params.set('offset', String(options.offset))
+  const qs = params.toString() ? `?${params.toString()}` : ''
+  return request<CanonicalIdentityListResponse>(`/matches/${matchId}/canonical-identities${qs}`)
+}
+
+export async function fetchCanonicalIdentity(
+  matchId: string,
+  canonicalIdentityId: string
+): Promise<CanonicalIdentityDetailResponse> {
+  return request<CanonicalIdentityDetailResponse>(
+    `/matches/${matchId}/canonical-identities/${encodeURIComponent(canonicalIdentityId)}`
+  )
+}
+
+export async function fetchTrackletCanonicalIdentity(
+  matchId: string,
+  jobId: string,
+  trackletId: string | number
+): Promise<TrackletCanonicalResponse> {
+  return request<TrackletCanonicalResponse>(
+    `/matches/${matchId}/jobs/${jobId}/tracklets/${encodeURIComponent(String(trackletId))}/canonical`
+  )
+}
+
+export async function fetchIdentityProjectionStatus(matchId: string): Promise<Record<string, any>> {
+  return request<Record<string, any>>(`/matches/${matchId}/identity/projection-status`)
 }
 
 export async function fetchVerifiedReferences(matchId: string): Promise<IdentityReviewRecord[]> {

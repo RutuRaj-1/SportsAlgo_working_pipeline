@@ -40,8 +40,8 @@ Real-match checks run against a scratch copy. A result counts only if the comman
 | Canonical view shows the real reconciliation run health | D2 | T-1.4 (done) |
 | Corrupt run is not reported as NOT_RUN | D3 | T-1.5 (done) |
 | RETROSPECTIVE tracklet candidates mid-match | D1 | T-2.1 |
-| Legacy review records across two jobs with the same track_id | D4 | T-6.7 |
-| Crash between audit append and decisions.json write | D5 | T-5.6, T-6.3 |
+| Legacy review records across two jobs with the same track_id | D4 | T-6.7 (done) |
+| Crash between audit append and decisions.json write | D5 | T-5.6, T-6.3, §18 A–F (done, process-level) |
 | GET requests do not write roster/knowledge/preprocessing files | D6 | T-1.7 (done) |
 | Cross-process concurrent writers | R2 | T-3.4 (done, Task 3.3) |
 | Reconciliation on 513 tracklets within a time budget (baseline measured: 838 s) | R4 | T-8.4 |
@@ -394,20 +394,32 @@ Changed expectation: in `tests/test_memory_refresh.py::test_a_t26…[conflict]`,
 | §18 | I | `test_mandatory_abc_acceptance_scenario` | steps 1–9 (audit §22.6) | Pass |
 | scale | I | `test_projection_of_500_tracklets…` | 500 tracklets, 250 identities numbered 1–250 | Pass |
 
-### Phase 6: Review events and APIs
+### Phase 6: Review events and APIs (done — `tests/test_identity_event_api.py` 28, `tests/test_identity_crash_recovery.py` 8, `frontend/tests/identityEvents.test.ts` 4)
 
-| ID | Type | Test | Pass condition |
-|---|---|---|---|
-| T-6.1 | I | Link A→B (18 s gap), empty roster | One PROVISIONAL identity, 2 members |
-| T-6.2 | I | Assign to a roster player | VERIFIED; gallery admits samples |
-| T-6.3 | I | Idempotent retry | Same event ID; no duplicate row |
-| T-6.4 | I | Link overlapping tracklets | 409 unless `acknowledge_conflict`, which is recorded |
-| T-6.5 | I | Link against an existing cannot-link | 409 |
-| T-6.6 | I | No automatic confirmation | Reconciliation run produces 0 events |
-| T-6.7 | I | Same track_id in two jobs | Both legacy records retained (D4) |
-| T-6.8 | I | New Phase 6 GET routes | Same side-effect-free check as T-1.7 |
-| T-6.9 | I | `/reviews` without job_id | Warning in the response (D8) |
-| T-6.10 | I | Pagination on `/canonical-identities` | Totals and offsets correct with 513 identities |
+All Phase 6 tests use temporary stores and write events only through the production HTTP API / services. The Phase 5
+fixture helper is used only for setup rows that a scenario does not exercise (legacy reject/confirm rows, bulk links).
+
+| ID | Type | Test | Pass condition (as built) | Result |
+|---|---|---|---|---|
+| §17 | I | `test_production_api_abc_acceptance` | A–B–C through `POST /identity/events`: one PROVISIONAL identity → same ID/number over 3 tracklets; detail gaps 18 s / 20 s; tracklet endpoint + overlay `P1 (unverified)`; retry → 200, same event, no duplicate row; restart → READY same revision; cannot-link → AMBIGUOUS, no trusted group; revoke → PROVISIONAL; revoke B–C → A–B keep ID/number, C UNKNOWN (audit §23.6) | Pass |
+| §17.18 | I | `test_production_api_roster_binding_and_revocation` | assign → VERIFIED `Name #9 \| P1`, revoke → PROVISIONAL, same ID/number; unknown player → 404, nothing appended | Pass |
+| T-6.1 | I | `test_t61_link_creates_provisional…` | PROVISIONAL with 2 members; 404/422 codes for unknown tracklet, self link, unknown job, ref mismatch, missing `job_id` (D8), legacy type; nothing appended on refusal | Pass |
+| T-6.2 | I | `test_t62_assignment_verifies_identity_without_promoting…` | **Changed from the plan:** identity-level assignment → VERIFIED, memory DECISION_ONLY_REFRESH, **no** gallery promotion of unconfirmed member evidence; a per-tracklet confirmation admits only that tracklet; a later conflict → FULL_REBUILD `CANONICAL_CONFLICT_SET_CHANGED`, evidence removed | Pass |
+| T-6.3 | I | `test_t63_idempotency_and_key_reuse`, `test_concurrent_identical_submissions_in_threads…`, `test_concurrent_processes_commit_once…` | same event ID, no duplicate row; key reuse with another payload → 409 `IDEMPOTENCY_KEY_REUSED`; 6 threads → one 201 + five 200; 5 processes (3 identical + 2 different) → 3 events, none lost | Pass |
+| T-6.4 | I | `test_t64_genuine_overlap…`, `test_t64_synthetic_only_overlap…` | **Changed from the plan:** genuine co-presence → 409 `IDENTITY_CONFLICT` even with `acknowledge_conflict`; synthetic-only overlap → 409 `ACKNOWLEDGEMENT_REQUIRED`, accepted with acknowledgement (recorded) | Pass |
+| T-6.5 | I | `test_t65_transitive_cannot_link…` | A–B linked, A ⊥ C, link B–C → 409 with `CANNOT_LINK_VIOLATION` and the conflicting event | Pass |
+| §10 | I | `test_merge_validates_union…`, `test_merge_with_incompatible_roster…`, `test_assignment_that_contradicts_a_rejection…`, `test_split_contradicted_by_active_roster…`, `test_cannot_link_contradicting_group…` | union co-presence, two roster players, rejection, roster-blocked split → 409 with details; cannot-link always recorded → AMBIGUOUS, and AMBIGUOUS cannot be extended | Pass |
+| merge/split/revoke | I | `test_merge_validates_union…`, `test_split_keeps_source…`, `test_revoke_validation_and_retirement` | survivor = earliest; alias resolves (`resolved_from_alias`); SUPERSEDED/RETIRED listed; numbers never reused; split keeps source ID, new ID from the split event, no obsolete rejoin, revoking the split restores; revoke codes (404, `ALREADY_REVOKED`, legacy target) | Pass |
+| stale revision | I | `test_stale_expected_revision_is_rejected_before_append` | stale `expected_canonical_revision` → 409 before append; committed retry with the outdated revision → 200 original event | Pass |
+| T-6.6 | I | `test_committed_event_marks_reconciliation_stale…` (+ Phase 5 `test_candidate_canonical_references_never_confirm`) | reconciliation appends 0 events; after an event the run is `STALE_MEMORY_REVISION`, candidates/scores/review status unchanged, canonical refs current | Pass |
+| T-6.7 | I | `test_t67_d4_same_track_id_in_two_jobs…` | `job_A/101` and `job_B/101` keep independent records and decisions; supersession only within one job; unscoped legacy records untouched | Pass |
+| T-6.8 | I | `test_t68_canonical_reads_are_side_effect_free` | list / filter / detail / tracklet / projection-status leave every file byte-identical (uninitialised and initialised match) | Pass |
+| T-6.9 | I | `test_t69_d8_omitted_job_id_policy` | several eligible jobs → 422 `JOB_ID_REQUIRED` (nothing written); one → inferred + warning; none → pre-CV record only, `identity_decision_recorded=false` | Pass |
+| T-6.10 | I | `test_t610_pagination…513_identities` | total 513, offsets/limits exact, state filters, invalid filter → 422 | Pass |
+| torn log | I | `test_torn_final_record…`, `test_unterminated_complete_record…`, `test_corrupt_interior_record…` | torn tail → 409, bytes unchanged, explicit quarantine preserves exact bytes then cuts; lost newline → terminated, never merged; interior corruption → blocked, no automatic recovery | Pass |
+| legacy | I | `test_legacy_review_is_event_first_and_globally_validated` | legacy manual_assign contradicting a linked rejection → 409; idempotent legacy retry; decisions.json provenance (`last_review_id`, `applied_review_rows`) | Pass |
+| §18 A–F | I (process) | `test_identity_event_crash_recovery[A…F]`, `test_legacy_review_crash_recovery[C, F]` | child killed with `os._exit` at each boundary: A not committed, B torn → blocked → quarantine; C–F committed, lag detected exactly, startup recovery repairs, retry reuses the event, final state = deterministic replay | Pass |
+| client | F | `identityEvents.test.ts` | committed / replay / recovery-required outcomes; structured error code and body; read URLs | Pass |
 
 ### Phase 7: Evaluation
 

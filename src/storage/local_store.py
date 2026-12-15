@@ -1398,6 +1398,8 @@ class LocalStorageService:
         notes: Optional[str] = None,
         review_id: Optional[str] = None,
         created_at: Optional[str] = None,
+        job_id: Optional[str] = None,
+        tracklet_id: Optional[str] = None,
     ) -> HumanReviewRecord:
         with self._lock:
             self.get_match(match_id)
@@ -1406,15 +1408,19 @@ class LocalStorageService:
             reviews_dir.mkdir(parents=True, exist_ok=True)
 
             r_id = self.validate_identifier(review_id or f"rev_{uuid.uuid4().hex[:8]}", "review_id")
+            if job_id is not None:
+                job_id = self.validate_identifier(job_id, "job_id")
             now = _utc_now()
             c_ts = created_at or now
             resolved_player_id = candidate_id or assigned_player_id
 
-            # Preserve 1 active record per (match_id, track_id); archive any superseded review file cleanly
+            # Preserve 1 active record per (match_id, job_id, track_id) (Phase 6, D4: raw track IDs are only unique
+            # within one CV job). Records without a job_id (pre-Phase 6 / pre-CV) form their own scope and are never
+            # superseded by a job-scoped record. Superseded files are archived to .trash, never deleted.
             for existing_path in list(reviews_dir.glob("*.json")):
                 try:
                     old_rec = self._read_model(existing_path, HumanReviewRecord)
-                    if old_rec.track_id == track_id and existing_path.stem != r_id:
+                    if old_rec.track_id == track_id and old_rec.job_id == job_id and existing_path.stem != r_id:
                         self.trash_dir.mkdir(parents=True, exist_ok=True)
                         trash_dest = (
                             self.trash_dir
@@ -1437,6 +1443,8 @@ class LocalStorageService:
                 notes=notes,
                 created_at=c_ts,
                 updated_at=now,
+                job_id=job_id,
+                tracklet_id=tracklet_id,
             )
             self._atomic_write_model(reviews_dir / f"{r_id}.json", rec)
             self._touch_store_manifest()
