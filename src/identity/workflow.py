@@ -18,6 +18,7 @@ from .human_review import (
     get_player_tracklet_associations,
     list_review_audit_history,
 )
+from .identity_lock import identity_generation_lock
 from .player_analytics import compute_player_analytics
 from .reference_index import FeatureExtractorFn, build_reference_embedding_index
 from .roster_manager import RosterManager
@@ -106,9 +107,29 @@ def run_identity_generation(
     """
     Execute complete Prompt 06 identity preparation + candidate ranking + analytics
     scoped cleanly to (match_id, job_id).
+
+    Task 3.3: one generation per match across processes (``identity_generation_lock``, non-blocking -> 409).
+    It is the outermost identity lock; the final memory refresh takes the match writer lock itself, so the
+    long crop/evidence work never holds the writer lock that review submissions need.
     """
     st = store or get_local_store()
     st.get_match(match_id)
+    with identity_generation_lock(st, match_id):
+        return _run_identity_generation_locked(
+            match_id, job_id, st, feature_extractor=feature_extractor, extract_crops=extract_crops,
+            max_crops_per_track=max_crops_per_track, min_appearance_similarity=min_appearance_similarity)
+
+
+def _run_identity_generation_locked(
+    match_id: str,
+    job_id: str,
+    st: LocalStorageService,
+    *,
+    feature_extractor: Optional[FeatureExtractorFn],
+    extract_crops: bool,
+    max_crops_per_track: int,
+    min_appearance_similarity: float,
+) -> Dict[str, Any]:
     job = st.get_job(job_id, match_id=match_id)
     if job.get("pipeline_id") == "input_analysis":
         raise ValueError(f"Job '{job_id}' is input_analysis; provide a completed CV job_id.")

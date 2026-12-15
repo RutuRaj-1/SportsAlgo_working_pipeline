@@ -1,12 +1,20 @@
 # SportsAlgo Canonical Player Identity Backend: Status
 
-Last updated: 2026-12-15 (Phase 2 complete, Task 2.4). Branch `semiautomated-workflow`; Phase 0 baseline `07cb9ed`.
+Last updated: 2026-12-15 (Phase 3 Task 3.3 complete). Branch `semiautomated-workflow`; Phase 0 baseline `07cb9ed`.
 Update this file whenever a plan task lands: task ID, commit, tests run, and result.
 
 ## Current phase
 
-**Phase 1: complete** (`ac645b3`). **Phase 2: complete** — 2.1 (`e815d45`), 2.2 (`aa1186d`), 2.3 (`0da00f6`), 2.4.
-Next: **Phase 3** (background jobs D7, cross-process lock R2), awaiting approval.
+**Phase 1: complete** (`ac645b3`). **Phase 2: complete** — 2.1 (`e815d45`), 2.2 (`aa1186d`), 2.3 (`0da00f6`),
+2.4 (`f7d55ab`). **Phase 3: Task 3.3 complete** (implemented before 3.1 on purpose). Next: **Task 3.1**
+(background identity jobs, D7), awaiting approval.
+
+Task 3.3 delivered: cross-process identity storage locking (R2). `src/storage/process_lock.py` (OS lock on an open
+handle: `msvcrt.locking` / `fcntl.flock`; reentrant; bounded timeout → 409) and `src/identity/identity_lock.py`
+(match-scoped; order generation → `REVIEW_MEMORY_LOCK` → writer). Protected: review submission, memory
+refresh/rebuild/publication, reconciliation publication (revalidated), identity generation (single-flight).
+25 real multi-process tests pass on Windows; POSIX implemented but not runtime-verified. Real match: run IDs
+and candidates identical to 2.4. One Uvicorn worker still required; D5 transactions still open (audit §15).
 
 Task 2.4 delivered: `refresh_from_review_history` with UNCHANGED / DECISION_ONLY_REFRESH / FULL_REBUILD
 classification (R1), a shared publish path guaranteeing identical revisions (T-2.6), and the D14 fix. Real match:
@@ -45,6 +53,7 @@ D2, D3, D6, D10 and the newly found D13. No canonical store, no new write paths 
 - `REAL_MATCH_REID_ACCURACY = NOT_MEASURED`.
 - Visibility masks: 1,450 of 1,450 evidence samples are `ALL_ZERO_UNAVAILABLE` (unmasked fallback, flagged).
 - Tests at Phase 0 baseline: Python 315 passed; frontend 15 passed; `tsc -b` exit 0.
+- Tests after Task 3.3: Python 439 passed (414 + 25 new), 0 failed; frontend 15 passed; `tsc -b` exit 0; `git diff --check` clean. Negative control (lock disabled): 7 concurrency tests failed.
 - Tests after Task 2.4: Python 414 passed (388 + 26 new), 0 failed; frontend 15 passed; `tsc -b` exit 0; `git diff --check` clean.
 - Tests after Task 2.3: Python 388 passed (371 + 17 new), 0 failed; frontend 15 passed; `tsc -b` exit 0; `git diff --check` clean.
 - Tests after Task 2.2: Python 371 passed (352 + 19 new), 0 failed; frontend 15 passed; `tsc -b` exit 0; `git diff --check` clean. A, B and C failed on the Task 2.1 code with the premature-expiry symptom.
@@ -56,7 +65,7 @@ D2, D3, D6, D10 and the newly found D13. No canonical store, no new write paths 
 | # | Component | Status | Blocking defects |
 |---|---|---|---|
 | 1 | Evidence Management | VERIFIED (reliability gaps) | D7 |
-| 2 | Hierarchical Identity Memory | VERIFIED for Phase 2 scope (2.1–2.4); match-scoped only | R2 (Phase 3) |
+| 2 | Hierarchical Identity Memory | VERIFIED for Phase 2 scope (2.1–2.4); match-scoped only; cross-process writer lock (3.3) | — |
 | 3 | Persistent Identity Gallery | PARTIAL (match scope only) | — |
 | 4 | Candidate Generation | PARTIAL (appearance + time only) | — |
 | 5 | Candidate Ranking | PARTIAL (single cue, uncalibrated) | — |
@@ -95,8 +104,8 @@ Disconnected research implementations to reuse: `exp_det_track/candidate_generat
 |---|---|---|---|
 | 0 | Audit and blueprint | Done | This file + audit, plan, test matrix, `CLAUDE.md` |
 | 1 | Domain models and persistence contracts | Done | T-1.1–T-1.7 pass; commit `ac645b3` (pushed) |
-| 2 | Hierarchical memory fixes | Done: 2.1 (`e815d45`), 2.2 (`aa1186d`), 2.3 (`0da00f6`), 2.4 | 2.1: 14 tests, §11; 2.2: 19, §12; 2.3: 17, §13; 2.4: 26, §14 |
-| 3 | Evidence and gallery orchestration | Not started | — |
+| 2 | Hierarchical memory fixes | Done: 2.1 (`e815d45`), 2.2 (`aa1186d`), 2.3 (`0da00f6`), 2.4 (`f7d55ab`) | 2.1: 14 tests, §11; 2.2: 19, §12; 2.3: 17, §13; 2.4: 26, §14 |
+| 3 | Evidence and gallery orchestration | 3.3 done (cross-process locking); 3.1, 3.2, 3.4 not started | 3.3: 25 tests, audit §15 |
 | 4 | Candidate generation and ranking | Not started | — |
 | 5 | Canonical store and reconciliation | Not started | — |
 | 6 | Review events and APIs | Not started | — |

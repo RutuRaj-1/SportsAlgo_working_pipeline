@@ -233,7 +233,7 @@ Identifier levels in practice:
 | ID | Risk |
 |---|---|
 | R1 | Every review triggers a full memory rebuild (re-reads all evidence, hashes the video). Review latency grows with match size. **Addressed 2026-12-15 (Task 2.4, §14).** |
-| R2 | All locks are `threading` locks; the CV worker is a separate process. Single-API-process deployment is an unstated assumption. |
+| R2 | All locks are `threading` locks; the CV worker is a separate process. Single-API-process deployment is an unstated assumption. **Addressed for identity writers by Task 3.3 (§15); one Uvicorn worker still required.** |
 | R3 | Reconciliation loads up to 200 candidates per page in `canonical_mapping` for every GET; all canonical views recompute per request. |
 | R4 | Path 1 calls `retrieve_recent_tracklets` (a full replay) once per query tracklet: O(tracklets × samples). Measured: 838 s for 513 tracklets with an empty roster. |
 | R5 | The worker renders the overlay before any identity exists, so the default overlay never has canonical labels; re-render is manual. |
@@ -266,7 +266,7 @@ Identifier levels in practice:
 | Atomic writes | `atomic_write` (temp + replace) for manifests, pointers, NPZ, decisions.json; JSONL appends with fsync |
 | Persistence after restart | Memory and reconciliation reload from disk; memory checksum-verified; `rebuild_needed.json` marker |
 | Idempotency | Reconciliation by deterministic run ID; reviews by optional `idempotency_key` (linear audit scan) |
-| Concurrency | In-process locks only (R2); GET-path roster writes (D6) |
+| Concurrency | In-process locks only (R2; identity writers now cross-process, §15); GET-path roster writes (D6, fixed) |
 | Job and match isolation | Run directories are match-scoped and job-pointed; identifiers validated and paths confined |
 | Model and video provenance | Feature-space scope + video SHA-256 + Stage 2b producer metadata; stale evidence blocks reconciliation |
 | Stale artifacts | Evidence, memory and runs report STALE/CORRUPT, except D2/D3 masking in canonical views |
@@ -623,3 +623,110 @@ review write.
   review-independent causal evaluation: a decision recorded later in wall-clock time can constrain an earlier
   media-time query, and hiding labels does not remove every form of future information. Phase 7 must evaluate
   a strict mode (no review-derived information) separately from review-constrained replay.
+
+## 15. Task 3.3 result (2026-12-15): cross-process identity storage locking (R2)
+
+Implementation-order change: Task 3.3 was implemented **before** Task 3.1 (background jobs), so that new worker
+processes are introduced only once identity writers are coordinated across processes.
+
+### 15.1 Lock analysis before the change
+
+| Lock | Kind | Scope | Guarded |
+|---|---|---|---|
+| `REVIEW_MEMORY_LOCK` (`human_review`) | `threading.RLock` | process-global | `submit_identity_decision`, memory refresh/rebuild |
+| `_identity_generation_lock` (`api_router`) | `threading.Lock`, non-blocking → 409 | process-global | `POST /identity/generate` |
+| `LocalStorageService._lock` | `threading.RLock` per store object | in-process | match/job/reference/review-record files |
+| `_RUNNER_LOCK`, `_ACTIVE_JOB_LOCK`, `cv_runner._lock` | `threading` | in-process | CV job runner state |
+| reconciliation publication | none | — | run bundle + `latest_by_job` pointer |
+
+Races across processes (none coordinated): (1) two review submissions interleaving the audit append and the
+`decisions.json` read-modify-write (lost update) and racing the idempotency check (duplicate event); (2) two
+memory refreshes publishing competing manifests/pointers; (3) a reconciliation computed from an older memory
+revision overwriting the latest pointer of a newer run; (4) two identity generations of a match writing the same
+job artifacts. Nested acquisition existed only as `submit_identity_decision → refresh_player_memory →
+refresh_from_review_history` (reentrant RLock). The CV worker subprocess (`worker_entry`) only *reads* identity
+state (overlay map), so no API path waits on a subprocess that needs an identity lock.
+
+### 15.2 Architecture
+
+- `src/storage/process_lock.py`: `interprocess_lock(path, timeout=…)`. Ownership = OS lock on an open handle
+  (`msvcrt.locking` byte 0 on Windows, `fcntl.flock` on POSIX), released by the kernel on close or process death.
+  Lock files are never deleted or replaced. Reentrant for the owning thread (depth count), exclusive between
+  threads (per-path `RLock` taken first). One bounded deadline covers both; failure raises
+  `StorageLockTimeoutError` (subclass of `StorageConflictError` → HTTP 409). No new dependency.
+- `src/identity/identity_lock.py`: match-scoped locks at `matches/<match_id>/locks/<name>.lock`; identifiers
+  validated, match must exist, path confined by `safe_resolve`.
+  Default writer timeout 60 s (`SPORTSALGO_IDENTITY_LOCK_TIMEOUT_SECONDS`); generation lock non-blocking.
+
+**Acquisition order** (outer → inner; never acquire outward):
+`identity_generation_lock` → `REVIEW_MEMORY_LOCK` → `identity_writer_lock`. `identity_write_section` takes the
+last two. All identity locks are reentrant in the owning thread.
+
+| Protected call site | Lock | Notes |
+|---|---|---|
+| `submit_identity_decision` (decorator) | write section | idempotency check, match + job audit append, legacy review record, `decisions.json` RMW, memory refresh: one critical section |
+| `PlayerIdentityMemory.refresh_from_review_history` / `rebuild_from_review_history` | write section | classification, computation, `_publish` (blob → manifest → pointer → marker, `memory_events.jsonl`). Source re-checks kept |
+| `ShadowReconciliationService.generate_tracklet_candidates` | write section at publication only | candidate generation (~20 s on the real match) runs unlocked; under the lock the memory revision (READY, same revision) and evidence-manifest hash are re-verified, else `StorageConflictError` and nothing is published. Idempotent-reuse pointer write is protected the same way |
+| `run_identity_generation` | generation lock (non-blocking) | single-flight per match across processes; final refresh takes the writer lock itself, so long crop/evidence work never blocks reviews |
+
+Intentionally outside the lock: all reads (memory summary, reconciliation status, canonical views, audit
+listing, roster reads, staleness). They validate manifest checksums, pointer/manifest agreement, the rebuild
+marker and source hashes, so an in-flight publication reads as `NEEDS_REBUILD`/`STALE`, never `READY`, and they
+do not wait behind writers (test L: reads complete while another process holds the writer lock).
+
+### 15.3 Verification
+
+Tests: `tests/test_identity_process_locking.py`, 25 tests, all pass (T-3.4 and T-3.3a–r, test matrix). Real
+independent processes (spawn). A negative control (lock replaced by a no-op) made A, B, C, D, E-cooperating, F/G
+and J fail. **Windows: runtime-verified** (Windows 11, `msvcrt`). **POSIX: implemented, NOT runtime-verified**
+(no Linux runtime available on this machine).
+
+Controlled benchmark (temporary store, 3-tracklet fixture with a non-empty gallery; values measured):
+
+| Measurement | Result |
+|---|---|
+| Uncontended acquire+release (writer lock, in-process, n=3000) | median 1.94 ms, p95 3.48 ms; of which path validation/confinement 1.30 ms |
+| Reentrant write section (n=3000) | median 1.04 ms |
+| Fresh child process acquire+release (n=500) | median 2.15 ms, p95 3.37 ms |
+| Refresh without contention (5 each) | UNCHANGED 0.04–0.09 s; decision-only 0.12–0.17 s; full 0.11–0.14 s |
+| 2 concurrent refreshes (3 reps) | paths always {DECISION_ONLY_REFRESH, UNCHANGED}; call times 0.17–0.24 s and 0.32–0.44 s (second includes the wait); same revision = single-process full rebuild in 3/3 |
+| 2 processes × 6 review submissions (3 reps) | 12/12 persisted, memory READY, revision = full rebuild in 3/3; wall 3.5–4.6 s |
+| `os._exit` while writing `active.json` (3 reps) | exit 17, `NEEDS_REBUILD`, recovery FULL_REBUILD (`PREVIOUS_PROJECTION_INVALID`) 0.16–0.18 s, revision = full rebuild 3/3 |
+
+Real-match regression (scratch copy of `match_5e40ba80/job_e9f2f4b9`, nothing written to the real store): memory
+READY (`1367d9c6…`), refresh `UNCHANGED` with the revision unchanged; reconciliation run IDs identical to Task 2.4
+(`recon_307649e73a844ca4` RETROSPECTIVE, `recon_1b828ff92dca649d` CAUSAL), algorithm 2.3.0, 513 inspected,
+489 eligible, 2,371 candidates, 477 queries, 804 ambiguous, 4,035 exclusions, 0 co-present; candidates,
+comparisons and exclusions byte-identical to `f7d55ab` output (wall-clock `created_at` ignored). Timing on this
+machine was too noisy to compare precisely (the same `f7d55ab` code measured 1.2–2.8 s per UNCHANGED refresh
+and 19.7–41.4 s per run); the structural added cost is ~2 ms per lock plus one memory validation (video and
+dependency hashing, about one UNCHANGED-refresh worth) before reconciliation publication.
+
+### 15.4 Remaining risks (not solved by Task 3.3)
+
+- **Transactions (D5).** Locking stops competing cooperating writers; it does not make multi-file writes
+  atomic. A crash between the match-audit append, the job audit, `decisions.json` and memory publication is not
+  rolled back. The OS releases the lock, the append-only match audit stays authoritative, memory detects the
+  change and rebuilds, but `decisions.json`/the job audit can lag (Phases 5–6).
+- **Writers outside the identity lock:** roster/team/player writes (`RosterManager`, incl. `get_roster` during
+  generation) and reference uploads/deletes use only in-process locks. Their changes are detected by memory input
+  checksums (`STALE`) and the pre-publication re-check; a change landing between that re-check and the atomic
+  writes produces a manifest that reads `STALE`, never falsely `READY`. Cross-process lost updates between two
+  roster editors remain possible (not identity-memory state).
+- Job-scoped generation artifacts (`tracklets_index.json`, candidates, analytics, `identity_manifest.json`) are
+  partly written non-atomically (`write_text`); a concurrent review in another process could read a partial file
+  and fail (no authoritative state is corrupted). Generation is single-flight per match.
+- `refresh_player_memory`'s failure marker is written outside the lock; it can only force `NEEDS_REBUILD`.
+- Store-level job/match records, CV runner state, ground-truth and evaluation writers keep in-process locks.
+- Advisory locks do not stop non-cooperating writers (manual edits, other tools); checksums detect those.
+- **Deployment assumptions:** one host, local filesystem (NTFS/ext4); network filesystems (NFS/SMB) are not
+  supported or verified for these locks. Keep **one Uvicorn worker**: in-process state (active-job registry, CV
+  runner, store cache, generation 409 lock) is still per process. Task 3.3 does not make unrestricted
+  multi-worker or multi-host deployment safe.
+
+### 15.5 Readiness for Task 3.1
+
+Background identity workers can call `run_identity_generation` (single-flight, 409 on contention) and
+reconciliation (publication revalidated) from another process. They must follow the lock order, never hold the
+writer lock across long computation or while waiting for another process, and treat `StorageLockTimeoutError`
+as retryable.

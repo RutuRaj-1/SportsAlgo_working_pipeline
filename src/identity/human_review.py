@@ -8,7 +8,6 @@ import uuid
 from enum import Enum
 from functools import wraps
 from pathlib import Path
-from threading import RLock
 from typing import Any, Dict, List, Optional
 
 from src.storage.local_store import (
@@ -21,16 +20,23 @@ from src.storage.local_store import (
 )
 from .roster_manager import RosterManager
 from src.pipeline.image_artifacts import atomic_write
+from .identity_lock import REVIEW_MEMORY_LOCK, identity_write_section
 
 REVIEW_SCHEMA_VERSION = "1.0.0"
-REVIEW_MEMORY_LOCK = RLock()
 
 
 def _serialized_review(func):
+    """Serialise a review write across threads (REVIEW_MEMORY_LOCK) and processes (match writer lock, R2).
+
+    The idempotency check, both audit appends, the decisions.json read-modify-write and the memory refresh run
+    inside one critical section. A crash between those writes is NOT rolled back (transactional projection
+    recovery is D5, Phases 5-6); the append-only match audit remains authoritative and memory detects it.
+    """
     @wraps(func)
-    def wrapped(*args, **kwargs):
-        with REVIEW_MEMORY_LOCK:
-            return func(*args, **kwargs)
+    def wrapped(match_id, *args, **kwargs):
+        st = kwargs.get("store") or get_local_store()
+        with identity_write_section(st, match_id):
+            return func(match_id, *args, **kwargs)
     return wrapped
 
 

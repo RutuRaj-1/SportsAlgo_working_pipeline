@@ -38,6 +38,7 @@ from src.storage.local_store import (
 from .evidence_access import load_evidence, output_directory
 from .evidence_contracts import EVIDENCE_MANIFEST
 from .evidence_provenance import STAGE2B, STAGE9, artifact_hash
+from .identity_lock import identity_write_section
 from .human_review import IdentityDecisionState, get_job_decision_state_map, list_review_audit_history
 from .memory_sources import feature_space, load_tracklet_evidence
 from .player_memory import PlayerIdentityMemory, _digest, decision_state_revision
@@ -497,6 +498,19 @@ class ShadowReconciliationService:
             Path("matches") / self.match_id / "identity_reconciliation" / "latest_by_job" / f"{job_id}.json"
         )
 
+    def _revalidate_publication(self, out_dir: Path, mem_manifest: Dict[str, Any], evidence_sha: str) -> None:
+        """Called under the identity writer lock: refuse to publish a run computed from superseded inputs."""
+        current, health = self.memory._load()
+        if health != "READY" or not current or current["memory_revision"] != mem_manifest["memory_revision"]:
+            raise StorageConflictError(
+                "Identity memory changed while reconciliation was running "
+                f"(now {health}); the run was not published. Rerun reconciliation."
+            )
+        if (artifact_hash(out_dir / EVIDENCE_MANIFEST) or "") != evidence_sha:
+            raise StorageConflictError(
+                "Evidence manifest changed while reconciliation was running; the run was not published."
+            )
+
     @staticmethod
     def _safety_policy_snapshot() -> Dict[str, Any]:
         cal = MatchCalibrator()
@@ -871,19 +885,21 @@ class ShadowReconciliationService:
         existing_run_dir = self._run_dir(run_id)
         if not cfg.force_rebuild and (existing_run_dir / "manifest.json").is_file():
             existing = self._load_run_bundle(run_id)
-            atomic_write(
-                self._latest_ptr_path(job_id),
-                json_bytes(
-                    {
-                        "schema_version": RECONCILIATION_SCHEMA_VERSION,
-                        "match_id": self.match_id,
-                        "job_id": job_id,
-                        "reconciliation_run_id": run_id,
-                        "memory_revision": mem_manifest["memory_revision"],
-                        "updated_at": _utc_now(),
-                    }
-                ),
-            )
+            with identity_write_section(self.store, self.match_id):
+                self._revalidate_publication(out_dir, mem_manifest, evidence_sha)
+                atomic_write(
+                    self._latest_ptr_path(job_id),
+                    json_bytes(
+                        {
+                            "schema_version": RECONCILIATION_SCHEMA_VERSION,
+                            "match_id": self.match_id,
+                            "job_id": job_id,
+                            "reconciliation_run_id": run_id,
+                            "memory_revision": mem_manifest["memory_revision"],
+                            "updated_at": _utc_now(),
+                        }
+                    ),
+                )
             return {**existing, "idempotent_reuse": True}
 
         # Load verified Stage 2b features ONCE for all job tracklets using Prompt 04 integrity verifier
@@ -1590,70 +1606,75 @@ class ShadowReconciliationService:
         cmps_bytes = _encode_jsonl(comparisons_out)
         excls_bytes = _encode_jsonl(exclusions_out)
 
-        target_dir = self._run_dir(run_id)
-        target_dir.mkdir(parents=True, exist_ok=True)
-        atomic_write(target_dir / "candidates.jsonl", cands_bytes)
-        atomic_write(target_dir / "comparisons.jsonl", cmps_bytes)
-        atomic_write(target_dir / "exclusions.jsonl", excls_bytes)
+        # Task 3.3: candidate generation above runs without the match lock (it is long). Publication of the
+        # run bundle and the latest pointer is serialised across processes, after re-verifying that identity
+        # memory and the evidence manifest are still exactly the inputs this run was computed from.
+        with identity_write_section(self.store, self.match_id):
+            self._revalidate_publication(out_dir, mem_manifest, evidence_sha)
+            target_dir = self._run_dir(run_id)
+            target_dir.mkdir(parents=True, exist_ok=True)
+            atomic_write(target_dir / "candidates.jsonl", cands_bytes)
+            atomic_write(target_dir / "comparisons.jsonl", cmps_bytes)
+            atomic_write(target_dir / "exclusions.jsonl", excls_bytes)
 
-        run_metrics["persistence_seconds"] = round(perf_counter() - t_persist, 6)
-        metrics_bytes_pre = json_bytes(run_metrics)
-        run_metrics["persisted_bytes"] = len(cands_bytes) + len(cmps_bytes) + len(excls_bytes) + len(metrics_bytes_pre)
-        metrics_bytes = json_bytes(run_metrics)
-        atomic_write(target_dir / "run_metrics.json", metrics_bytes)
+            run_metrics["persistence_seconds"] = round(perf_counter() - t_persist, 6)
+            metrics_bytes_pre = json_bytes(run_metrics)
+            run_metrics["persisted_bytes"] = len(cands_bytes) + len(cmps_bytes) + len(excls_bytes) + len(metrics_bytes_pre)
+            metrics_bytes = json_bytes(run_metrics)
+            atomic_write(target_dir / "run_metrics.json", metrics_bytes)
 
-        artifact_checksums = {
-            "candidates.jsonl": hashlib.sha256(cands_bytes).hexdigest(),
-            "comparisons.jsonl": hashlib.sha256(cmps_bytes).hexdigest(),
-            "exclusions.jsonl": hashlib.sha256(excls_bytes).hexdigest(),
-            "run_metrics.json": hashlib.sha256(metrics_bytes).hexdigest(),
-        }
+            artifact_checksums = {
+                "candidates.jsonl": hashlib.sha256(cands_bytes).hexdigest(),
+                "comparisons.jsonl": hashlib.sha256(cmps_bytes).hexdigest(),
+                "exclusions.jsonl": hashlib.sha256(excls_bytes).hexdigest(),
+                "run_metrics.json": hashlib.sha256(metrics_bytes).hexdigest(),
+            }
 
-        manifest = {
-            "schema_version": RECONCILIATION_SCHEMA_VERSION,
-            "reconciliation_run_id": run_id,
-            "match_id": self.match_id,
-            "job_id": job_id,
-            "memory_scope_id": mem_manifest["memory_scope_id"],
-            "memory_revision": mem_manifest["memory_revision"],
-            "source_video_sha256": evidence.sources.source_video_sha256,
-            "swin6_checkpoint_sha256": expected_space["checkpoint_sha256"],
-            "feature_preprocessing": expected_space["preprocessing"],
-            "evidence_manifest_sha256": evidence_sha,
-            "reconciliation_mode": cfg.reconciliation_mode,
-            "as_of_timestamp": cfg.as_of_timestamp,
-            "max_short_window_seconds": short_window_sec,
-            "top_k": int(cfg.top_k),
-            "ambiguity_margin": float(cfg.ambiguity_margin),
-            "input_signature": input_sig,
-            "reconciliation_algorithm_version": RECONCILIATION_ALGORITHM_VERSION,
-            "decision_state_revision": decision_state_revision(mem_manifest),
-            "calibration_status": safety["calibration_status"],
-            "shadow_mode": True,
-            "auto_confirm_enabled": False,
-            "candidate_count": len(candidates_out),
-            "excluded_candidate_count": len(exclusions_out),
-            "conflict_count": sum(1 for e in exclusions_out if "CONFLICT" in str(e.get("exclusion_reason", "")) or "CANNOT_LINK" in str(e.get("exclusion_reason", ""))),
-            "tracklet_outcomes": tracklet_outcomes,
-            "artifact_checksums": artifact_checksums,
-            "run_health": "HEALTHY",
-            "staleness_status": "CURRENT",
-            "created_at": _utc_now(),
-        }
-        atomic_write(target_dir / "manifest.json", json_bytes(manifest))
-        atomic_write(
-            self._latest_ptr_path(job_id),
-            json_bytes(
-                {
-                    "schema_version": RECONCILIATION_SCHEMA_VERSION,
-                    "match_id": self.match_id,
-                    "job_id": job_id,
-                    "reconciliation_run_id": run_id,
-                    "memory_revision": mem_manifest["memory_revision"],
-                    "updated_at": manifest["created_at"],
-                }
-            ),
-        )
+            manifest = {
+                "schema_version": RECONCILIATION_SCHEMA_VERSION,
+                "reconciliation_run_id": run_id,
+                "match_id": self.match_id,
+                "job_id": job_id,
+                "memory_scope_id": mem_manifest["memory_scope_id"],
+                "memory_revision": mem_manifest["memory_revision"],
+                "source_video_sha256": evidence.sources.source_video_sha256,
+                "swin6_checkpoint_sha256": expected_space["checkpoint_sha256"],
+                "feature_preprocessing": expected_space["preprocessing"],
+                "evidence_manifest_sha256": evidence_sha,
+                "reconciliation_mode": cfg.reconciliation_mode,
+                "as_of_timestamp": cfg.as_of_timestamp,
+                "max_short_window_seconds": short_window_sec,
+                "top_k": int(cfg.top_k),
+                "ambiguity_margin": float(cfg.ambiguity_margin),
+                "input_signature": input_sig,
+                "reconciliation_algorithm_version": RECONCILIATION_ALGORITHM_VERSION,
+                "decision_state_revision": decision_state_revision(mem_manifest),
+                "calibration_status": safety["calibration_status"],
+                "shadow_mode": True,
+                "auto_confirm_enabled": False,
+                "candidate_count": len(candidates_out),
+                "excluded_candidate_count": len(exclusions_out),
+                "conflict_count": sum(1 for e in exclusions_out if "CONFLICT" in str(e.get("exclusion_reason", "")) or "CANNOT_LINK" in str(e.get("exclusion_reason", ""))),
+                "tracklet_outcomes": tracklet_outcomes,
+                "artifact_checksums": artifact_checksums,
+                "run_health": "HEALTHY",
+                "staleness_status": "CURRENT",
+                "created_at": _utc_now(),
+            }
+            atomic_write(target_dir / "manifest.json", json_bytes(manifest))
+            atomic_write(
+                self._latest_ptr_path(job_id),
+                json_bytes(
+                    {
+                        "schema_version": RECONCILIATION_SCHEMA_VERSION,
+                        "match_id": self.match_id,
+                        "job_id": job_id,
+                        "reconciliation_run_id": run_id,
+                        "memory_revision": mem_manifest["memory_revision"],
+                        "updated_at": manifest["created_at"],
+                    }
+                ),
+            )
         return {
             "manifest": manifest,
             "candidates": candidates_out,

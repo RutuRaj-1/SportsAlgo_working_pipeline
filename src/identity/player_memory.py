@@ -20,7 +20,8 @@ from src.storage.local_store import _utc_now
 from .evidence_access import output_directory
 from .evidence_contracts import EVIDENCE_MANIFEST
 from .evidence_provenance import artifact_hash
-from .human_review import PLAYER_ASSIGNING_ACTIONS, REVIEW_MEMORY_LOCK
+from .human_review import PLAYER_ASSIGNING_ACTIONS
+from .identity_lock import identity_write_section
 from .identity_events import TRACKLET_PAIR_CONSTRAINT, parse_identity_event_log, project_tracklet_relations
 from .memory_sources import (
     REFERENCE_INDEX, confined_artifact, evidence_jobs, feature_space, load_static_references, load_tracklet_evidence,
@@ -206,7 +207,7 @@ class PlayerIdentityMemory:
 
     def rebuild_from_review_history(self, job_id=None, *, policy=None):
         """Full rebuild: the authoritative reference and recovery path (recomputes the whole gallery)."""
-        with REVIEW_MEMORY_LOCK:
+        with identity_write_section(self.store, self.match_id):
             return self._rebuild(job_id, policy, reason="EXPLICIT_FULL_REBUILD")
 
     def refresh_from_review_history(self, job_id=None, *, policy=None):
@@ -216,8 +217,12 @@ class PlayerIdentityMemory:
         events were appended to a verified prefix of the review log; gallery reused, decisions re-projected from
         the whole log), or ``FULL_REBUILD`` (anything else, with the reason). Both writing paths publish through
         ``_publish`` so identical inputs give the identical memory revision (T-2.6).
+
+        Task 3.3: classification, computation and publication run under the match identity writer lock, so two
+        processes cannot publish competing projections; ``_publish`` still re-verifies every source (locking
+        does not cover roster/reference writers, and is not a substitute for integrity checks).
         """
-        with REVIEW_MEMORY_LOCK:
+        with identity_write_section(self.store, self.match_id):
             return self._refresh(job_id, policy)
 
     # -- shared building blocks ----------------------------------------------------------------------------

@@ -43,7 +43,7 @@ Real-match checks run against a scratch copy. A result counts only if the comman
 | Legacy review records across two jobs with the same track_id | D4 | T-6.7 |
 | Crash between audit append and decisions.json write | D5 | T-5.6, T-6.3 |
 | GET requests do not write roster/knowledge/preprocessing files | D6 | T-1.7 (done) |
-| Cross-process concurrent writers | R2 | T-3.4 |
+| Cross-process concurrent writers | R2 | T-3.4 (done, Task 3.3) |
 | Reconciliation on 513 tracklets within a time budget (baseline measured: 838 s) | R4 | T-8.4 |
 
 ### 1.3 Real-data probe baseline (scratch copy of `match_5e40ba80`, RETROSPECTIVE, defaults)
@@ -193,8 +193,34 @@ prototypes and a static reference). Gallery work is counted by wrapping `load_tr
 | T-3.1 | I | `POST /identity/generate` async | 202 in <1 s; job record and progress events |
 | T-3.2 | I | Kill and resume | No duplicate crops; manifest SHA equals an uninterrupted run |
 | T-3.3 | U | Identical inputs | Identical evidence manifest SHA |
-| T-3.4 | I | Two processes write reviews concurrently | No lost or interleaved audit lines; both events present |
+| T-3.4 | I | Two processes write reviews concurrently | No lost or interleaved audit lines; both events present — **Pass (Task 3.3)** |
 | T-3.5 | I | Synthetic-only tracklet | `NO_GENUINE_OBSERVATIONS`; never in the gallery |
+
+### Phase 3: Task 3.3 implemented (cross-process identity locking, R2)
+
+File: `tests/test_identity_process_locking.py` (25 tests; child entry points in `tests/process_lock_workers.py`).
+Concurrency uses real independent processes (`multiprocessing` spawn, Windows), each with its own
+`LocalStorageService` on the temporary root; every wait is bounded. Runtime-verified on Windows 11 only
+(`msvcrt.locking`); the POSIX `fcntl.flock` branch is implemented but NOT runtime-verified.
+
+| ID | Test | Pass condition | Result |
+|---|---|---|---|
+| T-3.3a | A 3 processes × 15 critical sections | enter/exit markers never interleave | Pass |
+| T-3.4 | B 2 processes × 6 `submit_identity_decision` | 12/12 rows, all valid JSON, unique IDs, per-process order kept, job log equal, `decisions.json` keeps all 3 tracklets (no lost RMW), memory READY = full rebuild | Pass |
+| T-3.3c | C same idempotency key from 2 processes | exactly 1 authoritative row; both callers get its review_id | Pass |
+| T-3.3d | D 2 processes refresh after an event | paths `{DECISION_ONLY_REFRESH, UNCHANGED}`; same revision = full rebuild | Pass |
+| T-3.3e | E cooperating review while a refresh holds the lock | append waits (log unchanged for 1.5 s); both included afterwards; final = full rebuild | Pass |
+| T-3.3e2 | E uncooperative direct append mid-compute | source re-check refuses publication → NEEDS_REBUILD; refresh recovers | Pass |
+| T-3.3f/g | F/G owner killed (`Process.kill`) / contention | 0 s and 0.5 s timeouts fail explicitly within bound (also from another process); lock file survives and is re-acquired without deletion | Pass |
+| T-3.3h | H exception in critical section (parent and child) | lock released; other process acquires | Pass |
+| T-3.3i | I nested generation → write section → write section → submit → refresh → rebuild | no deadlock (3 s timeout); other threads excluded; generation single-flight | Pass |
+| T-3.3j | J two matches | different lock paths; match B acquirable while A held | Pass |
+| T-3.3k | K `os._exit` while writing manifest / pointer / marker | never READY; lock released; refresh recovers to the full-rebuild revision | Pass (×3) |
+| T-3.3l | L reads while another process holds the writer lock 60 s | memory/reconciliation status, audit, roster, staleness, `GET /identity-memory` complete, no file changes | Pass |
+| T-3.3m | M `../evil`, `..`, `a/b`, `a\b`, empty, 1-char, absolute, `C:evil`, unknown match | validation/not-found error; no lock file anywhere | Pass (×9) |
+| T-3.3r | R memory changes during reconciliation / writer lock held | publication refused, latest pointer untouched / `StorageLockTimeoutError`; rerun publishes | Pass (×2) |
+
+Negative control (lock body replaced by a no-op, then restored): A, B, C, D, E-cooperating, F/G and J all failed.
 
 ### Phase 4: Candidates and ranking
 

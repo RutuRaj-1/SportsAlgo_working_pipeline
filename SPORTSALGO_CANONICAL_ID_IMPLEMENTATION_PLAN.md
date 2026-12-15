@@ -160,7 +160,7 @@ retrospective tracklet candidates distributed across the whole match, not only t
 
 ---
 
-## Phase 3: Evidence and gallery integration
+## Phase 3: Evidence and gallery integration — Task 3.3 DONE (implemented first)
 
 **Objective.** Make evidence generation a tracked, resumable job. Let verified identities seed the
 gallery across jobs of the same match, and later across matches.
@@ -179,7 +179,15 @@ gallery across jobs of the same match, and later across matches.
 - **3.2** Process the backlog: `match_9eacf882/job_b582a02f` and `match_a09ff1b0/job_d64aec91` have lineage but no
   evidence. `match_5a8abb57/job_6fb903d0` is a legacy job without lineage and stays marked
   `lineage_available=false`.
-- **3.3** Use a cross-process file lock (`msvcrt`/`fcntl` wrapper in `local_store`) for identity writers (R2).
+- **3.3 — DONE (implemented before 3.1, deliberately).** Cross-process file lock for identity writers (R2).
+  Order changed so that background identity workers (3.1) are introduced only once filesystem writers are
+  coordinated across processes. Implementation: `src/storage/process_lock.py` (`msvcrt.locking` / `fcntl.flock`
+  on an open handle, reentrant per thread, bounded timeout → `StorageLockTimeoutError` = 409) and
+  `src/identity/identity_lock.py` (match-scoped locks under `matches/<id>/locks/`). Lock order:
+  `identity_generation_lock` → `REVIEW_MEMORY_LOCK` → `identity_writer_lock`. Protected: review submission
+  (idempotency check, both audit appends, `decisions.json`, memory refresh), memory refresh/rebuild/publication,
+  reconciliation run + latest-pointer publication (computed outside the lock, revalidated under it), and
+  identity generation (single-flight per match). Reads take no lock. See audit §15 for residual risks.
 - **3.4** Cross-match roster registry design note only (no code): which feature-space fields must match for a
   gallery to carry over. Implementation is deferred to Phase 10.
 
@@ -389,8 +397,9 @@ roster; a confirm action on a cannot-link pair stays disabled.
 
 ---
 
-## Next task (Phase 3, not started)
+## Next task (Phase 3 Task 3.1, not started)
 
-Phase 1 and Phase 2 (Tasks 2.1–2.4) are complete. The next phase is **Phase 3**: evidence/reconciliation as
-tracked background jobs (D7), the backlog evidence runs, and a cross-process file lock (R2). Do not start it
-without approval.
+Phase 1, Phase 2 (Tasks 2.1–2.4) and Phase 3 Task 3.3 (cross-process identity locking, R2) are complete. The
+next task is **3.1**: identity generation / reconciliation as tracked background jobs (D7). Workers must use the
+existing locks in the documented order and must never hold `identity_writer_lock` across long computation.
+Then 3.2 (backlog evidence runs, user-executed). Do not start without approval.

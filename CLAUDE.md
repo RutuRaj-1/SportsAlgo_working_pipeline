@@ -16,7 +16,8 @@ Permanent instructions for agents working in this repository. Keep this file sho
   `multi_cue_fusion.py`, `postprocess/identity_memory.py`, `evaluation/`, `annotation/`). Production imports a
   few helpers from it (masked cosine, exemplar peer scores, `MatchCalibrator`). Reuse these; do not fork them.
 - Storage: local filesystem via `src/storage/local_store.py`, root `data/sportsalgo_local/` (override with
-  `SPORTSALGO_DATA_ROOT`). Locks are in-process `threading` locks only.
+  `SPORTSALGO_DATA_ROOT`). Identity writers use cross-process file locks (`src/identity/identity_lock.py`);
+  everything else uses in-process `threading` locks. Keep one Uvicorn worker.
 - Frontend: `frontend/` (React 19, TypeScript, Vite). Identity UI lives in
   `frontend/src/components/identity/`, `frontend/src/pages/HumanReviewPage.tsx` and `AnalysisWorkspacePage.tsx`.
 
@@ -53,6 +54,11 @@ Permanent instructions for agents working in this repository. Keep this file sho
 10. Read paths must be side-effect free. Use `RosterManager.read_roster()` in any GET or projection code;
     `get_roster()` rewrites `roster.json` and operator knowledge (which marks preprocessing stale) and is only
     for authorised roster writes and identity generation.
+11. Identity writes (review append, `decisions.json`, memory publication, reconciliation publication) run under
+    `identity_write_section(store, match_id)`. Lock order: `identity_generation_lock` → `REVIEW_MEMORY_LOCK` →
+    `identity_writer_lock`; never acquire outward, never hold the writer lock across long computation or while
+    waiting on another process. Compute outside, revalidate inputs under the lock, then publish. Never delete
+    lock files. Locks do not replace source checksums or make multi-file writes transactional (D5).
 
 ## Working rules
 
