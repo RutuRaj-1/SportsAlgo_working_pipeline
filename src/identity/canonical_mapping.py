@@ -16,6 +16,7 @@ from src.storage.local_store import (
     _utc_now,
     get_local_store,
 )
+from .canonical_store import CanonicalLookup, canonical_lookup, display_label
 from .evidence_access import load_evidence
 from .evidence_provenance import artifact_hash
 from .human_review import IdentityDecisionState, get_job_decision_state_map
@@ -381,6 +382,47 @@ def _resolve_canonical_state(
     return "READY"
 
 
+def _canonical_identity_block(lookup: CanonicalLookup, job_id: Optional[str]) -> Dict[str, Any]:
+    """Additive Phase 5 view: canonical identities with members in this job (independent of roster binding)."""
+    block: Dict[str, Any] = {**lookup.provenance(), "error": lookup.projection.get("error"),
+                             "identities": [], "by_tracklet": {}, "counts": {
+                                 "identities": 0, "provisional": 0, "verified": 0, "ambiguous": 0,
+                                 "member_tracklets": 0, "unresolved_tracklets": 0}}
+    if not lookup.available or not job_id:
+        return block
+    rows = (lookup.content.get("tracklets") or {}).get(job_id, [])
+    for row in rows:
+        if row.get("canonical_identity_id"):
+            block["by_tracklet"][row["tracklet_id"]] = {
+                "canonical_identity_id": row["canonical_identity_id"],
+                "display_player_number": row["display_player_number"],
+                "canonical_identity_state": row["state"],
+            }
+        else:
+            block["counts"]["unresolved_tracklets"] += 1
+    for record in lookup.content.get("identities", []):
+        members = [m for m in record["members"] if m["job_id"] == job_id]
+        if not members:
+            continue
+        block["identities"].append({
+            "canonical_identity_id": record["canonical_identity_id"],
+            "display_player_number": record["display_player_number"],
+            "state": record["state"], "trusted": record.get("trusted", False),
+            "roster_player_id": record.get("roster_player_id"),
+            "bound_roster_player_ids": record.get("bound_roster_player_ids", []),
+            "member_tracklet_ids": [m["tracklet_id"] for m in members],
+            "member_original_track_ids": [m["source_track_id"] for m in members],
+            "other_job_member_count": len(record["members"]) - len(members),
+            "conflict_types": sorted({c["type"] for c in record.get("conflicts", [])}),
+            "supporting_event_ids": record.get("supporting_event_ids", []),
+            "segment_gaps": [g for g in record.get("segment_gaps", []) if g["job_id"] == job_id],
+        })
+        block["counts"]["identities"] += 1
+        block["counts"][record["state"].lower()] += 1
+        block["counts"]["member_tracklets"] += len(members)
+    return block
+
+
 def build_canonical_player_mapping_workspace(
     match_id: str,
     job_id: Optional[str],
@@ -566,6 +608,12 @@ def build_canonical_player_mapping_workspace(
             }
         )
 
+    canonical_block = _canonical_identity_block(canonical_lookup(st, match_id), job_id)
+    identities_by_player: Dict[str, List[str]] = {}
+    for ident in canonical_block["identities"]:
+        if ident["state"] == "VERIFIED" and ident["roster_player_id"]:
+            identities_by_player.setdefault(ident["roster_player_id"], []).append(ident["canonical_identity_id"])
+
     teams_by_id = {t.team_id: t for t in roster.teams}
     all_player_cards: List[Dict[str, Any]] = []
     players_by_team: Dict[str, List[Dict[str, Any]]] = {t.team_id: [] for t in roster.teams}
@@ -631,6 +679,10 @@ def build_canonical_player_mapping_workspace(
             "associated_tracklets": segs,
             "observed_segment_gaps": seg_gaps,
             "summary_line": summary_line,
+            "canonical_identity_ids": identities_by_player.get(plr.player_id, []),
+            "canonical_identity_states": {
+                seg["tracklet_id"]: (canonical_block["by_tracklet"].get(seg["tracklet_id"]) or {}).get(
+                    "canonical_identity_state", "UNKNOWN") for seg in segs},
         }
         all_player_cards.append(card)
         players_by_team.setdefault(plr.team_id, []).append(card)
@@ -664,6 +716,10 @@ def build_canonical_player_mapping_workspace(
     summary["reappearance_gaps_count"] = len(positive_gaps)
     summary["reappearance_15_20s_gaps_count"] = len(gaps_15_20s)
     summary["reconciliation_candidate_count"] = int(rec_summary.get("candidate_count") or 0)
+    summary["canonical_identity_count"] = canonical_block["counts"]["identities"]
+    summary["provisional_canonical_identities"] = canonical_block["counts"]["provisional"]
+    summary["verified_canonical_identities"] = canonical_block["counts"]["verified"]
+    summary["ambiguous_canonical_identities"] = canonical_block["counts"]["ambiguous"]
 
     team_sections = [
         {
@@ -703,6 +759,7 @@ def build_canonical_player_mapping_workspace(
         "jersey_conflicts": [c.model_dump(mode="json") for c in roster.jersey_conflicts],
         "summary": summary,
         "identity_memory": memory_summary,
+        "canonical_identities": canonical_block,
     }
 
 
@@ -714,6 +771,7 @@ def list_tracklet_associations_for_job(
 ) -> Dict[str, Any]:
     """Return authoritative persisted tracklet -> canonical player associations for a job."""
     ws = build_canonical_player_mapping_workspace(match_id, job_id, store=store)
+    canonical_by_trk = (ws.get("canonical_identities") or {}).get("by_tracklet") or {}
     associations: List[Dict[str, Any]] = []
     for card in ws.get("players", []):
         for seg in card.get("associated_tracklets", []):
@@ -739,6 +797,10 @@ def list_tracklet_associations_for_job(
                     "first_timestamp_s": seg.get("first_timestamp_s"),
                     "last_timestamp_s": seg.get("last_timestamp_s"),
                     "observed_duration_s": seg.get("observed_duration_s"),
+                    "canonical_identity_id": (canonical_by_trk.get(seg["tracklet_id"]) or {}).get("canonical_identity_id"),
+                    "display_player_number": (canonical_by_trk.get(seg["tracklet_id"]) or {}).get("display_player_number"),
+                    "canonical_identity_state": (canonical_by_trk.get(seg["tracklet_id"]) or {}).get(
+                        "canonical_identity_state", "UNKNOWN"),
                 }
             )
     associations.sort(key=lambda item: (int(item.get("first_frame") or 0), int(item.get("original_track_id") or 0)))
@@ -751,6 +813,9 @@ def list_tracklet_associations_for_job(
         "reconciliation_run_id": (ws.get("reconciliation_summary") or {}).get("reconciliation_run_id"),
         "total": len(associations),
         "associations": associations,
+        "canonical_projection": {k: v for k, v in (ws.get("canonical_identities") or {}).items()
+                                 if k in ("projection_status", "projection_source", "projection_revision",
+                                          "persisted_status")},
     }
 
 
@@ -796,8 +861,13 @@ def resolve_overlay_identity_map(
 ) -> Dict[str, Any]:
     """
     Build deterministic per-tracklet canonical overlay resolution for annotated_overlay.mp4.
-    Never upgrades an unverified reconciliation candidate to VERIFIED.
-    Computes an identity_mapping_revision digest so outdated MP4 overlays are detected accurately.
+
+    Phase 5: tracklet identity comes from the canonical identity store (persisted when READY, otherwise computed in
+    memory; never written here). Every member of one canonical identity resolves to the same stable display
+    number. VERIFIED shows the authorised roster player; PROVISIONAL shows ``P<n> (unverified)`` and never a name;
+    AMBIGUOUS shows an explicit conflict and is never coloured or labelled as one trusted player; UNKNOWN keeps the
+    raw tracklet label (with any unverified candidate suggestion, which is never upgraded). Original Stage 9 track
+    IDs are kept in every entry. An identity_mapping_revision digest detects outdated MP4 overlays.
     """
     st = store or get_local_store()
     st.get_job(job_id, match_id=match_id)
@@ -808,6 +878,7 @@ def resolve_overlay_identity_map(
     players_by_id = {p.player_id: p for p in roster.players if p.status == "active"}
     dec_by_trk = get_job_decision_state_map(match_id, job_id, store=st)
     rec_summary, rec_cands_by_trk = _inspect_job_reconciliation_status(st, match_id, job_id)
+    lookup = canonical_lookup(st, match_id)
 
     idx_path = out_dir / "identity" / "tracklets_index.json"
     idx_data = json.loads(idx_path.read_text(encoding="utf-8")) if idx_path.is_file() else {"tracklets": []}
@@ -818,9 +889,8 @@ def resolve_overlay_identity_map(
         else (float(video_meta.fps) if video_meta and video_meta.fps else None)
     )
 
-    # Group verified tracklets per player chronologically to compute reappearance badges/gaps
-    verified_segments_by_player: Dict[str, List[Dict[str, Any]]] = {}
-    verified_dec_by_tid: Dict[int, Dict[str, Any]] = {}
+    # Legacy decisions-based resolution: used only when the canonical projection cannot be computed.
+    legacy_verified: Dict[int, Dict[str, Any]] = {}
     for trk_id, dec in dec_by_trk.items():
         if dec.get("lifecycle_state") not in {
             IdentityDecisionState.CONFIRMED.value,
@@ -832,22 +902,46 @@ def resolve_overlay_identity_map(
             continue
         t_meta = trk_by_id.get(trk_id) or {}
         orig_tid = int(dec.get("track_id") or t_meta.get("original_track_id") or 0)
-        if orig_tid <= 0:
+        if orig_tid > 0:
+            legacy_verified[orig_tid] = {"state": "VERIFIED", "roster_player_id": pid, "canonical_identity_id": None,
+                                         "display_player_number": None, "group": f"player:{pid}"}
+
+    canonical_by_tid: Dict[int, Dict[str, Any]] = {}
+    if lookup.available:
+        for row in (lookup.content.get("tracklets") or {}).get(job_id, []):
+            if row.get("canonical_identity_id"):
+                canonical_by_tid[int(row["source_track_id"])] = {**row, "group": row["canonical_identity_id"]}
+        resolved_by_tid = canonical_by_tid
+    else:
+        resolved_by_tid = legacy_verified
+
+    # Chronological segments per resolved group (same job) for reappearance badges and gaps. Extents come from the
+    # tracklet index when present, else from the canonical member details (Stage 9 genuine observations).
+    member_extent: Dict[str, Dict[str, Any]] = {}
+    for record in lookup.content.get("identities", []) if lookup.available else []:
+        for detail in record.get("member_details", []):
+            if detail["job_id"] == job_id:
+                member_extent[detail["tracklet_id"]] = detail
+    segments_by_group: Dict[str, List[Dict[str, Any]]] = {}
+    for orig_tid, res in resolved_by_tid.items():
+        if res["state"] not in ("VERIFIED", "PROVISIONAL"):
             continue
-        verified_dec_by_tid[orig_tid] = dec
-        verified_segments_by_player.setdefault(pid, []).append(
+        trk_id = make_tracklet_id(orig_tid)
+        t_meta = trk_by_id.get(trk_id) or {}
+        dec = dec_by_trk.get(trk_id) or {}
+        extent = member_extent.get(trk_id) or {}
+        segments_by_group.setdefault(res["group"], []).append(
             {
                 "tracklet_id": trk_id,
                 "original_track_id": orig_tid,
-                "first_frame": int(t_meta.get("first_frame") or dec.get("first_frame") or 0),
-                "last_frame": int(t_meta.get("last_frame") or dec.get("last_frame") or 0),
-                "first_timestamp_s": t_meta.get("first_timestamp_s"),
-                "last_timestamp_s": t_meta.get("last_timestamp_s"),
+                "first_frame": int(t_meta.get("first_frame") or dec.get("first_frame") or extent.get("first_frame") or 0),
+                "last_frame": int(t_meta.get("last_frame") or dec.get("last_frame") or extent.get("last_frame") or 0),
+                "first_timestamp_s": t_meta.get("first_timestamp_s", extent.get("first_genuine_seconds")),
+                "last_timestamp_s": t_meta.get("last_timestamp_s", extent.get("last_genuine_seconds")),
             }
         )
-
     reappear_info_by_tid: Dict[int, Dict[str, Any]] = {}
-    for pid, segs in verified_segments_by_player.items():
+    for segs in segments_by_group.values():
         ordered = sorted(segs, key=lambda s: (s["first_frame"], s["last_frame"], s["original_track_id"]))
         gaps = compute_chronological_segment_gaps(ordered, fps=fps)
         total_segs = len(ordered)
@@ -872,22 +966,41 @@ def resolve_overlay_identity_map(
         except Exception:
             static_cand_by_trk = {}
 
-    all_tids: set[int] = set(verified_dec_by_tid.keys())
+    all_tids: set[int] = set(resolved_by_tid.keys())
     for t in idx_data.get("tracklets", []):
         all_tids.add(int(t["original_track_id"]))
     for tid_str, dec in dec_by_trk.items():
         if dec.get("track_id"):
             all_tids.add(int(dec["track_id"]))
+    if lookup.available:
+        all_tids.update(int(r["source_track_id"]) for r in (lookup.content.get("tracklets") or {}).get(job_id, []))
 
+    verified_players: set[str] = set()
     for orig_tid in sorted(all_tids):
         trk_id = make_tracklet_id(orig_tid)
-        if orig_tid in verified_dec_by_tid:
-            dec = verified_dec_by_tid[orig_tid]
-            pid = str(dec["assigned_player_id"])
+        res = resolved_by_tid.get(orig_tid)
+        state = res["state"] if res else "UNKNOWN"
+        number = res.get("display_player_number") if res else None
+        canonical_fields = {
+            "canonical_identity_id": res.get("canonical_identity_id") if res else None,
+            "display_player_number": number,
+            "canonical_identity_state": state,
+        }
+        dec = dec_by_trk.get(trk_id) or {}
+        reapp = reappear_info_by_tid.get(orig_tid, {})
+        reapp_fields = {
+            "segment_index": reapp.get("segment_index", 1),
+            "segment_total": reapp.get("segment_total", 1),
+            "is_reappearance": bool(reapp.get("is_reappearance", False)),
+            "gap_seconds": reapp.get("gap_seconds"),
+            "prev_track_id": reapp.get("prev_track_id"),
+        }
+        if state == "VERIFIED" and res.get("roster_player_id") in players_by_id:
+            pid = str(res["roster_player_id"])
             plr = players_by_id[pid]
             team = teams_by_id.get(plr.team_id)
-            reapp = reappear_info_by_tid.get(orig_tid, {})
             jersey = f"#{plr.jersey_number}" if plr.jersey_number else ""
+            verified_players.add(pid)
             tracks_overlay[str(orig_tid)] = {
                 "status": "VERIFIED",
                 "track_id": orig_tid,
@@ -897,12 +1010,34 @@ def resolve_overlay_identity_map(
                 "player_name": plr.player_name,
                 "jersey_number": plr.jersey_number,
                 "team_name": team.team_name if team else plr.team_id,
-                "review_action": dec.get("action"),
-                "segment_index": reapp.get("segment_index", 1),
-                "segment_total": reapp.get("segment_total", 1),
-                "is_reappearance": bool(reapp.get("is_reappearance", False)),
-                "gap_seconds": reapp.get("gap_seconds"),
-                "prev_track_id": reapp.get("prev_track_id"),
+                "review_action": dec.get("action") if dec.get("assigned_player_id") == pid else "identity_membership",
+                **reapp_fields,
+                **canonical_fields,
+                "display_label": display_label("VERIFIED", number, player_name=plr.player_name,
+                                               jersey_number=plr.jersey_number, track_id=orig_tid),
+            }
+            continue
+        if state == "PROVISIONAL":
+            tracks_overlay[str(orig_tid)] = {
+                "status": "PROVISIONAL",
+                "track_id": orig_tid,
+                "tracklet_id": trk_id,
+                "roster_verified": False,
+                **reapp_fields,
+                **canonical_fields,
+                "display_label": display_label("PROVISIONAL", number, track_id=orig_tid),
+            }
+            continue
+        if state == "AMBIGUOUS":
+            record = lookup.by_cid.get(res.get("canonical_identity_id")) or {}
+            tracks_overlay[str(orig_tid)] = {
+                "status": "AMBIGUOUS",
+                "track_id": orig_tid,
+                "tracklet_id": trk_id,
+                "roster_verified": False,
+                "conflict_types": sorted({c["type"] for c in record.get("conflicts", [])}),
+                **canonical_fields,
+                "display_label": display_label("AMBIGUOUS", number, track_id=orig_tid),
             }
             continue
 
@@ -929,6 +1064,7 @@ def resolve_overlay_identity_map(
                     "candidate_player_id": top_rec.get("target_player_id") or cr.get("resolved_player_id"),
                     "candidate_similarity": top_rec.get("appearance_similarity"),
                     "candidate_type": top_rec.get("candidate_type"),
+                    "canonical_identity_state": "UNKNOWN",
                 }
                 continue
 
@@ -943,6 +1079,7 @@ def resolve_overlay_identity_map(
                 "candidate_player_id": c0.get("candidate_player_id"),
                 "candidate_similarity": c0.get("appearance_similarity_mean"),
                 "candidate_type": "STATIC_REFERENCE",
+                "canonical_identity_state": "UNKNOWN",
             }
             continue
 
@@ -950,24 +1087,29 @@ def resolve_overlay_identity_map(
             "status": "UNKNOWN",
             "track_id": orig_tid,
             "tracklet_id": trk_id,
+            "canonical_identity_state": "UNKNOWN",
+            "display_label": display_label("UNKNOWN", None, track_id=orig_tid),
         }
 
-    # Revision digest reflects every change to verified mappings, candidates/reconciliation run, or Stage 9 data
+    # Revision digest reflects every change to verified mappings, candidates/reconciliation run, or Stage 9 data.
+    # Canonical identity fields enter the digest only for tracks that have a canonical identity.
+    tracks_basis: Dict[str, Dict[str, Any]] = {}
+    for k, v in tracks_overlay.items():
+        item = {"s": v.get("status"), "p": v.get("canonical_player_id") or v.get("candidate_label"),
+                "g": v.get("gap_seconds")}
+        if v.get("canonical_identity_id"):
+            item.update(c=v["canonical_identity_id"], n=v.get("display_player_number"))
+        tracks_basis[k] = item
     rev_basis = {
         "match_id": match_id,
         "job_id": job_id,
         "stage_9_sha256": artifact_hash(out_dir / "stage_9_final.parquet"),
         "reconciliation_run_id": rec_summary.get("reconciliation_run_id"),
-        "tracks": {
-            k: {
-                "s": v.get("status"),
-                "p": v.get("canonical_player_id") or v.get("candidate_label"),
-                "g": v.get("gap_seconds"),
-            }
-            for k, v in tracks_overlay.items()
-        },
+        "tracks": tracks_basis,
     }
     rev_hash = hashlib.sha256(json.dumps(rev_basis, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
+    counts = {status: sum(1 for v in tracks_overlay.values() if v["status"] == status)
+              for status in ("VERIFIED", "PROVISIONAL", "AMBIGUOUS")}
 
     return {
         "schema_version": CANONICAL_MAPPING_SCHEMA_VERSION,
@@ -976,8 +1118,13 @@ def resolve_overlay_identity_map(
         "source_video_sha256": idx_data.get("source_video_sha256") or (video_meta.sha256 if video_meta else None),
         "reconciliation_run_id": rec_summary.get("reconciliation_run_id"),
         "identity_mapping_revision": rev_hash,
-        "verified_tracklets_count": len(verified_dec_by_tid),
-        "verified_players_count": len(verified_segments_by_player),
+        "verified_tracklets_count": counts["VERIFIED"],
+        "verified_players_count": len(verified_players),
+        "provisional_tracklets_count": counts["PROVISIONAL"],
+        "ambiguous_tracklets_count": counts["AMBIGUOUS"],
+        "canonical_identities_count": len({v["canonical_identity_id"] for v in tracks_overlay.values()
+                                            if v.get("canonical_identity_id")}),
+        "canonical_projection": {**lookup.provenance(), "error": lookup.projection.get("error")},
         "tracks": tracks_overlay,
     }
 
@@ -1027,4 +1174,10 @@ def build_identity_workspace_summary(
         "reconciliation_mode": rec.get("reconciliation_mode"),
         "last_reconciliation_at": rec.get("last_reconciliation_at"),
         "last_updated": ws.get("last_updated"),
+        "canonical_identity_count": int(s.get("canonical_identity_count") or 0),
+        "provisional_canonical_identities": int(s.get("provisional_canonical_identities") or 0),
+        "verified_canonical_identities": int(s.get("verified_canonical_identities") or 0),
+        "ambiguous_canonical_identities": int(s.get("ambiguous_canonical_identities") or 0),
+        "canonical_projection_status": (ws.get("canonical_identities") or {}).get("projection_status"),
+        "canonical_projection_revision": (ws.get("canonical_identities") or {}).get("projection_revision"),
     }

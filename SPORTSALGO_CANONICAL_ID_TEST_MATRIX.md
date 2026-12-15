@@ -360,19 +360,39 @@ Negative control (lock body replaced by a no-op, then restored): A, B, C, D, E-c
 | T-4.5 | U | Ambiguity margin | Top-2 within 0.04 → both flagged |
 | T-4.6 | U | No probability wording | `similarity_is_probability=False`; score labelled `UNCALIBRATED_HEURISTIC` |
 
-### Phase 5: Canonical store
+### Phase 5: Canonical store (implemented 2026-12-15)
 
-| ID | Type | Test | Pass condition |
-|---|---|---|---|
-| T-5.1 | U | Union-find from link events | A~B, B~C → one identity {A,B,C} |
-| T-5.2 | U | Transitive cannot-link | A~B, B~C, A≠C → AMBIGUOUS with explanation |
-| T-5.3 | U | Temporal overlap inside a component | AMBIGUOUS |
-| T-5.4 | U | Revoke and split | Revoking B~C → {A,B},{C} |
-| T-5.5 | I | Delete projections and rebuild | Byte-identical identities and decisions |
-| T-5.6 | I | Simulated crash after audit append | Startup repair makes decisions.json consistent |
-| T-5.7 | I | Stage 1–9 Parquet hashes | Unchanged after any number of rebuilds |
-| T-5.8 | I | Overlay map | PROVISIONAL never shows a roster name |
-| T-5.9 | I | Legacy-only event log | New store view equals the old decisions-based view |
+Files:
+- `tests/test_canonical_store.py` (30 tests).
+- `tests/test_canonical_integration.py` (5 tests).
+- `tests/canonical_fixtures.py`: temporary-store fixture builder. Its fixture identity events are never written to operational matches.
+
+Changed expectation: in `tests/test_memory_refresh.py::test_a_t26…[conflict]`, step 2 now requires
+`FULL_REBUILD / CANONICAL_CONFLICT_SET_CHANGED`. Reason: the gallery trust gate quarantines the confirmed member of the AMBIGUOUS identity. The incremental = full equality assertions are unchanged.
+
+| ID | Type | Test | Pass condition | Result |
+|---|---|---|---|---|
+| T-5.1 (A, E) | U | `test_t51_link_chain…` | A~B → one PROVISIONAL identity; adding B~C keeps the same ID and number 1; synthetic rows are not genuine; genuine gaps 18 s / 20 s | Pass |
+| T-5.2 (B) | U | `test_t52_transitive_cannot_link…`, `test_direct_link_and_cannot_link…` | A~B, B~C, A≠C → AMBIGUOUS, untrusted, with the cannot-link event ID and the path [A~B, B~C]; revoking it recovers PROVISIONAL; same-pair link + cannot-link → AMBIGUOUS (no last-write-wins) | Pass |
+| T-5.3 (C) | U | `test_t53_transitive_genuine_copresence…`, `test_synthetic_only_overlap…` | A~B~D with A and D genuinely co-present → AMBIGUOUS even when acknowledged; synthetic-only overlap is a warning; no synthetic flag → conservative conflict | Pass |
+| T-5.4 (D) | U | `test_t54_revoke_link…`, `test_split_keeps_source…`, `test_split_of_a_qualifying_part…`, `test_split_blocked…` | revoke B~C → {A,B} keeps the ID, C UNKNOWN; full revoke retires the identity and number 1 is not reused; split suppresses obsolete edges and revoking the split rejoins the source; a departing part gets an ID from the split event; split through a shared roster player is refused | Pass |
+| F | U | `test_roster_binding_and_revocation…`, `test_two_roster_players…` | assign → VERIFIED with the same ID and number; revoke → PROVISIONAL with the same ID; two players or a rejection violation → AMBIGUOUS | Pass |
+| G, H | U | `test_merge_survivor…`, `test_merge_identities_event…` | earliest-allocated identity survives; absorbed ID kept as an alias and marked SUPERSEDED; numbers never reused; `merge_identities` projected and revocable | Pass |
+| T | U | `test_authorised_link_beyond_rolling_window…` | 60 s genuine gap → PROVISIONAL (the 30 s window is not an identity rule) | Pass |
+| P | U | `test_job_scope_isolation…`, `test_cross_job_same_source_video…` | `job_A/trk_0015` ≠ `job_B/trk_0015`; cross-job anonymous link → issue; roster-backed cross-job identity; different videos → `CROSS_JOB_ALIGNMENT_UNVERIFIED`; same video → co-presence checked | Pass |
+| Q | U | `test_malformed…`, `test_revoke_rules` | duplicate ID, unresolved tracklet, wrong match, unknown identity, inactive player, missing revoke target, legacy-revoke, subject mismatch, duplicate revoke, unreadable and torn lines → all reported explicitly | Pass |
+| T-5.5 (I) | I | `test_t55_delete_projections…`, `test_rebuild_is_deterministic…` | delete `identity_canonical/` → the same revision and byte-identical `identities.json`; fresh storage service reads READY | Pass |
+| T-5.6 (J) | I | `test_d5_decisions_rebuild…`, `test_d5_corrupt_history…`, `test_startup_recovery_does_not_migrate…` | rebuilt `decisions.json` byte-identical to the production writer; crash after audit append → DIVERGENT + LAGGING mirror → startup repair → CONSISTENT, audit untouched; corrupt history / orphan projection reported, nothing written; no migration of matches without projections | Pass |
+| K | I | `test_corrupt_pointer…`, `test_stale_projection…` | corrupt pointer / manifest / content → CORRUPT, never READY; reads fall back to EPHEMERAL; recovery republishes; STALE reported; history kept | Pass |
+| L | I | `test_source_event_appended_during_build…` | append during build → retry publishes the new log; persistent racing → conflict, the old revision stays active | Pass |
+| T-5.7 (M) | I | `test_t57_stage_outputs_unchanged…` | Stage outputs byte-identical after repeated rebuild/delete cycles | Pass |
+| T-5.8 (N) | I | `test_t58_overlay_map_four_states…`, `test_focused_render…` | four states; same display label per identity; PROVISIONAL/AMBIGUOUS never carry a roster name; renderer colour and label contract; real render succeeds and Stage 9 unchanged | Pass |
+| T-5.9 (O) | I | `test_t59_legacy_only_log…` | VERIFIED membership = `_decision_projection` view; ID allocated by the first review | Pass |
+| R | I | `test_candidate_canonical_references_never_confirm` | refs added; candidate order, IDs, scores, eligibility, gaps and review status unchanged; VERIFIED target shows the roster player while the candidate stays unconfirmed; AMBIGUOUS target → blocked; no audit rows from reads; run artifacts byte-identical | Pass |
+| S | I | `test_identity_reads_are_side_effect_free` | summary / canonical-players / associations / overlay / lookup leave every file byte-identical; no `identity_canonical/` created | Pass |
+| U | I | `test_memory_refresh.py::test_a_t26…[conflict]` | conflicted confirmed member quarantined `CANONICAL_IDENTITY_CONFLICT`; schema-2 links never promote evidence | Pass |
+| §18 | I | `test_mandatory_abc_acceptance_scenario` | steps 1–9 (audit §22.6) | Pass |
+| scale | I | `test_projection_of_500_tracklets…` | 500 tracklets, 250 identities numbered 1–250 | Pass |
 
 ### Phase 6: Review events and APIs
 

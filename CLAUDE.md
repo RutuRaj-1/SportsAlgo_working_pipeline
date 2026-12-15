@@ -76,6 +76,11 @@ Permanent instructions for agents working in this repository. Keep this file sho
     explicitly flagged `NOMINAL_FPS_UNVERIFIED` clock). Never compute `frame / fps` or mix it with decoder timestamps
     in identity code. The short-term window applies to the genuine gap (query first genuine − target last genuine). The production Swin6
     checkpoint has no usable part visibility (audit §19): keep `ALL_ZERO_UNAVAILABLE` + flagged unmasked fallback.
+16. Canonical identities come only from `canonical_store` (a projection of the audit log via `CanonicalIdentityLedger`;
+    `matches/<m>/identity_canonical/`). Conflicts (cannot-link, two roster players, rejection, genuine-frame co-presence)
+    make an identity AMBIGUOUS and are never auto-resolved or cleared by acknowledgement; AMBIGUOUS members never enter the
+    trusted gallery. `decisions.json` is derived (`rebuild_decisions_from_audit`). Reads use `current()`/`canonical_lookup`
+    and never publish; candidate canonical references are display-only and never confirm.
 
 ## Working rules
 

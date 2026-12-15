@@ -11,6 +11,15 @@ from .canonical_mapping import (
     resolve_overlay_identity_map,
     summarize_canonical_tracklet_states,
 )
+from .canonical_store import (
+    CANONICAL_PROJECTION_ALGORITHM_VERSION,
+    CANONICAL_STORE_SCHEMA_VERSION,
+    CanonicalIdentityStore,
+    CanonicalLookup,
+    canonical_lookup,
+    project_canonical_identities,
+    recover_identity_projections,
+)
 from .contracts import (
     CANONICAL_IDENTITY_SCHEMA_VERSION,
     IDENTITY_CONTRACT_SCHEMA_VERSION,
@@ -57,6 +66,7 @@ from .identity_events import (
     read_identity_events,
 )
 from .human_review import (
+    rebuild_decisions_from_audit,
     IdentityDecisionState,
     get_job_decision_state_map,
     get_player_tracklet_associations,
@@ -93,6 +103,14 @@ from .workflow import (
 )
 
 __all__ = [
+    "CANONICAL_PROJECTION_ALGORITHM_VERSION",
+    "CANONICAL_STORE_SCHEMA_VERSION",
+    "CanonicalIdentityStore",
+    "CanonicalLookup",
+    "canonical_lookup",
+    "project_canonical_identities",
+    "recover_identity_projections",
+    "rebuild_decisions_from_audit",
     "CANONICAL_IDENTITY_SCHEMA_VERSION",
     "CanonicalIdentity",
     "CanonicalIdentityLedger",

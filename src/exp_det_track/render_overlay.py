@@ -128,6 +128,54 @@ def _track_color(track_id: int) -> Tuple[int, int, int]:
     return (int(b * 255), int(g * 255), int(r * 255))   # BGR
 
 
+_AMBIGUOUS_COLOR = (40, 40, 230)  # BGR red: explicit conflict, never a per-player colour
+
+
+def identity_box_color(id_info: Optional[Dict[str, Any]], identity_active: bool, track_id: int) -> Tuple[int, int, int]:
+    """Box colour contract (Phase 5): one colour per VERIFIED roster player or per PROVISIONAL canonical identity;
+    AMBIGUOUS is a fixed conflict colour; candidates and unknown tracks never get a player colour."""
+    status = (id_info or {}).get("status")
+    if status == "VERIFIED" and id_info.get("canonical_player_id"):
+        return _canonical_color(str(id_info["canonical_player_id"]))
+    if status == "PROVISIONAL" and id_info.get("canonical_identity_id"):
+        return _canonical_color(str(id_info["canonical_identity_id"]))
+    if status == "AMBIGUOUS":
+        return _AMBIGUOUS_COLOR
+    if status == "CANDIDATE":
+        return (220, 175, 45)
+    if identity_active:
+        return (120, 130, 145)
+    return _track_color(track_id)
+
+
+def identity_label_lines(id_info: Optional[Dict[str, Any]], track_id: int, conf: float, source: str,
+                         cause_suffix: str = "") -> Tuple[str, str]:
+    """(identity line, info line) for an identity-mapped box. The Stage 9 track ID is always shown."""
+    id_status = (id_info or {}).get("status") or "UNKNOWN"
+    number = (id_info or {}).get("display_player_number")
+    if id_status == "VERIFIED" and id_info:
+        disp = id_info.get("display_name") or id_info.get("player_name") or "Player"
+        cid = id_info.get("canonical_player_id") or ""
+        id_text = f"{disp} | P{number}" if number is not None else f"{disp} | {cid}"
+        gap_s = id_info.get("gap_seconds")
+        reapp_tag = (f" | REAPPEAR +{float(gap_s):.1f}s"
+                     if id_info.get("is_reappearance") and gap_s is not None else "")
+        return id_text, f"TRACKLET ID: #{track_id} | VERIFIED{reapp_tag}"
+    if id_status == "PROVISIONAL" and id_info:
+        gap_s = id_info.get("gap_seconds")
+        reapp_tag = (f" | REAPPEAR +{float(gap_s):.1f}s"
+                     if id_info.get("is_reappearance") and gap_s is not None else "")
+        return f"P{number} | UNVERIFIED", f"TRACKLET ID: #{track_id} | PROVISIONAL{reapp_tag}"
+    if id_status == "AMBIGUOUS" and id_info:
+        return f"P{number}? | CONFLICT", f"TRACKLET ID: #{track_id} | AMBIGUOUS - NEEDS REVIEW"
+    if id_status == "CANDIDATE" and id_info:
+        cand_lbl = id_info.get("candidate_label") or "Match"
+        sim_val = id_info.get("candidate_similarity")
+        sim_str = f" | sim={float(sim_val):.3f}" if sim_val is not None else ""
+        return f"CANDIDATE: {cand_lbl} | UNVERIFIED", f"TRACKLET ID: #{track_id}{sim_str}"
+    return "UNKNOWN / UNASSIGNED", f"TRACKLET ID: #{track_id}  c={conf:.2f} [{source}]{cause_suffix}"
+
+
 def _canonical_color(canonical_player_id: str) -> Tuple[int, int, int]:
     """Deterministic vivid BGR color shared by every tracklet assigned to canonical_player_id."""
     digest = int(hashlib.sha256(canonical_player_id.encode("utf-8")).hexdigest()[:8], 16)
@@ -215,27 +263,7 @@ def _draw_box(
 
     cause_suffix = f"  [{cause_badge}]" if cause_badge else ""
     if identity_active:
-        id_status = (identity_info or {}).get("status") or "UNKNOWN"
-        if id_status == "VERIFIED" and identity_info:
-            disp = identity_info.get("display_name") or identity_info.get("player_name") or "Player"
-            cid = identity_info.get("canonical_player_id") or ""
-            id_text = f"{disp} | {cid}"
-            gap_s = identity_info.get("gap_seconds")
-            reapp_tag = (
-                f" | REAPPEAR +{float(gap_s):.1f}s"
-                if identity_info.get("is_reappearance") and gap_s is not None
-                else ""
-            )
-            info_text = f"TRACKLET ID: #{track_id} | VERIFIED{reapp_tag}"
-        elif id_status == "CANDIDATE" and identity_info:
-            cand_lbl = identity_info.get("candidate_label") or "Match"
-            id_text = f"CANDIDATE: {cand_lbl} | UNVERIFIED"
-            sim_val = identity_info.get("candidate_similarity")
-            sim_str = f" | sim={float(sim_val):.3f}" if sim_val is not None else ""
-            info_text = f"TRACKLET ID: #{track_id}{sim_str}"
-        else:
-            id_text = "UNKNOWN / UNASSIGNED"
-            info_text = f"TRACKLET ID: #{track_id}  c={conf:.2f} [{source}]{cause_suffix}"
+        id_text, info_text = identity_label_lines(identity_info, track_id, conf, source, cause_suffix)
         id_scale = 0.56
         id_thickness = 2
     else:
@@ -606,14 +634,7 @@ def render(
                 for row in rows.itertuples(index=False):
                     tid    = int(row.track_id)
                     id_info = identity_tracks.get(str(tid))
-                    if id_info and id_info.get("status") == "VERIFIED" and id_info.get("canonical_player_id"):
-                        color = _canonical_color(str(id_info["canonical_player_id"]))
-                    elif id_info and id_info.get("status") == "CANDIDATE":
-                        color = (220, 175, 45)
-                    elif identity_active:
-                        color = (120, 130, 145)
-                    else:
-                        color = _track_color(tid)
+                    color = identity_box_color(id_info, identity_active, tid)
                     source = getattr(row, "box_source", "original")
 
                     x1 = max(0, int(row.x1 * scale))

@@ -24,6 +24,7 @@ from .evidence_provenance import artifact_hash
 from .human_review import PLAYER_ASSIGNING_ACTIONS
 from .identity_lock import identity_write_section
 from .media_clock import MEDIA_TIMESTAMPS, resolve_media_clock
+from .canonical_store import load_job_observations, project_canonical_identities
 from .identity_events import TRACKLET_PAIR_CONSTRAINT, parse_identity_event_log, project_tracklet_relations
 from .memory_sources import (
     REFERENCE_INDEX, confined_artifact, evidence_jobs, feature_space, load_static_references, load_tracklet_evidence,
@@ -37,11 +38,14 @@ COLLECTIONS = ("static_references", "confirmed_prototypes", "quarantine", "canno
 # Task 2.3 pairwise decision collections. Always written by new rebuilds; included in the revision digest only
 # when present, so manifests written before Task 2.3 still verify (they hold no such decisions).
 RELATION_COLLECTIONS = ("tracklet_links", "decision_conflicts", "decision_projection_issues")
+# Phase 5 gallery trust gate: confirmed tracklets whose canonical identity is AMBIGUOUS. Present (and digested) only
+# when non-empty, so memory revisions of matches without canonical conflicts are unchanged.
+GATE_COLLECTIONS = ("canonical_gallery_exclusions",)
 
 
 def _collections_for_digest(manifest):
     return {**{key: manifest[key] for key in COLLECTIONS},
-            **{key: manifest[key] for key in RELATION_COLLECTIONS if key in manifest}}
+            **{key: manifest[key] for key in RELATION_COLLECTIONS + GATE_COLLECTIONS if key in manifest}}
 
 
 def decision_state_revision(manifest):
@@ -293,6 +297,26 @@ class PlayerIdentityMemory:
         }
         return confirmed, events, decision_collections, event_log
 
+    def _canonical_gallery_exclusions(self, candidates, event_log, confirmed, players):
+        """Confirmed tracklets whose canonical identity is AMBIGUOUS (Phase 5): they never create trusted gallery
+        entries. Uses the same projection as the canonical store; genuine co-presence is checked only against the
+        Stage 9 file the evidence was built from. Empty (and not computed) without confirmed tracklets or events."""
+        if not confirmed or not event_log.events:
+            return []
+        universe, observations = {}, {}
+        for job, _, evidence, _ in candidates:
+            obs = load_job_observations(self.store, self.match_id, job, with_clock=False)
+            if obs.stage_9_sha256 and obs.stage_9_sha256 == evidence.sources.stage_9_sha256:
+                observations[job] = obs
+                universe.update({(job, tid): o.source_track_id for tid, o in obs.tracklets.items()})
+            else:
+                universe.update({(job, t.tracklet_id): t.source_track_id for t in evidence.tracklets})
+        content = project_canonical_identities(self.match_id, event_log.events, universe=universe,
+                                               active_players=players, observations=observations)
+        ambiguous = {(m["job_id"], m["tracklet_id"]) for record in content["identities"]
+                     if record["state"] == "AMBIGUOUS" for m in record["members"]}
+        return sorted([job, tracklet] for job, tracklet in ambiguous & set(confirmed))
+
     def _publish(self, ctx, *, inputs, dependencies, policy, blob, blob_hash, collections, history, previous,
                  events, statistics, short_term, log_bytes, refresh):
         """Compute the revision, re-verify sources, and publish blob -> manifest -> pointer -> marker atomically."""
@@ -414,10 +438,17 @@ class PlayerIdentityMemory:
         if self._legacy_rows(history) != self._legacy_rows(prefix_history):
             return self._rebuild(job_id, policy, reason="ROSTER_DECISION_APPENDED", start=start)
 
-        _, events, decision_collections, event_log = self._project_decisions(ctx["candidates"], raw, history)
+        confirmed, events, decision_collections, event_log = self._project_decisions(ctx["candidates"], raw, history)
+        gallery_exclusions = self._canonical_gallery_exclusions(ctx["candidates"], event_log, confirmed, players)
+        if gallery_exclusions != previous.get("canonical_gallery_exclusions", []):
+            # A link/cannot-link/revoke/split changed which confirmed tracklets are in a conflicted identity: the
+            # gallery itself must change, so the decision-only path cannot be used.
+            return self._rebuild(job_id, policy, reason="CANONICAL_CONFLICT_SET_CHANGED", start=start)
         collections = {key: previous[key] for key in ("static_references", "confirmed_prototypes", "quarantine",
                                                       "replay_samples")}
         collections.update(decision_collections)
+        if gallery_exclusions:
+            collections["canonical_gallery_exclusions"] = gallery_exclusions
         for key, kind in (("cannot_link", "CANNOT_LINK"), ("tracklet_links", "TRACKLET_LINK"),
                           ("decision_conflicts", "DECISION_CONFLICT")):
             events.extend(self._event(kind, item) for item in collections[key])
@@ -451,6 +482,8 @@ class PlayerIdentityMemory:
         raw = self._read_review_log(inputs)
         history = self._parse_history(raw)
         confirmed, events, decision_collections, event_log = self._project_decisions(candidates, raw, history)
+        gallery_exclusions = self._canonical_gallery_exclusions(candidates, event_log, confirmed, players)
+        excluded = {tuple(item) for item in gallery_exclusions}
         if previous and (
             any(previous["inputs"].get(key) != inputs[key] for key in ("roster", "references", "jobs"))
             or not self._dependencies_current(previous["dependencies"])
@@ -480,6 +513,8 @@ class PlayerIdentityMemory:
                                 team_id=player.team_id, review_id=review["review_id"])
                     if (review.get("evidence_snapshot") or {}).get("temporal_overlap_conflicts"):
                         quarantine.append({**item, "reason": "CONFIRMED_TEMPORAL_CONFLICT"})
+                    elif key in excluded:
+                        quarantine.append({**item, "reason": "CANONICAL_IDENTITY_CONFLICT"})
                     else:
                         group_key = (review["admission_order"], player.player_id)
                         groups.setdefault(group_key, []).append((item, feature))
@@ -521,6 +556,8 @@ class PlayerIdentityMemory:
             "confirmed_prototypes": [pair[0] for pair in confirmed_gallery],
             "quarantine": quarantine, "replay_samples": samples, **decision_collections,
         }
+        if gallery_exclusions:
+            collections["canonical_gallery_exclusions"] = gallery_exclusions
         for key, kind in (("static_references", "REFERENCE_IMPORTED"), ("confirmed_prototypes", "PROTOTYPE_ADMITTED"),
                           ("quarantine", "QUARANTINED"), ("cannot_link", "CANNOT_LINK"),
                           ("tracklet_links", "TRACKLET_LINK"), ("decision_conflicts", "DECISION_CONFLICT")):

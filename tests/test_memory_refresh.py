@@ -139,14 +139,25 @@ SEQUENCES = {
 }
 
 
+# Phase 5 gallery trust gate: in "conflict" the cannot-link makes the identity of the confirmed tracklets AMBIGUOUS,
+# so their evidence must leave the trusted gallery; a decision-only refresh would keep it, hence a full rebuild.
+EXPECTED_PATHS = {"conflict": [("DECISION_ONLY_REFRESH", "IDENTITY_EVENTS_APPENDED"),
+                               ("FULL_REBUILD", "CANONICAL_CONFLICT_SET_CHANGED")]}
+
+
 @pytest.mark.parametrize("name", sorted(SEQUENCES))
 def test_a_t26_incremental_equals_full_rebuild(ws, monkeypatch, name):
     counters = Counters(monkeypatch)
-    for step in SEQUENCES[name]:
+    expected = EXPECTED_PATHS.get(name, [("DECISION_ONLY_REFRESH", "IDENTITY_EVENTS_APPENDED")] * len(SEQUENCES[name]))
+    for step, (path, reason) in zip(SEQUENCES[name], expected):
         _append(ws, _ev(ws, step[0], step[1], step[2], step[3], step[4]))
         summary = _refresh(ws)
-        assert summary["refresh"]["refresh_path"] == "DECISION_ONLY_REFRESH", summary["refresh"]
-    assert counters.gallery_work == 0
+        assert (summary["refresh"]["refresh_path"], summary["refresh"]["reason"]) == (path, reason), summary["refresh"]
+    if name not in EXPECTED_PATHS:
+        assert counters.gallery_work == 0
+    else:
+        assert {q["reason"] for q in _manifest(ws)["quarantine"]} >= {"CANONICAL_IDENTITY_CONFLICT"}
+        assert _manifest(ws)["canonical_gallery_exclusions"] == [[ws["job_id"], A]]  # the confirmed member
     incremental = _manifest(ws)
     inc_blob = _gallery_file(ws, incremental).read_bytes()
     full_summary = _full(ws)

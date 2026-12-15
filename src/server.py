@@ -98,6 +98,20 @@ def _on_startup_recover_jobs():
             print(f"[OK] Identity generation job recovery: {[o['outcome'] for o in outcomes]}")
     except Exception as exc:
         print("[WARN] Startup identity generation job recovery failed:", exc)
+    try:
+        from src.identity.canonical_store import recover_identity_projections
+        from src.storage import get_local_store
+
+        # D5 projection recovery: decisions.json is rebuilt only where it diverges from the authoritative audit, and a
+        # canonical projection only where one was already published and is now stale/corrupt (no mass migration).
+        if os.environ.get("SPORTSALGO_IDENTITY_STARTUP_REPAIR", "1") != "0":
+            outcomes = recover_identity_projections(get_local_store(), repair=True)
+            repaired = [o["match_id"] for o in outcomes
+                        if (o.get("decisions") or {}).get("status") == "REPAIRED" or "canonical" in o]
+            if repaired:
+                print(f"[OK] Identity projection recovery repaired: {repaired}")
+    except Exception as exc:
+        print("[WARN] Startup identity projection recovery failed:", exc)
 
 
 @app.on_event("shutdown")

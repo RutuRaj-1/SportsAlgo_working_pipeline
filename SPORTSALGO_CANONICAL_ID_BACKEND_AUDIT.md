@@ -1440,3 +1440,197 @@ No independent decoder cross-check (above). Night tracklet indexes keep `frame/f
 3-decimal rounding) until their next generation run; night evidence keeps `frame_index_seek_v1` provenance.
 Frame-count durations (`observed_duration_s`, `span_duration_s`, player analytics) remain nominal frame counts / fps.
 CAUSAL is still review-constrained offline replay. Real-match Re-ID accuracy `NOT_MEASURED`.
+
+## 22. Phase 5 result (2026-12-15): persistent canonical identity store, global conflict validation, D5 recovery
+
+### 22.1 Starting point
+
+Phase 1 provided the contracts (`CanonicalIdentity`, `TrackletIdentityResolution`, states, `allocate_canonical_identity_id`)
+and the allocation `CanonicalIdentityLedger`, both tested (T-1.2a–f), but nothing projected membership: canonical views
+were roster-only (`decisions.json` grouped by roster player), an anonymous group could not exist, link / cannot-link /
+merge / split / assign events were read only as pairwise memory relations (Task 2.3) or reported as
+`DEFERRED_TO_CANONICAL_STORE_PHASE_5`, and `decisions.json` could not be rebuilt (D5). No second model or event schema
+was introduced; Phase 5 projects the Phase 1 contracts.
+
+### 22.2 Architecture (`src/identity/canonical_store.py`)
+
+- **Projection, not authority.** `project_canonical_identities(match, events, universe, active_players, observations)` is
+  pure and deterministic. `CanonicalIdentityStore.compute()` feeds it the match audit (`parse_identity_event_log`), the
+  active roster (`read_active_players`), the tracklet universe and a shared Stage 9 observation index. A rebuild never
+  writes events.
+- **Tracklet universe.** Stage 9 of every completed CV job of the match: complete `TrackletRef`s
+  (`job_id`, `trk_XXXX`, integer `source_track_id`). `job_A/trk_0015` and `job_B/trk_0015` are different nodes.
+- **Observation index.** One read of Stage 9 (`track_id`, `frame_id`, `is_synthetic`) per job, cached per Stage 9
+  checksum. It holds the full extent, the sorted genuine frames (`is_synthetic is False`) and the job's media clock
+  (Phase 4.2) for member times. Synthetic rows never count as genuine evidence.
+- **Replay.** Events are applied in log order. Recognised events that cannot be applied become explicit `issues`:
+  - Reference and scope problems: `DUPLICATE_EVENT_ID`, `MATCH_SCOPE_MISMATCH`, `UNRESOLVED_TRACKLET_REFERENCE`, `UNSUPPORTED_CROSS_JOB_PAIR`.
+  - Identity and roster problems: `UNKNOWN_CANONICAL_IDENTITY`, `CANONICAL_IDENTITY_NOT_ACTIVE`, `ROSTER_PLAYER_NOT_ACTIVE`, `SUBJECT_NOT_IDENTITY_MEMBER`.
+  - Split problems: `DEPARTING_MEMBER_NOT_IN_IDENTITY`, `SPLIT_WOULD_EMPTY_SOURCE`, `SPLIT_BLOCKED_STILL_CONNECTED`.
+  - Revoke problems: `REVOKE_*`.
+
+  Unreadable rows and an incomplete trailing line are listed in `unreadable_events`, and `history_status` becomes
+  `INCOMPLETE_UNREADABLE_EVENTS`.
+- **Active edges.** These are:
+  - `link_tracklets` (same job);
+  - `merge_identities`;
+  - `assign_identity_to_roster`;
+  - the latest legacy roster binding per tracklet (`confirm` / `manual_assign` / `reassign`, cleared by `reject` / `mark_unknown` / `defer`). This is the same latest-wins rule as `decisions.json` and `_decision_projection`.
+
+  Tracklets bound to the same active roster player share a component (same-match, cross-job allowed). Cannot-links are constraints, not edges.
+- **Allocation (unchanged Phase 1 semantics).** IDs and display numbers come only from the ledger.
+  - **Component recomputation.** Components are recomputed after every event. A component qualifies when it has two or more tracklets, or one tracklet plus a roster player.
+  - **Growth and binding.** Growth keeps the ID and number, and so does roster binding.
+  - **Merge.** The earliest-allocated identity survives. The absorbed identity becomes `SUPERSEDED` and is listed as an alias with its number.
+  - **Retirement.** An identity whose members all left is retired. Its number is never reused.
+  - **Home part.** An identity whose members end up in several components keeps its *home* part. That is the part holding its bound roster player, else the part with its earliest-joined member (for `split_identity`, the earliest-joined *remaining* member).
+  - **Other parts.** Other parts get identities allocated by the causing event (`<event_id>`, then `<event_id>#2`, …).
+
+  Membership changes update only the projection revision.
+- **Split and revoke.**
+  - **Split.** `split_identity` suppresses the active link/merge edges between the departing and remaining members, so an obsolete link cannot rejoin them. If they stay connected (for example both bound to the same roster player), the split is refused with `SPLIT_BLOCKED_STILL_CONNECTED`. Roster bindings follow the human events that support them.
+  - **Revoke.** `revoke` withdraws one earlier link / cannot-link / assign / merge / split (same match and job; the subject must be part of the target). Revoking a split restores its suppressed edges, and the parts re-merge into the source.
+  - **Legacy rows.** Legacy review rows are corrected by later review rows, not by `revoke`.
+- **Validation.** It runs on the final components and is never auto-resolved. Any conflict makes the identity
+  `AMBIGUOUS` with `trusted = false` and no `roster_player_id`. Conflicts are:
+  - `CANNOT_LINK_VIOLATION`: transitive, through the existing `ComponentConflictValidator`; every violation is listed with its cannot-link event ID and the link path event IDs.
+  - `ROSTER_BINDING_CONFLICT`: two roster players in one component.
+  - `ROSTER_REJECTION_VIOLATION`: a tracklet bound to a player it was rejected for.
+  - `GENUINE_CO_PRESENCE`: exact intersection of genuine frames, any pair in the component, with the path event IDs and the `acknowledged` flag recorded. Acknowledgement never clears it.
+  - `FULL_EXTENT_OVERLAP_GENUINE_UNVERIFIED`: an overlap when the job has no synthetic flag (conservative).
+
+  Warnings that do not change the state are:
+  - `FULL_EXTENT_OVERLAP_SYNTHETIC_ONLY`;
+  - `CROSS_JOB_ALIGNMENT_UNVERIFIED`: jobs from different source videos, so frames are not compared and `temporal_validation_status = PARTIAL`;
+  - `TEMPORAL_EVIDENCE_UNAVAILABLE`.
+
+  The 30 s rolling window is not an identity constraint. A 60 s authorised link is PROVISIONAL.
+- **States.** `VERIFIED` means exactly one active roster player and no conflicts. `PROVISIONAL` means no roster binding
+  and no conflicts. `AMBIGUOUS` means any conflict. A tracklet in no identity resolves to `UNKNOWN`. No event is
+  fabricated to create UNKNOWN rows.
+
+### 22.3 Persistence, publication and recovery
+
+- **Layout.** Projections are stored as `matches/<m>/identity_canonical/<revision>/identities.json` plus `manifest.json`, and `identity_canonical/active.json`.
+- **Revision.** The revision is the SHA-256 of these dependencies:
+  - the schema and algorithm versions (1.0.0 / 1.0.0) and the match;
+  - the event-log SHA;
+  - the active-roster digest;
+  - per job: the Stage 9 SHA, the media-timestamp-index SHA and the source video SHA.
+- **Content hash.** The content is canonical JSON with sorted keys and no timestamps; `content_sha256` covers all of it. Volatile data (created_at, build seconds) is only in the manifest.
+- **Rebuild.** `rebuild()` computes outside the lock, then revalidates every dependency under `identity_write_section` (existing lock order). It publishes identities → manifest → active pointer, and retries when an input changed; after `max_attempts` it raises a conflict and publishes nothing.
+  - Identical inputs return `UNCHANGED` without writing.
+  - Existing revision directories are kept, and a byte-identical `identities.json` is never rewritten.
+- **Load.** `load()` verifies the pointer → manifest SHA → content SHA → scope/revision.
+  - It reports `NOT_BUILT`, `CORRUPT` (with the error), `STALE` (inputs changed) or `READY`.
+  - Corrupt, missing or partial projections never read as READY.
+- **Read paths.** `current()` and `canonical_lookup()` use the persisted projection when READY, otherwise an in-memory (`EPHEMERAL`) projection of the current inputs. They write nothing and take no lock.
+- **Startup.** `recover_identity_projections` (FastAPI startup; disable with `SPORTSALGO_IDENTITY_STARTUP_REPAIR=0`) does two things:
+  - It repairs `decisions.json` where it diverges from the audit.
+  - It rebuilds a canonical projection only where one was already published and is now not READY.
+
+  Matches that never had a canonical projection are not migrated, so operational matches stayed untouched (verified: 14,596 files, identical size and mtime).
+
+### 22.4 D5: what is resolved and what is not
+
+- **Resolved by Phase 5.**
+  - **Derived projection.** `decisions.json` is treated as a derived projection.
+  - **Rebuild function.** `rebuild_decisions_from_audit(match, job_id=None, repair=False)` replays schema-1 rows exactly as `submit_identity_decision` writes them. The rebuilt file is byte-identical to the writer's output (tested after a real submission).
+  - **Detected states.** It detects:
+    - `MISSING`, `DIVERGENT` and `UNREADABLE_PROJECTION` projections;
+    - `ORPHAN_PROJECTION_WITHOUT_HISTORY` (reported, never deleted);
+    - a `LAGGING` or `DIVERGENT` job-level audit mirror.
+  - **Repair.** Under the writer lock, after re-reading the audit, it rewrites the projection and appends the missing mirror suffix. A malformed non-trailing audit line gives `CORRUPT_AUTHORITATIVE_HISTORY` and nothing is written. The match audit is never modified.
+  - **Startup repair.** It covers a crash after the authoritative append.
+- **Still open (Phase 6 write ordering).**
+  - `submit_identity_decision` still calls `save_review` before appending the audit. A crash between the two leaves a legacy review record without an audit row (the audit remains authoritative; projections ignore it).
+  - It does not newline-terminate the log before appending after a torn write. A torn trailing line followed by a new append would merge two rows.
+  - Projections do not yet record `last_event_id` for lag detection on every read.
+
+  D5 is therefore **partially resolved**.
+
+### 22.5 Integrations
+
+- **Legacy compatibility.**
+  - **Unchanged views.** `decisions.json`-based views are unchanged. `canonical_player_id` still means the roster player.
+  - **Additive fields.**
+    - Workspace: `canonical_identities`, and per card `canonical_identity_ids` / `canonical_identity_states`.
+    - Associations: `canonical_identity_id`, `display_player_number`, `canonical_identity_state`.
+    - Summary: `canonical_identity_count`, `provisional/verified/ambiguous_canonical_identities`, `canonical_projection_status/revision`.
+  - **Equality and divergence.** For legacy-only logs, the VERIFIED membership equals the decisions-based roster grouping (T-5.9). The one deliberate divergence is a legacy confirmation with genuine co-presence (acknowledged overlap). The decisions view still lists it; the canonical store reports AMBIGUOUS.
+- **Reconciliation.**
+  - **Read-side enrichment only.** Stored runs, run IDs and ranking are unchanged. Candidates gain:
+    - `source_` / `target_canonical_identity_id`, `_state` and `_display_player_number`;
+    - `target_canonical_roster_player_id` (VERIFIED only), `target_canonical_trusted` and `same_canonical_identity`;
+    - `canonical_reference` (projection status, source and revision).
+  - **Ambiguous targets.** An AMBIGUOUS target adds the `AMBIGUOUS_TARGET_IDENTITY` blocked reason.
+  - **Never confirms.** Nothing is confirmed or enrolled.
+  - **Real runs.** Order, IDs, scores, eligibility and gaps are identical on all three real runs.
+- **Overlay.** `resolve_overlay_identity_map` reads the canonical store.
+  - **VERIFIED.** The roster player (direct review or identity membership) plus `P<n>`.
+  - **PROVISIONAL.** `P<n> (unverified)`; never a name, and one colour per identity.
+  - **AMBIGUOUS.** `P<n>? CONFLICT`, in a fixed conflict colour.
+  - **UNKNOWN.** The raw label, or an unverified candidate as before.
+  - **Kept and added.** Stage 9 track IDs are kept. New counters are additive. The renderer label/colour logic is extracted into `identity_label_lines` / `identity_box_color`, and the Stage 9 files are never written.
+- **Gallery trust boundary.**
+  - **Admission source.** Memory still admits only legacy roster confirmations (schema-2 links never promote evidence).
+  - **Conflict gate.** Confirmed tracklets whose canonical identity is AMBIGUOUS are quarantined (`CANONICAL_IDENTITY_CONFLICT`) and listed in `canonical_gallery_exclusions`. That key is digested only when non-empty, so memory revisions of matches without conflicts are unchanged.
+  - **Refresh.** A change in that set forces a full rebuild (`CANONICAL_CONFLICT_SET_CHANGED`) instead of a decision-only refresh. The `conflict` case of `test_memory_refresh.py::test_a_t26…` now expects this for its second step; its incremental = full assertions are unchanged.
+
+### 22.6 Fixture acceptance (A–B–C, empty roster, temporary storage, fixture events)
+
+A genuine 100–120 s, B 138–145 s (synthetic rows 120.5–137.9 s ignored), C 165–180 s. Run of
+`tests/test_canonical_integration.py::test_mandatory_abc_acceptance_scenario`:
+
+| Step | Event | Identity (ID, number, state, members, supporting events) | Revision (prefix) |
+|---|---|---|---|
+| 1 | none | none; A, B, C UNKNOWN | 700fe645 |
+| 2 | link A–B (`fx_evt_0001`) | `cid_9995ed236dbf9b81ca3a6c0f`, 1, PROVISIONAL, {A,B}, [0001] | 3146bca7 |
+| 3 | link B–C (`fx_evt_0002`) | same ID, 1, PROVISIONAL, {A,B,C}, [0001, 0002] | f98528fc |
+| 4 | restart (fresh storage service) | same revision f98528fc, READY, same ID and number | f98528fc |
+| 5 | overlay | A, B, C all `P1 (unverified)` | — |
+| 6 | cannot-link A–C | same ID, 1, AMBIGUOUS (CANNOT_LINK_VIOLATION, path [0001, 0002]); overlay AMBIGUOUS | 02f1903c |
+| 7 | revoke cannot-link | same ID, 1, PROVISIONAL, {A,B,C} | b66ffa68 |
+| 8 | revoke B–C | same ID, 1, PROVISIONAL, {A,B}; C UNKNOWN | 33b3e291 |
+| 9 | roster fixture: assign → revoke | `cid_c6c81c784b1ac7bf7c5c6fa1`, 1: VERIFIED (player) → PROVISIONAL | — |
+
+### 22.7 Real-match read-side regression (scratch copies; no events exist on these matches)
+
+| | Night `5e40ba80/e9f2f4b9` | Daytime `9eacf882/b582a02f` | Night Trial 4 `a09ff1b0/d64aec91` |
+|---|---|---|---|
+| Source tracklets represented / UNKNOWN | 513 / 513 | 444 / 444 | 204 / 204 |
+| Identities / events / issues | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 |
+| Observation source | Stage 9 AVAILABLE, synthetic flag, clock VERIFIED CFR | AVAILABLE, flag, VERIFIED VFR | AVAILABLE, flag, VERIFIED CFR |
+| Run (unchanged): inspected / eligible / candidates / exclusions | 513 / 489 / 2,371 / 4,062 | 444 / 151 / 644 / 1,982 | 204 / 120 / 507 / 1,200 |
+| Served candidates identical in order, IDs, scores, eligibility, gaps | yes | yes | yes |
+| Overlay | 477 CANDIDATE, 36 UNKNOWN, 0 identity | 133 / 311 / 0 | 104 / 100 / 0 |
+| Cold projection compute / publish / unchanged reuse | 0.128 / 0.057 / 0.039 s | 0.05 / 0.022 / 0.033 s | 0.084 / 0.039 / 0.037 s |
+| Restart load / corrupt-pointer recovery / decisions check | 0.018 / 0.127 / 0.008 s | 0.008 / 0.057 / 0.003 s | 0.016 / 0.105 / 0.007 s |
+| `identity_canonical/` on disk (one revision) | 107 KB | 93 KB | 45 KB |
+| Stage 1–9 outputs on the scratch copy | unchanged | unchanged | unchanged |
+
+No real-match grouping is claimed: there are no authoritative link or review events. Empty rosters do not
+fail, and every tracklet remains honestly UNKNOWN. Real-match Re-ID accuracy remains `NOT_MEASURED`.
+
+**Pre-existing latency (not introduced by Phase 5).** The overlay map reads the candidate list in pages of 200. Each page
+call re-verifies about 2,900 memory dependency files twice (profile: 6.0 of 7.5 s). On the night match this takes 90 s
+for 12 pages; the canonical lookup is 0.012 s of each page. This is left for Phase 10.
+
+**Synthetic scale fixture.** 500 tracklets and 250 anonymous link events give 250 PROVISIONAL identities numbered 1–250
+(`test_projection_of_500_tracklets…`).
+
+**Mixed-log scale benchmark (scratch, same scale).**
+- **Input.** 500 tracklets with synthetic rows and 458 events: 22 legacy roster confirmations, 418 links, 10 cannot-links and 8 anonymous pairs.
+- **Result.** 30 identities (12 VERIFIED, 10 AMBIGUOUS with one transitive cannot-link each, 8 PROVISIONAL) and 0 issues.
+- **Timings and size.**
+
+| Measure | Value |
+|---|---|
+| Cold build + publish | 1.11 s (compute 1.00 s, one Stage 9 read) |
+| On disk | 594 KB |
+| Unchanged reuse | 0.02 s |
+| Restart load | 0.026 s |
+| Pointer-loss recovery | 1.17 s |
+| Decisions check | 0.026 s |
+
+A first attempt whose consecutive tracklets shared a boundary frame came out entirely AMBIGUOUS through genuine co-presence. That is the validator working as specified.

@@ -1936,13 +1936,54 @@ class ShadowReconciliationService:
                 if rej_pid and event.get("tracklet_id"):
                     cannot_link_pairs.add((str(event["tracklet_id"]), str(rej_pid)))
 
+        from .canonical_store import canonical_lookup
+
         return {
             "players_by_id": players_by_id,
             "teams_by_id": teams_by_id,
             "decisions_by_trk": decisions_by_trk,
             "trk_by_id": trk_by_id,
             "cannot_link_pairs": cannot_link_pairs,
+            "job_id": job_id,
+            # Phase 5 read-side enrichment: the immutable run artifacts and run ID are not changed.
+            "canonical": canonical_lookup(self.store, self.match_id),
         }
+
+    @staticmethod
+    def _canonical_identity_refs(cand: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
+        """Display metadata only: which canonical identities the candidate's source and target belong to. Never
+        changes ranking, eligibility or review state, and never confirms or enrolls anything."""
+        lookup = ctx.get("canonical")
+        refs: Dict[str, Any] = {
+            "source_canonical_identity_id": None, "source_canonical_identity_state": "UNKNOWN",
+            "source_display_player_number": None, "target_canonical_identity_id": None,
+            "target_canonical_identity_state": "UNKNOWN", "target_display_player_number": None,
+            "target_canonical_roster_player_id": None, "target_canonical_trusted": False,
+            "same_canonical_identity": False,
+            "canonical_reference": lookup.provenance() if lookup is not None else {"projection_status": "UNAVAILABLE"},
+        }
+        if lookup is None or not lookup.available:
+            return refs
+        job_id = ctx.get("job_id")
+        source = lookup.identity_of(job_id, str(cand["source_tracklet_id"]))
+        if cand.get("candidate_type") == ReconciliationCandidateType.PLAYER_REAPPEARANCE_CANDIDATE.value:
+            bound = lookup.verified_by_player.get(str(cand.get("target_player_id") or ""), [])
+            target = next((r for r in bound if r["state"] == "VERIFIED"), bound[0] if bound else None)
+        else:
+            target = lookup.identity_of(job_id, str(cand.get("target_tracklet_id") or ""))
+        if source:
+            refs.update(source_canonical_identity_id=source["canonical_identity_id"],
+                        source_canonical_identity_state=source["state"],
+                        source_display_player_number=source["display_player_number"])
+        if target:
+            refs.update(target_canonical_identity_id=target["canonical_identity_id"],
+                        target_canonical_identity_state=target["state"],
+                        target_display_player_number=target["display_player_number"],
+                        target_canonical_roster_player_id=target.get("roster_player_id"),
+                        target_canonical_trusted=bool(target.get("trusted")))
+        refs["same_canonical_identity"] = bool(source and target and
+                                               source["canonical_identity_id"] == target["canonical_identity_id"])
+        return refs
 
     def _enrich_candidate_with_canonical_resolution(
         self,
@@ -2058,6 +2099,11 @@ class ShadowReconciliationService:
 
         if plr and cand.get("target_team_id") and cand.get("target_team_id") != plr.team_id:
             blocked_reasons.append("TEAM_CONSTRAINT_MISMATCH")
+
+        canonical_refs = self._canonical_identity_refs(cand, ctx)
+        if canonical_refs["target_canonical_identity_state"] == "AMBIGUOUS":
+            blocked_reasons.append("AMBIGUOUS_TARGET_IDENTITY")
+        updated.update(canonical_refs)
 
         dedup_reasons: List[str] = []
         for r in blocked_reasons:

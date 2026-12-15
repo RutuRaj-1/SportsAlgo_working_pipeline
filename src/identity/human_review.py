@@ -474,3 +474,163 @@ def submit_identity_decision(
 
     from .player_memory import refresh_player_memory
     return {**state_entry, "identity_memory": refresh_player_memory(st, match_id, job_id, review_id=saved_rec.review_id)}
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Phase 5 / D5: decisions.json is a derived projection of the authoritative match audit
+# ---------------------------------------------------------------------------------------------------------------
+def _decision_projection_status(existing: Optional[bytes], expected: Optional[Dict[str, Any]]) -> str:
+    if expected is None:
+        return "ORPHAN_PROJECTION_WITHOUT_HISTORY" if existing is not None else "ABSENT"
+    if existing is None:
+        return "MISSING"
+    try:
+        parsed = json.loads(existing)
+    except ValueError:
+        return "UNREADABLE_PROJECTION"
+    return "CONSISTENT" if parsed == expected else "DIVERGENT"
+
+
+def project_decisions_from_audit_rows(rows: List[Dict[str, Any]], match_id: str) -> Dict[str, Dict[str, Any]]:
+    """Replay schema-1 review rows in append order exactly as ``submit_identity_decision`` writes decisions.json:
+    one entry per tracklet (latest row wins, first-seen key order kept), ``updated_at`` = last applied row."""
+    by_job: Dict[str, Dict[str, Any]] = {}
+    seen: set = set()
+    for row in rows:
+        if str(row.get("schema_version", "1.0.0")).split(".")[0] != "1":
+            continue
+        review_id = row.get("review_id")
+        if review_id in seen or row.get("match_id") != match_id or not row.get("job_id") or not row.get("tracklet_id"):
+            continue
+        seen.add(review_id)
+        job = by_job.setdefault(row["job_id"], {"schema_version": REVIEW_SCHEMA_VERSION, "match_id": match_id,
+                                                "job_id": row["job_id"], "updated_at": None, "by_tracklet": {}})
+        job["by_tracklet"][row["tracklet_id"]] = row
+        job["updated_at"] = row.get("timestamp")
+    return by_job
+
+
+def _read_audit_lines(raw: bytes) -> Dict[str, Any]:
+    lines = raw.split(b"\n")
+    rows, raw_lines, unreadable = [], [], []
+    incomplete = False
+    for number, line in enumerate(lines, start=1):
+        if not line.strip():
+            continue
+        try:
+            rows.append(json.loads(line))
+            raw_lines.append(line)
+        except ValueError as exc:
+            if number == len(lines) and not raw.endswith(b"\n"):
+                incomplete = True
+            else:
+                unreadable.append({"line": number, "error": f"{type(exc).__name__}: {exc}"[:200]})
+    return {"rows": rows, "raw_lines": raw_lines, "unreadable": unreadable, "incomplete_trailing_line": incomplete}
+
+
+def rebuild_decisions_from_audit(
+    match_id: str,
+    *,
+    job_id: Optional[str] = None,
+    repair: bool = False,
+    store: Optional[LocalStorageService] = None,
+) -> Dict[str, Any]:
+    """Verify (and with ``repair=True`` rebuild) each job's decisions.json from the authoritative match audit.
+
+    Statuses per job: CONSISTENT, MISSING, DIVERGENT, UNREADABLE_PROJECTION, ORPHAN_PROJECTION_WITHOUT_HISTORY (a
+    projection with no supporting audit rows: reported, never deleted) and the job-level audit mirror state
+    (CONSISTENT, LAGGING, DIVERGENT, MISSING). Repair rewrites only MISSING/DIVERGENT/UNREADABLE projections and
+    appends the missing suffix of a LAGGING mirror, under the identity writer lock after re-reading the audit.
+    A malformed non-trailing audit line makes the history CORRUPT_AUTHORITATIVE_HISTORY and nothing is written. The
+    match audit itself is never modified; an incomplete trailing line (an uncommitted append) is reported and ignored.
+    """
+    import hashlib
+    from time import perf_counter
+
+    start = perf_counter()
+    st = store or get_local_store()
+    st.get_match(match_id)
+    clean = st.validate_identifier(match_id, "match_id")
+    audit_path = st.safe_resolve(Path("matches") / clean / "reviews" / "audit_history.jsonl")
+
+    def inspect() -> Dict[str, Any]:
+        raw = audit_path.read_bytes() if audit_path.is_file() else b""
+        parsed = _read_audit_lines(raw)
+        report: Dict[str, Any] = {
+            "match_id": match_id, "audit_sha256": hashlib.sha256(raw).hexdigest(), "audit_rows": len(parsed["rows"]),
+            "incomplete_trailing_line": parsed["incomplete_trailing_line"], "unreadable_lines": parsed["unreadable"],
+            "jobs": {}, "_raw": raw, "_parsed": parsed,
+        }
+        if parsed["unreadable"]:
+            report["status"] = "CORRUPT_AUTHORITATIVE_HISTORY"
+            return report
+        projected = project_decisions_from_audit_rows(parsed["rows"], match_id)
+        report["_projected"] = projected
+        known_jobs = {job["job_id"] for job in st.list_match_jobs(match_id)}
+        candidates = set(projected) | {j for j in known_jobs if (
+            st.get_job_output_dir(match_id, j) / "identity" / "review_results" / "decisions.json").is_file()}
+        for jid in sorted(candidates):
+            if job_id and jid != job_id:
+                continue
+            if jid not in known_jobs:
+                report["jobs"][jid] = {"status": "JOB_NOT_FOUND", "mirror_status": None}
+                continue
+            rev_dir = st.get_job_output_dir(match_id, jid) / "identity" / "review_results"
+            dec_path, mirror_path = rev_dir / "decisions.json", rev_dir / "audit_history.jsonl"
+            existing = dec_path.read_bytes() if dec_path.is_file() else None
+            expected = projected.get(jid)
+            entry = {"status": _decision_projection_status(existing, expected),
+                     "tracklets": len((expected or {}).get("by_tracklet", {}))}
+            job_lines = [line for line, row in zip(parsed["raw_lines"], parsed["rows"])
+                         if row.get("job_id") == jid and str(row.get("schema_version", "1.0.0")).startswith("1")]
+            mirror = [line for line in (mirror_path.read_bytes().split(b"\n") if mirror_path.is_file() else [])
+                      if line.strip()]
+            if not job_lines:
+                entry["mirror_status"] = "NOT_APPLICABLE"
+            elif not mirror_path.is_file():
+                entry["mirror_status"] = "MISSING"
+            elif mirror == job_lines:
+                entry["mirror_status"] = "CONSISTENT"
+            elif len(mirror) < len(job_lines) and mirror == job_lines[:len(mirror)]:
+                entry["mirror_status"] = "LAGGING"
+            else:
+                entry["mirror_status"] = "DIVERGENT"
+            entry["_mirror_suffix"] = job_lines[len(mirror):] if entry["mirror_status"] in ("LAGGING", "MISSING") else []
+            report["jobs"][jid] = entry
+        needs = [j for j, e in report["jobs"].items()
+                 if e["status"] in ("MISSING", "DIVERGENT", "UNREADABLE_PROJECTION")
+                 or e.get("mirror_status") in ("LAGGING", "MISSING")]
+        report["status"] = "EMPTY" if not parsed["rows"] and not report["jobs"] else (
+            "DIVERGENCE_DETECTED" if needs else "CONSISTENT")
+        report["_needs"] = needs
+        return report
+
+    report = inspect()
+    repaired: List[str] = []
+    if repair and report.get("_needs"):
+        with identity_write_section(st, match_id):
+            report = inspect()  # re-read under the lock: never repair from a stale view
+            for jid in report.get("_needs", []):
+                entry = report["jobs"][jid]
+                rev_dir = st.get_job_output_dir(match_id, jid) / "identity" / "review_results"
+                rev_dir.mkdir(parents=True, exist_ok=True)
+                if entry["status"] in ("MISSING", "DIVERGENT", "UNREADABLE_PROJECTION"):
+                    atomic_write(rev_dir / "decisions.json",
+                                 json.dumps(report["_projected"][jid], indent=2).encode())
+                    entry["repaired"] = True
+                if entry["_mirror_suffix"]:
+                    with open(rev_dir / "audit_history.jsonl", "ab") as fh:
+                        fh.write(b"".join(line + b"\n" for line in entry["_mirror_suffix"]))
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    entry["mirror_repaired_rows"] = len(entry["_mirror_suffix"])
+                repaired.append(jid)
+            if repaired:
+                report["status"] = "REPAIRED"
+    for key in ("_raw", "_parsed", "_projected", "_needs"):
+        report.pop(key, None)
+    for entry in report["jobs"].values():
+        entry.pop("_mirror_suffix", None)
+    report["repaired_jobs"] = repaired
+    report["seconds"] = perf_counter() - start
+    return report

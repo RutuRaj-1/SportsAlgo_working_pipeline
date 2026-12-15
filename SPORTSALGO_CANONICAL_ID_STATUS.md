@@ -1,6 +1,6 @@
 # SportsAlgo Canonical Player Identity Backend: Status
 
-Last updated: 2026-12-15 (Phase 4.2 complete: D20 fixed). Branch `semiautomated-workflow`; Phase 0 baseline `07cb9ed`.
+Last updated: 2026-12-15 (Phase 5 complete: persistent canonical identity store). Branch `semiautomated-workflow`; Phase 0 baseline `07cb9ed`.
 Update this file whenever a plan task lands: task ID, commit, tests run, and result.
 
 ## Current phase
@@ -8,9 +8,21 @@ Update this file whenever a plan task lands: task ID, commit, tests run, and res
 **Phase 1: complete** (`ac645b3`). **Phase 2: complete** — 2.1 (`e815d45`), 2.2 (`aa1186d`), 2.3 (`0da00f6`),
 2.4 (`f7d55ab`). **Phase 3: Task 3.3 complete** (`c35179b`, implemented before 3.1 on purpose); **Task 3.1
 complete** (`57e81cb`); **Phase 3C complete** (`c5f5d5f`); **Phase 3D complete** (3.2 backlog + 3.4 design).
-**Phase 3 complete.** **Phase 4A (visibility diagnostic) complete.** **Phase 4.1 (D19) complete.** **Phase 4.2 (D20) complete.** Next (decision): **Phase 5
-canonical identity store**, then Phase 6 event-writing APIs, then a persistent-ID annotated video demonstration;
-awaiting approval.
+**Phase 3 complete.** **Phase 4A (visibility diagnostic) complete.** **Phase 4.1 (D19) complete.** **Phase 4.2 (D20) complete.**
+**Phase 5 (canonical identity store) complete.** Next (decision): **Phase 6 event-writing APIs**, then a persistent-ID
+annotated video demonstration; awaiting approval.
+
+Phase 5 delivered: `src/identity/canonical_store.py`, persistent match-scoped canonical identities projected from the
+audit log through the Phase 1 ledger.
+- **Identity semantics.**
+  - Anonymous PROVISIONAL identities need no roster. Growth, roster binding, restart and rebuild keep the ID and display number.
+  - Merge keeps the earliest identity (aliases kept). Split and revoke are deterministic, and obsolete edges cannot rejoin. Numbers are never reused.
+- **Global validation.** Transitive cannot-link, roster contradictions and exact genuine-frame co-presence give AMBIGUOUS (never auto-resolved).
+- **Persistence.** Immutable checksummed revisions plus a pointer; corrupt or stale projections never read READY. Reads are side-effect free.
+- **D5 (partial).** `rebuild_decisions_from_audit` plus startup repair; write ordering stays in Phase 6.
+- **Read-side integration.** Candidates carry `source_`/`target_canonical_identity_id` (stored runs and ranking unchanged, never confirmed). The overlay and renderer show VERIFIED / PROVISIONAL (`P<n> (unverified)`) / AMBIGUOUS / UNKNOWN.
+- **Gallery.** AMBIGUOUS members never enter the trusted gallery.
+- **Verification.** The fixture A–B–C acceptance passed. On the three real matches (scratch copies) every tracklet stays UNKNOWN (no events exist), with candidates identical. Audit §22.
 
 Phase 4.2 delivered: a verified per-job media clock (decoder-PTS timestamp index; CFR/VFR classification; explicit
 `NOMINAL_FPS_UNVERIFIED` fallback) used by tracklet extents, genuine retention, memory replay, query cutoffs and gaps;
@@ -86,7 +98,8 @@ D2, D3, D6, D10 and the newly found D13. No canonical store, no new write paths 
 
 ## Headline facts
 
-- Canonical identities on real data: **0**. Reviews on real data: **0**. Roster players on any real match:
+- Canonical identities on real data: **0** (no authoritative link/review events exist; the store represents every
+  Stage 9 tracklet as UNKNOWN — 513 / 444 / 204 on the three scratch-verified matches). Reviews on real data: **0**. Roster players on any real match:
   **0**. Identity evidence + READY memory + a RETROSPECTIVE run now exist for `match_9eacf882` and `match_a09ff1b0`
   (Phase 3D). Every real match is blocked at `canonical_state = ROSTER_EMPTY`.
 - Reconciliation runs, GT datasets and evaluation runs on real data: **0 / 0 / 0**. (One audit run on a
@@ -96,6 +109,7 @@ D2, D3, D6, D10 and the newly found D13. No canonical store, no new write paths 
 - `REAL_MATCH_REID_ACCURACY = NOT_MEASURED`.
 - Visibility masks: 1,450 of 1,450 evidence samples are `ALL_ZERO_UNAVAILABLE` (unmasked fallback, flagged).
 - Tests at Phase 0 baseline: Python 315 passed; frontend 15 passed; `tsc -b` exit 0.
+- Tests after Phase 5: Python 527 passed (492 + 35 new; 1 expectation updated in `test_memory_refresh.py` for the gallery gate), 0 failed; frontend 22 passed; `tsc -b` exit 0; `git diff --check` clean.
 - Tests after Phase 4.2: Python 492 passed (480 + 12 new), 0 failed; frontend 22 passed; `tsc -b` exit 0;
   `git diff --check` clean.
 - Tests after Phase 4.1: Python 480 passed (473 + 7 new; 1 seek-guard test replaced), 0 failed; frontend
@@ -122,8 +136,8 @@ D2, D3, D6, D10 and the newly found D13. No canonical store, no new write paths 
 | 4 | Candidate Generation | PARTIAL (appearance + time only) | — |
 | 5 | Candidate Ranking | PARTIAL (single cue, uncalibrated) | — |
 | 6 | Reappearance Reconciliation | PARTIAL (whole-video retrieval 2.1, genuine-end retention 2.2; no global consistency yet) | D7 |
-| 7 | Canonical Identity Store | PARTIAL: contracts and allocation ledger done (Phase 1); store not built (Phase 5) | — |
-| 8 | Human Review and Governance | PARTIAL | D4, D5, D8 |
+| 7 | Canonical Identity Store | VERIFIED (fixtures): event-sourced projection, global validation, persistence/recovery (Phase 5); no production event writer yet (Phase 6) | — |
+| 8 | Human Review and Governance | PARTIAL (decisions.json rebuildable; write ordering open) | D4, D5 (partial), D8 |
 | 9 | GT and Re-ID Evaluation | VERIFIED (unit) / NOT MEASURABLE (real) | needs frozen GT |
 | 10 | API and Orchestration | PARTIAL | D7, D9 |
 
@@ -139,7 +153,7 @@ Disconnected research implementations to reuse: `exp_det_track/candidate_generat
 | D2 | High | Canonical views read status keys that reconciliation never returns | 1.2 | Fixed (Phase 1) |
 | D3 | Medium | Canonical views swallow errors as `NOT_RUN` | 1.3 | Fixed (Phase 1) |
 | D4 | Medium | Legacy review record keyed by (match, track_id), not job | 6.3 | Open |
-| D5 | Medium | Multi-file review write is not transactional; decisions.json not rebuildable | 5.3, 6.1 | Open |
+| D5 | Medium | Multi-file review write is not transactional; decisions.json not rebuildable | 5.3, 6.1 | Partially fixed (Phase 5: projection rebuild + startup repair); write ordering open (6.1) |
 | D6 | High | GET paths rewrite roster/knowledge files and mark preprocessing stale | 1.5 (new `RosterManager.read_roster`) | Fixed (Phase 1) |
 | D7 | Medium | Identity generation and reconciliation run synchronously in HTTP handlers | 3.1, 3C | Fixed (Task 3.1 + Phase 3C) |
 | D8 | Low | `/reviews` falls back to the latest job | 6.3 | Open |
@@ -165,7 +179,7 @@ Disconnected research implementations to reuse: `exp_det_track/candidate_generat
 | 2 | Hierarchical memory fixes | Done: 2.1 (`e815d45`), 2.2 (`aa1186d`), 2.3 (`0da00f6`), 2.4 (`f7d55ab`) | 2.1: 14 tests, §11; 2.2: 19, §12; 2.3: 17, §13; 2.4: 26, §14 |
 | 3 | Evidence and gallery orchestration | Done: 3.3 (`c35179b`), 3.1 (`57e81cb`), 3C (`c5f5d5f`), 3.2 + 3.4 (3D) | §15–§18; 3D: 5 safety tests + operational backlog |
 | 4 | Candidate generation and ranking | 4A, 4.1 (D19), 4.2 (D20) done; 4B deferred (needs GT) | audit §19–§21 |
-| 5 | Canonical store and reconciliation | Not started | — |
+| 5 | Canonical store and reconciliation | Done | T-5.1–T-5.9 + regressions (35 tests); audit §22 |
 | 6 | Review events and APIs | Not started | — |
 | 7 | GT and evaluation integration | Not started (annotation can start now) | — |
 | 8 | End-to-end validation | Not started | — |
@@ -174,7 +188,7 @@ Disconnected research implementations to reuse: `exp_det_track/candidate_generat
 
 ## Human actions needed (cannot be automated)
 
-1. Enter a roster (players, jersey numbers, reference photos) for at least one night match, or approve
-   building Phase 6 PROVISIONAL linking first, so that work does not depend on a roster.
+1. Approve Phase 6 (event-writing APIs) so reviewers can create PROVISIONAL links without a roster; optionally enter a
+   roster (players, jersey numbers, reference photos) for at least one night match for VERIFIED identities.
 2. Ground-truth annotation of `match_5e40ba80/job_e9f2f4b9` (Phase 7.2).
 3. Decide whether to remove the dead `src/identity.py` (D11).
