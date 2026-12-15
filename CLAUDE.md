@@ -69,6 +69,9 @@ Permanent instructions for agents working in this repository. Keep this file sho
     worker and recovery; CPU lane, no GPU slot). A job is an execution; the `recon_…` run ID is the deterministic
     result and must not change. Progress callbacks are report-only. Both reconciliation POST routes go through
     `reconciliation_jobs.submit`; never add a route that runs reconciliation in-request without `sync`.
+14. Never use OpenCV frame-index seeking (`CAP_PROP_POS_FRAMES`) for frame-exact work: on variable-frame-rate video it
+    returns another frame while reporting the requested index (D19). Decode sequentially. The production Swin6
+    checkpoint has no usable part visibility (audit §19): keep `ALL_ZERO_UNAVAILABLE` + flagged unmasked fallback.
 
 ## Working rules
 

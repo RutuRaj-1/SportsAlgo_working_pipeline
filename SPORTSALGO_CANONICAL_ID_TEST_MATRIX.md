@@ -196,6 +196,26 @@ prototypes and a static reference). Gallery work is counted by wrapping `load_tr
 | T-3.4 | I | Two processes write reviews concurrently | No lost or interleaved audit lines; both events present — **Pass (Task 3.3)** |
 | T-3.5 | I | Synthetic-only tracklet | `NO_GENUINE_OBSERVATIONS`; never in the gallery — **Pass (Task 3.1)** |
 
+### Phase 4A: diagnostics executed (no production code change; no new pytest)
+
+Read-only probes on scratch copies (audit §19). Scripts in `scripts/probe_bpbreid/`: `p4a_visibility_probe.py`,
+`p4a_crop_alignment.py`, `p4a_feature_stats.py` (each executed against a temporary scratch store).
+
+| ID | Diagnostic | Result |
+|---|---|---|
+| D-4A.1 | Model probe, 24 stratified observations, stage trace A→E | visibility lost at A/B (background argmax ~100 %); C = D = E; night embeddings reproduce (cos 1.0) |
+| D-4A.2 | Checkpoint loading report | 410/420 matched; only unused identity/team/role heads not loaded |
+| D-4A.3 | Stored visibility, 3 jobs | non-zero rows 0 / 8 / 2; binary; no non-finite |
+| D-4A.4 | Part redundancy | within-detection part cosine median ≥ 0.998 on all jobs |
+| D-4A.5 | Evidence crop alignment (D19) | day 439/465 crops wrong frame; night 1,450/1,450 and Night Trial 4 354/354 exact |
+| D-4A.6 | PTS vs frame/fps (D20) | day −0.25…+1.54 s; 30 fps videos 0 |
+| D-4A.7 | Similarity / margins | margin < 0.02 for 43–63 % of multi-candidate queries |
+
+Required regression tests for the recommended fixes: **4.1 (D19)** — capture double whose seek returns a different
+frame must not change crops; CFR fixture output byte-identical before/after; manifest SHA deterministic across runs;
+**4.2 (D20)** — VFR fixture with non-uniform PTS: index, retention, evidence and spans share one time base; window
+boundary decided on that base; CFR results unchanged except for the algorithm version.
+
 ### Phase 3: Phase 3D safety checks and backlog validation
 
 File: `tests/test_phase3d_safety.py` (5 tests). Each failed on the pre-fix code (B/C: 4 failed before the fixes; D17

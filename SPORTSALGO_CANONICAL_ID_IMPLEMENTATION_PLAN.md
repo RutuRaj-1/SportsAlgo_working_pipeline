@@ -472,14 +472,24 @@ roster; a confirm action on a cannot-link pair stays disabled.
 
 ---
 
-## Next task (Phase 4, not started)
+## Next task (Phase 4: 4A done; 4.1 next, not started)
 
-Phase 3 is complete (3.3, 3.1, 3C, 3.2, 3.4). **Recommended first Phase 4 task: 4.0 — Swin6 visibility-mask
-diagnostic (read-only prerequisite).** On every modern job ≤ 8 of ~40–86 k Stage 2b rows have a non-zero
-`part_visibility` mask, so all candidates use the unmasked fallback. Before any multi-cue ranking work, determine on
-a small crop sample from the three matches whether the masks are lost in the Stage 2b producer (export/serialisation)
-or are genuinely zero from the visibility head, without changing models, gates or thresholds. Then Phase 4 multi-cue
-ranking (motion/spatial cues first on the daytime match) and, in parallel, the human pilot ground-truth annotation of
-Night Trial 4 (Phase 7). Prerequisites: D18 (GET roster writes) scheduled for Phase 6/9; strict causal evaluation
-mode (Phase 7); Linux runtime verification of locking/recovery before any Linux deployment. Do not start without
-approval.
+**4A — DONE (diagnostic, audit §19).** Visibility is lost inside the model: the production Swin6 candidate
+checkpoint's pixel/visibility head predicts background everywhere (UNSUPPORTED_BY_CHECKPOINT); the six "part"
+embeddings are near-identical, so appearance is effectively one global descriptor. No production visibility fix.
+Two new defects found: D19 (evidence crops read from the wrong frame on VFR video) and D20 (mixed media-time bases).
+
+Recommended sequence (each needs approval):
+1. **4.1 — Fix D19.** `tracklet_crops`: one forward sequential decode over shortlisted candidates instead of
+   frame-index seeks; bump `CROP_SCHEMA_VERSION`; regression tests (seek-lying capture double; CFR byte-identity;
+   deterministic manifest SHA); regenerate the daytime evidence via the background job (authorised write).
+2. **4.2 — Fix D20.** Per-job frame→PTS table from one sequential pass; tracklet index, genuine retention, evidence
+   timestamps and spans use it; bump the reconciliation algorithm version; re-run the three matches' reconciliation.
+3. **Phase 7 pilot (human):** blind ground-truth annotation of Night Trial 4 — required before any ranking change can
+   be evaluated.
+4. **4B — multi-cue shadow features:** reuse `candidate_generator` velocity/summary and `multi_cue_fusion` features
+   as reliability-flagged, shadow-only diagnostics (pixel space, no camera compensation; short gaps only); add
+   boundary entry/exit; no ranking change until evaluated against the pilot ground truth.
+5. **Owner decision (appearance):** obtain the session-29 swin6 checkpoints and re-run
+   `scripts/probe_bpbreid/p4a_visibility_probe.py`, or retrain with valid part masks; optionally evaluate storing the
+   checkpoint's `bn_foreg` embedding (its configured test embedding) — measured, not assumed.

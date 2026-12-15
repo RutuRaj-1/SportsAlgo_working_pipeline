@@ -1060,3 +1060,167 @@ Reference night match (`match_5e40ba80`, scratch copy): 15–20 s 370 full / 366
 | Small-player appearance analysis | `match_9eacf882/job_b582a02f` (daytime) | smallest players, 66 % appearance-ineligible tracklets |
 | Motion and spatial cue experiments | `match_9eacf882/job_b582a02f` | the 293 appearance-ineligible tracklets can only be linked by motion/space |
 | Long-gap reappearance evaluation | `match_5e40ba80/job_e9f2f4b9` (night, 302 s) | longest, 2,371 candidates incl. 370/632 in the 15–30 s bands |
+
+## 19. Phase 4A result (2026-12-15): Swin6 visibility diagnostic and appearance-feature integrity
+
+All probes ran on scratch copies (video, Stage 2/2b/9 Parquets, evidence, memory, runs); no file under
+`data/sportsalgo_local/` changed. Scripts: `scripts/probe_bpbreid/p4a_visibility_probe.py` (24-sample model probe),
+`p4a_crop_alignment.py` (D19), `p4a_feature_stats.py` (stored statistics, redundancy, similarity, small players).
+
+### 19.1 Production call chain (verified by execution, not by name)
+
+Stage 2b `src/exp_det_track/stage_2b_embed.run` → weights by `REID_BACKEND` → `REID_WEIGHT_REGISTRY`
+(`bpbreid_swin6_candidate` → `models/reid/swin6_from_test2_220294995.pth.tar`, size/SHA verified) →
+`_load_prtreid_model` (`_infer_arch_from_checkpoint` reads the embedded yacs config; `register_swin_b`
+(`reid_swin_backbone.TimmSwinBackbone`, timm `features_only`, NHWC→NCHW); prtreid `build_model("bpbreid")`;
+`prtreid.utils.load_pretrained_weights` — **non-strict**, discards unmatched keys, never reports missing ones) →
+sequential `cv2.VideoCapture.read()` decode → `clamp_crop_box` → `_preprocess_crop` (resize 384×128, BGR→RGB,
+ImageNet mean/std) → `model(batch)` (prtreid `BPBreID.forward`: pixel classifier → softmax part probabilities →
+**binary** visibility = part wins the per-pixel argmax somewhere; parts pooled with the soft probabilities) →
+`_extract_parts_and_visibility` (`embeddings['parts']` [B,6,512], `visibility['parts']` bool [B,6] → float) →
+float16 → Parquet `embedding` (3,072) / `part_visibility` (6) + schema metadata. Evidence:
+`identity/tracklet_crops` (`_feature_rows` reads both columns by `(frame_id, det_idx)`; `visibility_mask_status`
+AVAILABLE / ALL_ZERO_UNAVAILABLE / INVALID_UNAVAILABLE) and `memory_sources.load_tracklet_evidence` (per-part L2
+norm, same status) → memory replay samples / prototypes → `reconciliation.compare_tracklet_evidence` →
+`reid_appearance.masked_cosine_with_unmasked_fallback` (masked mean cosine over parts with visibility > 0.5 on
+**both** sides; none jointly visible → `"unmasked"` mean cosine over all 6 parts; mode recorded per candidate as
+`comparison_modes`, `used_unmasked_fallback`, and an `ALL_ZERO_UNAVAILABLE` warning — no silent fallback). The
+research `exp_det_track` identity modules (`candidate_generator`, `multi_cue_fusion`, `identity_reconciliation`) are
+not on this path.
+
+### 19.2 Checkpoint provenance (all three jobs: Stage 2b metadata `bpbreid_swin6_candidate`, `ed8820fe…`)
+
+`swin6_from_test2_220294995.pth.tar` — 1,064,198,809 bytes, SHA-256 `ed8820feda35323a45b06dc905d210e1a6e048075b0206217d987465633902b0`
+(matches the producer metadata and job config). Embedded config: backbone `swin_b`, `learnable_attention_enabled`
+true, `testing_binary_visibility_score` true, parts 6, `dim_reduce_output` 512, pooling `gwap`, normalization
+`identity`, masks `disk`/`pifpaf_maskrcnn_filtering`/`cc6`, `test_embeddings ['bn_foreg','parts']`, `data.sources
+['market1501']` (as recorded in the file), epoch 120, stored rank1 1.0 / mAP 0.899. Runtime: prtreid 1.3.1, timm
+1.0.30, numpy 1.26.4, OpenCV 4.10.0, CUDA RTX 4060 Laptop; probe load + 24 samples 18.4 s, peak VRAM 396 MB.
+Loading report: 420 checkpoint tensors, **410 matched** (backbone, pixel classifier, pooling/dim-reduce, BN heads);
+10 discarded = identity classifiers (class-count mismatch, unused at inference); 124 model params not loaded =
+identity/team/role heads only (unused). **The checkpoint is not one of the session-29 swin6 checkpoints**
+(`swin6_from_test2_390549449`, `swin6_from_test1_542081001`, 1,064,155,593 bytes) on which FINDINGS §32 recorded
+"the in-domain visibility head WORKS"; those files are not on this machine.
+
+### 19.3 Stored visibility (Stage 2b; `list<float16>`, size 6, values ∈ {0, 1}, no non-finite)
+
+| | Night `5e40ba80` | Daytime `9eacf882` | Night Trial 4 `a09ff1b0` |
+|---|---|---|---|
+| Rows / valid | 85,857 / 81,691 | 55,826 / 24,257 | 40,886 / 25,058 |
+| Non-zero rows (all valid) | 0 | 8 (part 0 only) | 2 (part 0 only) |
+| Mean | 0 | 2.4e-5 | 8e-6 |
+| Within-detection cosine between the 6 part embeddings (p5/p50/p95) | 0.998 / 0.9994 / 0.9998 | 0.996 / 0.998 / 0.9995 | 0.9985 / 0.9995 / 0.9998 |
+| Random-pair mean part cosine (p5/p50/p95) | 0.20 / 0.44 / 0.88 | 0.24 / 0.48 / 0.81 | 0.33 / 0.58 / 0.87 |
+
+Evidence and memory statuses equal the source rows (`ALL_ZERO_UNAVAILABLE` for 1,450 / 465 / 354 selected
+samples); every reconciliation candidate in both Phase 3D runs records `unmasked`. The earlier
+`data/experiments/c3_swin6_test1` output of the same checkpoint is also 0 / 8,185 valid rows non-zero.
+
+### 19.4 Controlled probe (24 genuine observations: 8 per video, stratified by box height 97–386 px, incl. the stored non-zero rows)
+
+Stage trace per sample — A raw `visibility['parts']` (torch.bool [1,6]), B pixel-classifier softmax [1,7,12,4],
+C wrapper float, D float16, E stored value. **First loss point: A/B (inside the model).** In 22/24 samples the
+background class wins the argmax at 100 % of the 48 feature-map cells (2 Night-Trial-4 samples: 97.9 %, part 0 wins
+one cell → `[1,0,0,0,0,0]`, exactly as stored). Max softmax probability: background 0.74–0.85; each part 0.05–0.19.
+C = D = E exactly wherever the frame decodes identically; night embeddings reproduce the stored ones with cosine
+1.0000. (Daytime samples did not reproduce: the probe seeks frames, which is inaccurate on that video — see D19.)
+Checkpoint weights explain it: pixel-classifier class-weight L2 norms background **0.476** vs parts **0.067–0.105**,
+bias background +0.140 vs parts −0.011…−0.034 — the head learned to predict background, independent of input.
+Continuous visibility (`testing_binary_visibility_score=false`) would yield ≤ 0.19 < the 0.5 masked threshold, so no
+configuration flag recovers usable masks.
+
+### 19.5 Classification
+
+| Component | Class | Evidence |
+|---|---|---|
+| Checkpoint selection / integrity | VERIFIED_WORKING | registry size + full SHA = Stage 2b metadata |
+| Model configuration (embedded) | VERIFIED_WORKING | used verbatim; probe dims 6×512 |
+| Weight loading | VERIFIED_WORKING | 410/420; only unused classifier heads not loaded |
+| Visibility head output | **UNSUPPORTED_BY_CHECKPOINT** | background argmax ~100 %; class-weight norms; 24/24 samples |
+| Part semantics of the 3,072-d vector | **UNSUPPORTED_BY_CHECKPOINT** | 6 parts near-identical (cos ≥ 0.996) — effectively one 512-d descriptor ×6 |
+| `_extract_parts_and_visibility` / thresholding / float16 / Parquet | VERIFIED_WORKING | C = D = E; bool→float exact |
+| Evidence / memory visibility status | VERIFIED_WORKING | statuses equal stored rows; `ALL_ZERO_UNAVAILABLE` reported |
+| Masked / unmasked similarity | VERIFIED_WORKING | abstain → flagged unmasked fallback; no silent fallback |
+| Stored embedding set (`parts` only) vs checkpoint `test_embeddings [bn_foreg, parts]` | CONFIGURATION_MISMATCH | impact on discrimination NOT_MEASURED |
+| Session-29 checkpoints' visibility head | INSUFFICIENT_EVIDENCE | files absent; claim not reproducible here |
+| Evidence frame access on VFR video | **VERIFIED_DEFECT (D19)** | §19.6 |
+| Media-time bases on VFR video | **VERIFIED_DEFECT (D20)** | §19.7 |
+| Real-match Re-ID accuracy | NOT_MEASURED | no frozen ground truth |
+
+**Root cause (confirmed):** the production Swin6 candidate checkpoint's pixel-classification (visibility) head is
+degenerate — it predicts background everywhere — so binary part visibility is all-false and part pooling is
+near-uniform. Nothing in the pipeline loses valid visibility. **No production code repair is recommended** for
+visibility; `ALL_ZERO_UNAVAILABLE` + flagged unmasked fallback is the correct behaviour for this checkpoint. Real
+part-aware matching requires a checkpoint with a trained part head (owner decision: obtain the session-29
+checkpoints and re-run `p4a_visibility_probe.py` on them, or retrain with valid part masks) — not in scope.
+
+### 19.6 D19 — evidence crops read from the wrong frame on variable-frame-rate video (VERIFIED_DEFECT, High)
+
+- Source: `src/identity/tracklet_crops.py::_read_frame` (`capture.set(CAP_PROP_POS_FRAMES, frame_id)`; guard
+  `get(CAP_PROP_POS_FRAMES) == frame_id + 1`), used by `extract_tracklet_crops`.
+- Reproduction: `p4a_crop_alignment.py` on a scratch copy; compare a seek-read with a sequential read of the same index.
+- Expected: the pixels of Stage 9 frame `frame_id` (Stage 1/2b decode sequentially). Actual: on the daytime H.264
+  video (28.518 fps nominal, frame intervals 25–50 ms) seeks land −24…+6 frames away while OpenCV still reports the
+  requested position, so the guard passes. **439 / 465 (94.4 %) published daytime evidence crops differ** from the
+  correct-frame crop (median abs pixel difference 42/255) and sample timestamps are off by median −0.81 s
+  (−1.66…+0.26 s). Controls: Night Trial 4 354/354 and night 1,450/1,450 byte-identical, timestamps exact.
+- Impact: daytime evidence images, sharpness/JPEG gating, slot selection, contact sheets and evidence timestamps
+  are unreliable. Appearance features are **not** affected (read from Stage 2b by detection key). Other seeking code
+  (`core/frame_reader.py`, `detection/detect.py`, `preprocessing/video_inspector.py`) is outside the identity path
+  and was not verified.
+- Smallest repair (Task 4.1): read frames by one sequential decode pass (collect the shortlisted `(frame_id, det)`
+  candidates for pending tracklets first, then decode forward once), never by frame-index seek; bump
+  `CROP_SCHEMA_VERSION` so the evidence fingerprint invalidates existing checkpoints; regenerate the daytime evidence
+  through the background job. Regression tests: a capture double whose seek returns a different frame must not
+  change crops; CFR fixture output unchanged byte-for-byte; manifest SHA deterministic.
+
+### 19.7 D20 — mixed media-time bases (VERIFIED_DEFECT on VFR video; explains O-1)
+
+Time bases: tracklet index / Stage 9 extents / genuine-retention index = `frame_id / container fps`; evidence
+sample timestamps = decoder PTS after a seek (`decoder_pts`, else `frame/fps`); `TrackletSpanSummary` takes
+min/max over **both** (evidence PTS and index extent); `genuine_temporal_gap_seconds` = query `first_seen`
+(mixed) − last genuine `frame/fps`. On the daytime video true PTS − `frame/fps` ranges −0.25…+1.54 s (median
++0.69 s); on the 30 fps videos it is exactly 0. Together with D19's wrong-frame PTS this produces the 29.98 s
+(full) vs 30.47 s (genuine) discrepancy. Separate task (4.2, after 4.1): one sequential pass per job writes a
+frame→PTS table; tracklet index, retention, evidence and spans use it; bump the reconciliation algorithm version
+(window decisions near 30 s can change on VFR video). No temporal semantics changed in 4A.
+
+### 19.8 Appearance discrimination (unlabelled; no accuracy claim)
+
+| Candidates (RETROSPECTIVE) | Night `recon_307649e7…` | Day `recon_02ff792d…` | Night Trial 4 `recon_68bfb300…` |
+|---|---|---|---|
+| Similarity p5 / p25 / p50 / p75 / p95 | 0.660 / 0.794 / 0.859 / 0.915 / 0.963 | 0.521 / 0.735 / 0.802 / 0.843 / 0.896 | 0.683 / 0.749 / 0.807 / 0.872 / 0.929 |
+| Top-1 − top-2 margin p10 / p50 / p90 | 0.002 / 0.014 / 0.050 | 0.004 / 0.025 / 0.085 | 0.003 / 0.019 / 0.082 |
+| Multi-candidate queries with margin < 0.02 | 297 / 475 (62.5 %) | 57 / 132 (43 %) | 55 / 103 (53 %) |
+| Ambiguous candidates | 804 / 2,371 | 180 / 644 | 154 / 507 |
+
+Scores are concentrated and margins small: appearance alone rarely separates the top candidates, consistent with a
+single global descriptor without part masking. Differences between videos are not attributable to day/night alone
+(resolution, eligibility, player count and duration differ).
+
+### 19.9 Small-player evidence (daytime)
+
+Genuine Stage 9 rows by box height (rows / valid Stage 2b embeddings): <48 px 3,364/0 · 48–64 5,803/0 · 64–80
+8,446/18 · 80–96 8,544/716 · 96–128 10,397/9,785 · 128–192 8,953/8,940 · ≥192 4,157/4,156. Stage 2b's own
+`REID_MIN_BBOX_H` gate (raw NMS box) already skipped 31,569 daytime rows (`below_min_height`). 293 / 444 tracklets
+have no genuine row ≥ 96 px (max height 80–96: 74, 64–80: 131, < 64: 88); 30 of the no-eligible tracklets do have
+a valid embedding (raw-vs-smoothed box height), but none has a row ≥ 96 px. **Lowering only the evidence gate to 80
+or 64 px would not add appearance evidence**: those detections have no Stage 2b embedding. Evaluating 80/64 px would
+need (1) a Stage 2b re-run for those detections with a lowered producer gate (GPU, owner-authorised), (2) independently
+labelled identities on the daytime match, and (3) a pre-registered comparison of retrieval quality per height band.
+The 96 px policy is unchanged.
+
+### 19.10 Multi-cue readiness (research components, not on the production path)
+
+- `candidate_generator.estimate_tracklet_velocity` / `build_tracklet_summary`: Theil–Sen terminal velocity in
+  **px/frame** over genuine observations, entry/exit boxes — reusable as shadow features with reliability flags; assumes
+  uniform frame time (breaks on VFR without D20); `fps` default 25 must be passed explicitly.
+- `multi_cue_fusion.MultiCueFeatureExtractor`: spatial (IoU / displacement), motion (velocity consistency, direction
+  cosine), temporal, quality features — pixel space, **no camera-motion compensation or calibration** (only Stage 7
+  optical-flow backfill estimates motion), so displacement-based plausibility is not physically meaningful on panning
+  footage; no impossible-motion thresholds should be derived from raw pixels.
+- `identity_reconciliation.ComponentConflictValidator` (transitive hard cannot-link check) and
+  `BipartiteAssignmentSolver`: small and directly reusable (Phase 5).
+- Team affiliation: not available (no production team classifier; the checkpoint's team/role heads are not loaded;
+  rosters have 0 players). Jersey numbers: research OCR probes only (`scripts/probe_bpbreid/jersey_*`), no production
+  cue. Boundary entry/exit: derivable from Stage 9 boxes vs frame size; not implemented.
