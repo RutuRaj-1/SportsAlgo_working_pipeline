@@ -472,24 +472,19 @@ roster; a confirm action on a cannot-link pair stays disabled.
 
 ---
 
-## Next task (Phase 4: 4A done; 4.1 next, not started)
+## Next task (Phase 4: 4A and 4.1 done; 4.2 next, not started)
 
-**4A — DONE (diagnostic, audit §19).** Visibility is lost inside the model: the production Swin6 candidate
-checkpoint's pixel/visibility head predicts background everywhere (UNSUPPORTED_BY_CHECKPOINT); the six "part"
-embeddings are near-identical, so appearance is effectively one global descriptor. No production visibility fix.
-Two new defects found: D19 (evidence crops read from the wrong frame on VFR video) and D20 (mixed media-time bases).
+**4A — DONE (diagnostic, audit §19).** Degenerate visibility head (UNSUPPORTED_BY_CHECKPOINT); parts near-identical.
+
+**4.1 — DONE (audit §20).** D19 fixed: evidence crops come from one frame-accurate sequential decode pass;
+`extraction_algorithm` / crop schema 1.1.0 provenance; seek-era manifests, checkpoints and completed jobs are never
+reused; daytime evidence regenerated (472/472 crops verified exact) with memory refreshed and a new RETROSPECTIVE run.
+Night evidence keeps `frame_index_seek_v1` provenance (verified exact) and is re-extracted on its next generation run.
 
 Recommended sequence (each needs approval):
-1. **4.1 — Fix D19.** `tracklet_crops`: one forward sequential decode over shortlisted candidates instead of
-   frame-index seeks; bump `CROP_SCHEMA_VERSION`; regression tests (seek-lying capture double; CFR byte-identity;
-   deterministic manifest SHA); regenerate the daytime evidence via the background job (authorised write).
-2. **4.2 — Fix D20.** Per-job frame→PTS table from one sequential pass; tracklet index, genuine retention, evidence
-   timestamps and spans use it; bump the reconciliation algorithm version; re-run the three matches' reconciliation.
-3. **Phase 7 pilot (human):** blind ground-truth annotation of Night Trial 4 — required before any ranking change can
-   be evaluated.
-4. **4B — multi-cue shadow features:** reuse `candidate_generator` velocity/summary and `multi_cue_fusion` features
-   as reliability-flagged, shadow-only diagnostics (pixel space, no camera compensation; short gaps only); add
-   boundary entry/exit; no ranking change until evaluated against the pilot ground truth.
-5. **Owner decision (appearance):** obtain the session-29 swin6 checkpoints and re-run
-   `scripts/probe_bpbreid/p4a_visibility_probe.py`, or retrain with valid part masks; optionally evaluate storing the
-   checkpoint's `bn_foreg` embedding (its configured test embedding) — measured, not assumed.
+1. **4.2 — Fix D20.** Per-job frame→PTS table from one sequential pass; tracklet index extents, genuine retention,
+   evidence timestamps and spans use it; bump the reconciliation algorithm version; re-run reconciliation on the three
+   matches (and optionally re-extract night evidence to `sequential_decode_v2`).
+2. **Phase 7 pilot (human):** blind ground-truth annotation of Night Trial 4.
+3. **4B — multi-cue shadow features** (motion/spatial, reliability-flagged; no ranking change until evaluated).
+4. **Owner decision (appearance):** session-29 checkpoints or retraining; optional `bn_foreg` evaluation.

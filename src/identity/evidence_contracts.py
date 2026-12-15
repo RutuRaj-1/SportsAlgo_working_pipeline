@@ -109,11 +109,18 @@ class TrackletEvidence(BaseModel):
         return self
 
 
+# D19 (Phase 4.1): how crop pixels were read. Manifests written before 4.1 carry no field and default to the
+# defective frame-index seek; they stay readable but are never reused as corrected evidence.
+ExtractionAlgorithm = Literal["frame_index_seek_v1", "sequential_decode_v2"]
+CURRENT_EXTRACTION_ALGORITHM = "sequential_decode_v2"
+
+
 class EvidenceManifest(BaseModel):
     schema_version: Literal["1.0.0"] = "1.0.0"
     match_id: str
     job_id: str
     sources: EvidenceSources
+    extraction_algorithm: ExtractionAlgorithm = "frame_index_seek_v1"
     policy: EvidencePolicy
     tracklet_count: int = Field(ge=0)
     crop_count: int = Field(ge=0)

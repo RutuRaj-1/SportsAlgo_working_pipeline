@@ -1224,3 +1224,108 @@ The 96 px policy is unchanged.
 - Team affiliation: not available (no production team classifier; the checkpoint's team/role heads are not loaded;
   rosters have 0 players). Jersey numbers: research OCR probes only (`scripts/probe_bpbreid/jersey_*`), no production
   cue. Boundary entry/exit: derivable from Stage 9 boxes vs frame size; not implemented.
+
+## 20. Phase 4.1 result (2026-12-15): D19 fixed — frame-accurate sequential evidence extraction
+
+### 20.1 Root cause and fix
+
+Root cause (audit §19.6): `tracklet_crops._read_frame` reached each candidate frame with
+`VideoCapture.set(CAP_PROP_POS_FRAMES, frame_id)`; on variable-frame-rate H.264 the decoder returned another frame
+while `get(CAP_PROP_POS_FRAMES)` still reported `frame_id + 1`, so the guard passed. Stage 1 (`_FrameDecodeThread`)
+and Stage 2b number frames by sequential `read()` from 0.
+
+Fix (`src/identity/tracklet_crops.py`): `_read_frame` removed. New `iter_requested_frames(capture, frame_ids)`
+decodes forward with `read()` only, counting from 0, and yields each requested frame with the decoder timestamp of
+*that* frame; once the decoder stops, every remaining request yields `None` (explicit `FRAME_DECODE_FAILED`, no
+neighbouring-frame substitution, no further counting). `extract_tracklet_crops` now builds all pending shortlists
+first (no pixels needed), runs **one** sequential pass for the job, evaluates quality gates / JPEG on the correct
+frame (`_evaluate_crop(candidate, frame, pts, fps, policy)`), and finalises each tracklet (select, write, checkpoint)
+as soon as the decoder passes its last shortlisted frame, so only crops of still-open tracklets are held in memory.
+Selection policy, 96 px gate, confidence, sharpness, crop limit, synthetic exclusion, embeddings and visibility are
+unchanged.
+
+### 20.2 Provenance, schema and invalidation
+
+- `EvidenceManifest.extraction_algorithm` (new, in the hashed content): `sequential_decode_v2` for corrected evidence;
+  manifests written before 4.1 have no field and read as `frame_index_seek_v1` (still loadable).
+- `CROP_SCHEMA_VERSION` 1.0.0 → 1.1.0 and the algorithm are in the checkpoint fingerprint: seek-era checkpoints live
+  under another fingerprint and are never reused. `_reusable_manifest` refuses `frame_index_seek_v1` manifests.
+- The generation job's submission fingerprint includes `{algorithm, crop_schema}`, so a completed seek-era job never
+  satisfies a new submission (new execution instead of 200 `REUSED_COMPLETED`).
+- The corrected manifest has new bytes → memory inputs change → memory refresh (FULL_REBUILD); old reconciliation
+  runs report `STALE_EVIDENCE_MANIFEST` (root cause); historical runs, crops and checkpoints are kept.
+- D15 preserved: timings stay out of the manifest; identical inputs → identical SHA (verified across a scratch copy,
+  the background job and an in-process re-run: `46a26898…` three times).
+- Night evidence (CFR, verified exact in §19.6) keeps `frame_index_seek_v1` provenance and stays usable by memory and
+  reconciliation; it is **not** relabelled as corrected. Migration policy: the next generation submission for those
+  jobs re-extracts with `sequential_decode_v2` (expected byte-identical crops, as shown for Night Trial 4 below).
+
+### 20.3 Tests (`tests/test_evidence_frame_alignment.py`, 7) and replaced test
+
+Real MP4 fixture with unique per-frame texture and a blank frame; every published crop checked against an
+independent sequential decode. `SeekLyingCapture` reproduces the measured VFR defect (seek lands 3 frames early while
+reporting the requested index; no ffmpeg/PyAV is available to author a true VFR file): the old seek logic returns
+wrong pixels, the extractor performs 0 seeks, one capture and ≤ N+1 reads, and all crops match. Also covered: CFR
+alignment, detection-key / bbox / Stage 2b correspondence, shared frames, sparse frames, input-order independence and
+deterministic SHA, missing frame (no substitution, `FRAME_DECODE_FAILED`), BLURRY gate on the correct (blank) frame,
+synthetic-only, seek-era manifest/checkpoint/job non-reuse, and memory → STALE / run → `STALE_EVIDENCE_MANIFEST` on
+publication. `test_video_evidence_sampling.py::test_crop_seek_rejects_wrong_frame_position` (tested the removed
+seek guard) was replaced by `test_crop_frames_are_read_sequentially_without_substitution`. Restart/resume:
+`test_identity_generation_jobs.py::test_c_d_i…` (killed real worker, resume, no duplicates, SHA equality) passes on
+the new path.
+
+### 20.4 Scratch-copy validation (daytime, before touching the real store)
+
+Production API + runner + worker on a scratch copy: 202 in 0.149 s; worker 103.6 s (sources 75.4 s, tracklet
+evidence 21.0 s vs 87.3 s with seeks); 472 crops; memory READY; old run `STALE_EVIDENCE_MANIFEST`; new run HEALTHY.
+Independent sequential verification (`p4a_crop_alignment.py`): **472 / 472 exact, 0 wrong frame, 0 unverifiable**,
+timestamps = sequential decoder PTS exactly; 0 detection-key / bbox mismatches; 0 synthetic samples. In-process
+measurement: exactly **2,652 decoder reads for 2,652 frames** (one pass, 0 seeks); Python allocation peak 70.3 MB
+(tracemalloc; process peak working set not measured — the venv launcher stub hides the worker process).
+
+Night Trial 4 (CFR) scratch regression: corrected extraction 54.2 s, 354 → 354 crops, tracklets and crop SHAs
+identical, only `extraction_algorithm` differs; 354/354 aligned. Night `5e40ba80`: not regenerated (1,450/1,450 exact
+in §19.6).
+
+### 20.5 Operational daytime regeneration (`match_9eacf882/job_b582a02f`, authorised)
+
+Pre-flight: 0 review events, 0 ground-truth files; backup of the previous derived state at
+`matches/match_9eacf882/identity_backups/pre_phase41_seek_v1/` (outputs identity dir, identity memory, identity jobs,
+latest-run pointer; 17 MB); 159 protected files hashed. Generation job `igj_78b808e0bc5fc4df9ac6` (202 in 0.14 s,
+worker 122.4 s: sources 91.2, tracklet evidence 23.6, validation 2.3, index 1.6, memory 3.6) → manifest
+`46a26898221e7d33…` (`sequential_decode_v2`), identical to the scratch run. Verification on the real store:
+472 / 472 exact, timestamps exact. Reconciliation job → `recon_ba0e1c143aacf1cd` (job 17.5 s; worker 10.7 s), HEALTHY /
+CURRENT; previous `recon_02ff792dbc41377d` = `STALE_EVIDENCE_MANIFEST` (kept). After: protected hashes unchanged
+(videos, Stage 1–9, lineage, pipeline manifests, reviews, roster, knowledge, preprocessing, references, models),
+0 files removed, changes only in the daytime match's identity jobs / memory / reconciliation / locks / job identity
+outputs.
+
+| Daytime | Phase 3D (seek) | Phase 4.1 (corrected) |
+|---|---|---|
+| Evidence manifest | `609cd706…` `frame_index_seek_v1` | `46a26898…` `sequential_decode_v2` |
+| Crops / wrong-frame crops | 465 / 439 | 472 / 0 |
+| READY / NO_ELIGIBLE tracklets | 151 / 293 | 151 / 293 (no tracklet changed status) |
+| Selected observations | — | 252 kept, 213 removed, 220 added |
+| BLURRY / temporal-diversity / appearance-diversity / crop-limit rejections | 78 / 601 / 147 / 82 | 7 / 626 / 169 / 99 |
+| Memory | `17759c7e…`, quarantine 758, replay 465 | `8e6df412…`, quarantine 765, replay 472 |
+| Candidates / queries / coverage | 644 / 133 / 88.1 % | 644 / 133 / 88.1 % |
+| Candidate pairs common / replaced | — | 496 / 148 (score Δ median 0.0, max 0.19; rank changed on 259 common) |
+| Ambiguous | 180 | 186 |
+| Exclusions (overlap / no-embedding) | 1,964 (1,671 / 293) | 1,898 (1,605 / 293) |
+| Co-present candidates | 0 | 0 |
+| Full-extent gap buckets 0–2/2–5/5–10/10–15/15–20/20–30/≥30 | 74/88/134/88/103/157/0 | 69/95/132/97/96/155/0 |
+| Genuine gap buckets (same order) | 74/87/135/88/103/156/1 | 63/90/139/96/96/153/7 |
+| Generation worker / reconciliation job | 163 s / 16.2 s | 122 s / 17.5 s |
+
+Changes come from correct pixels (quality gates, slot selection) and correct decoder timestamps entering tracklet
+spans; they are not an accuracy measurement (`NOT_MEASURED`).
+
+### 20.6 Remaining D20 dependency (not changed in 4.1)
+
+Evidence timestamps are now the decoder PTS of the correct frame; tracklet-index extents, genuine-retention and the
+window still use `frame_id / fps`. On this VFR video those differ by −0.25…+1.54 s (median +0.69 s), and
+`TrackletSpanSummary` mixes both (min/max), which shifts overlap exclusions (−66) and produces 7 candidates whose
+*diagnostic* genuine gap exceeds 30 s while the enforced full-extent gap stays ≤ 30 s. Phase 4.2 needs: a per-job
+frame→PTS table from one sequential pass (the same `iter_requested_frames` order), used by `tracklet_layer`
+(extents), `_build_genuine_retention`, `_extract_tracklet_span` and evidence timestamps; a reconciliation algorithm
+version bump; re-runs on the three matches. CFR videos are unaffected (PTS = frame/fps exactly).

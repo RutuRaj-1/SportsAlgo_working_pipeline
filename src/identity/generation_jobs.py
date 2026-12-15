@@ -196,6 +196,13 @@ def match_source_digest(store: LocalStorageService, match_id: str) -> Dict[str, 
     }
 
 
+def _extraction_version() -> Dict[str, str]:
+    from . import tracklet_crops
+    from .evidence_contracts import CURRENT_EXTRACTION_ALGORITHM
+
+    return {"algorithm": CURRENT_EXTRACTION_ALGORITHM, "crop_schema": tracklet_crops.CROP_SCHEMA_VERSION}
+
+
 def submission_fingerprint(store: LocalStorageService, match_id: str, source_job_id: str,
                            config: IdentityGenerationConfig) -> Tuple[str, Dict[str, Any]]:
     job = store.get_job(source_job_id, match_id=match_id)
@@ -209,6 +216,9 @@ def submission_fingerprint(store: LocalStorageService, match_id: str, source_job
         "effective_config_sha256": artifact_hash(output / "effective_config.json"),
         "stage_9_size_bytes": (output / STAGE9).stat().st_size if (output / STAGE9).is_file() else None,
         **match_source_digest(store, match_id),
+        # D19 (4.1): a changed extraction algorithm / crop schema is a new execution, never reuse of a job whose
+        # evidence was produced by the previous (frame-index seek) extractor.
+        "evidence_extraction": _extraction_version(),
         "request": config.model_dump(mode="json", exclude={"job_id"}),
     }
     return hashlib.sha256(_canonical(provenance)).hexdigest(), provenance

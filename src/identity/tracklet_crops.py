@@ -19,12 +19,13 @@ from src.storage.local_store import StorageConflictError, StorageValidationError
 
 from .contact_sheets import write_contact_sheets
 from .evidence_contracts import (
-    EVIDENCE_MANIFEST, EvidenceManifest, EvidencePolicy, EvidenceSample, TrackletEvidence,
+    CURRENT_EXTRACTION_ALGORITHM, EVIDENCE_MANIFEST, EvidenceManifest, EvidencePolicy, EvidenceSample,
+    TrackletEvidence,
 )
 from .evidence_provenance import STAGE2B, STAGE9, read_job_sources
 from .tracklet_layer import make_tracklet_id
 
-CROP_SCHEMA_VERSION = "1.0.0"
+CROP_SCHEMA_VERSION = "1.1.0"  # 1.1.0: frame-accurate sequential decode (D19); 1.0.0 crops came from seeks
 REGIONS = ("early", "middle", "late")
 
 
@@ -147,16 +148,34 @@ def _shortlist(observations, features, valid_keys, limit, rejected):
     return output
 
 
-def _read_frame(capture, frame_id):
-    if not capture.set(cv2.CAP_PROP_POS_FRAMES, frame_id):
-        return None
-    ok, frame = capture.read()
-    if not ok or frame is None or not frame.size or capture.get(cv2.CAP_PROP_POS_FRAMES) != frame_id + 1:
-        return None
-    return frame
+def iter_requested_frames(capture, frame_ids):
+    """Yield ``(frame_id, frame_or_None, decoder_seconds)`` for each requested frame in ascending order.
+
+    D19: frames are reached ONLY by decoding forward with ``read()`` from the start, counting frames from 0 exactly
+    like Stage 1 (``_FrameDecodeThread``) and Stage 2b. OpenCV frame-index seeking (``CAP_PROP_POS_FRAMES``) is never
+    used: on variable-frame-rate video it returns another frame while reporting the requested index. If the decoder
+    stops before a requested frame, that frame and every later one yield ``None`` (no neighbouring-frame
+    substitution, and no continued counting after a failed read, which could desynchronise indices).
+    """
+    index = -1
+    exhausted = False
+    for frame_id in sorted(set(int(f) for f in frame_ids)):
+        frame = None
+        while not exhausted and index < frame_id:
+            ok, image = capture.read()
+            if not ok or image is None or not image.size:
+                exhausted = True
+                break
+            index += 1
+            if index == frame_id:
+                frame = image
+        seconds = capture.get(cv2.CAP_PROP_POS_MSEC) / 1000 if frame is not None else float("nan")
+        yield frame_id, frame, seconds
 
 
-def _evaluate_crop(candidate, frame, capture, fps, policy):
+def _evaluate_crop(candidate, frame, pts, fps, policy):
+    """Quality gates and JPEG encode on the decoded frame of ``candidate.frame_id``; ``pts`` is that frame's decoder
+    timestamp (seconds) from the sequential pass."""
     x1, y1, x2, y2 = candidate.bbox
     left, top, right, bottom = math.floor(x1), math.floor(y1), math.ceil(x2), math.ceil(y2)
     height, width = frame.shape[:2]
@@ -173,7 +192,6 @@ def _evaluate_crop(candidate, frame, capture, fps, policy):
         scale = preview_max_dim / max(crop.shape[:2])
         crop = cv2.resize(crop, (max(1, round(candidate.width * scale)), max(1, round(candidate.height * scale))),
                           interpolation=cv2.INTER_AREA)
-    pts = capture.get(cv2.CAP_PROP_POS_MSEC) / 1000
     if math.isfinite(pts) and (pts > 0 or (pts == 0 and candidate.frame_id == 0)):
         candidate.timestamp, candidate.timestamp_source = pts, "decoder_pts"
     elif fps > 0 and math.isfinite(fps):
@@ -302,6 +320,7 @@ def evidence_fingerprint(sources, policy) -> str:
     """
     return hashlib.sha256(_canonical({
         "crop_schema": CROP_SCHEMA_VERSION, "checkpoint_schema": CHECKPOINT_SCHEMA_VERSION,
+        "extraction_algorithm": CURRENT_EXTRACTION_ALGORITHM,
         "sources": sources.model_dump(mode="json"), "policy": policy.model_dump(mode="json"),
     })).hexdigest()
 
@@ -351,8 +370,9 @@ def _reusable_manifest(output, sources, policy):
         manifest = EvidenceManifest.model_validate_json(path.read_bytes())
     except ValueError:
         return None
-    if manifest.sources != sources or manifest.policy != policy:
-        return None
+    if (manifest.sources != sources or manifest.policy != policy
+            or manifest.extraction_algorithm != CURRENT_EXTRACTION_ALGORITHM):
+        return None  # D19: evidence extracted by frame-index seek is never reused as corrected evidence
     # It must cover exactly the Stage 9 tracklets (same verified stage hash, but never trust a partial manifest).
     track_ids = pd.read_parquet(output / STAGE9, columns=["track_id"])["track_id"].unique()
     if sorted(make_tracklet_id(int(track_id)) for track_id in track_ids) != sorted(
@@ -384,7 +404,10 @@ def extract_tracklet_crops(match_id, job_id, *, max_crops_per_track=5, preview_m
     crops all verify is reused unchanged. Crop paths are content-addressed, so a re-processed tracklet never
     duplicates files. The manifest's ``sampling_seconds``/``extraction_seconds`` are written as 0.0 so identical
     inputs give an identical manifest SHA (D15); real timings go to ``identity/evidence_run_metrics.json``.
-    Recovery re-reads video frames for unfinished tracklets (seek by frame index); it does not resume a decoder.
+    Frames are read by ONE forward sequential decode pass over all shortlisted candidates (D19: never by frame-index
+    seek, which is wrong on variable-frame-rate video); a resumed run decodes from the start again up to the last
+    frame still needed, while verified checkpointed tracklets are not re-processed. Manifests record
+    ``extraction_algorithm``; seek-era manifests are never reused.
     """
     started = perf_counter()
     store = store or get_local_store()
@@ -456,6 +479,11 @@ def extract_tracklet_crops(match_id, job_id, *, max_crops_per_track=5, preview_m
         step = max(1, total // 20)
         done = len(tracks)
         report("tracklet_evidence", done, total, {"tracklets_reused": len(tracks)})
+        # D19: shortlists need no pixels, so build them all first, then read every candidate frame in ONE
+        # sequential decode pass. A tracklet is finalised (selected, written, checkpointed) as soon as the decoder
+        # passes its last shortlisted frame, so only crops of still-open tracklets are held in memory.
+        open_tracks = {}
+        by_frame = {}
         for track_id in pending:
             genuine, observations, rejected = plans[track_id]
             if not verified:
@@ -463,39 +491,61 @@ def extract_tracklet_crops(match_id, job_id, *, max_crops_per_track=5, preview_m
                 if count:
                     rejected["FEATURE_PROVENANCE_" + sources.feature_provenance_status] += count
                 observations = []
-            shortlist = _shortlist(observations, features, valid_keys, policy.candidates_per_region, rejected)
-            eligible = []
-            for candidate in sorted(shortlist, key=lambda item: item.frame_id):
-                before = perf_counter()
-                frame = _read_frame(capture, candidate.frame_id)
-                reason = "FRAME_DECODE_FAILED" if frame is None else _evaluate_crop(candidate, frame, capture, fps, policy)
-                del frame
-                image_seconds += perf_counter() - before
-                if reason:
-                    rejected[reason] += 1
-                else:
-                    eligible.append(candidate)
+            shortlist = sorted(_shortlist(observations, features, valid_keys, policy.candidates_per_region, rejected),
+                               key=lambda item: (item.frame_id, item.det_idx))
+            open_tracks[track_id] = {"genuine": genuine, "rejected": rejected, "examined": len(shortlist),
+                                     "eligible": [], "remaining": len(shortlist)}
+            for candidate in shortlist:
+                by_frame.setdefault(candidate.frame_id, []).append((track_id, candidate))
+
+        def finalise(track_id):
+            nonlocal done, image_seconds
+            state = open_tracks.pop(track_id)
+            rejected = state["rejected"]
             samples = []
             tid = make_tracklet_id(track_id)
-            for slot, candidate in _select(eligible, policy, rejected):
+            for slot, candidate in _select(state["eligible"], policy, rejected):
                 before = perf_counter()
                 try:
                     samples.append(_write_sample(output, tid, track_id, slot, candidate))
                 except OSError:
                     rejected["JPEG_WRITE_FAILED"] += 1
                 image_seconds += perf_counter() - before
+            genuine = state["genuine"]
             status = "READY" if samples else "NO_ELIGIBLE_OBSERVATIONS" if genuine else "NO_GENUINE_OBSERVATIONS"
             track = TrackletEvidence(tracklet_id=tid, source_track_id=track_id, evidence_status=status,
                                      crop_count=len(samples), samples=samples,
                                      # sorted: fresh and checkpoint-restored tracklets serialise identically
                                      rejected_observation_counts=dict(sorted(rejected.items())))
-            _write_checkpoint(checkpoint_dir, fingerprint, track, len(shortlist))
-            tracks[track_id], examined_by_track[track_id] = track, len(shortlist)
+            _write_checkpoint(checkpoint_dir, fingerprint, track, state["examined"])
+            tracks[track_id], examined_by_track[track_id] = track, state["examined"]
             reuse["tracklets_processed"] += 1
             done += 1
             if done % step == 0 or done == total:
                 report("tracklet_evidence", done, total, {"tracklets_reused": reuse["tracklets_reused"],
                                                           "tracklets_processed": reuse["tracklets_processed"]})
+
+        for track_id in [t for t, state in open_tracks.items() if state["remaining"] == 0]:
+            finalise(track_id)
+        for frame_id, frame, pts in iter_requested_frames(capture, by_frame):
+            before = perf_counter()
+            for track_id, candidate in sorted(by_frame.pop(frame_id), key=lambda item: (item[0], item[1].det_idx)):
+                state = open_tracks[track_id]
+                reason = ("FRAME_DECODE_FAILED" if frame is None
+                          else _evaluate_crop(candidate, frame, pts, fps, policy))
+                if reason:
+                    state["rejected"][reason] += 1
+                else:
+                    state["eligible"].append(candidate)
+                state["remaining"] -= 1
+                if state["remaining"] == 0:
+                    image_seconds += perf_counter() - before
+                    finalise(track_id)
+                    before = perf_counter()
+            del frame
+            image_seconds += perf_counter() - before
+        if open_tracks:  # every shortlisted frame is yielded exactly once; anything left is a logic error
+            raise StorageConflictError(f"Evidence extraction left {len(open_tracks)} tracklets unfinished.")
     finally:
         capture.release()
     ordered = [tracks[track_id] for track_id in plans]
@@ -506,6 +556,7 @@ def extract_tracklet_crops(match_id, job_id, *, max_crops_per_track=5, preview_m
         totals.update(track.rejected_observation_counts)
     manifest = EvidenceManifest(
         match_id=match_id, job_id=job_id, sources=sources, policy=policy, tracklets=ordered,
+        extraction_algorithm=CURRENT_EXTRACTION_ALGORITHM,
         tracklet_count=len(ordered), crop_count=sum(track.crop_count for track in ordered),
         candidates_examined=sum(examined_by_track.values()), extraction_seconds=0.0, sampling_seconds=0.0,
         crop_size_bytes=sum(sample.file_size_bytes for track in ordered for sample in track.samples),

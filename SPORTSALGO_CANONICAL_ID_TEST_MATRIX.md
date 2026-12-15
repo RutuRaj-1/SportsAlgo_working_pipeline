@@ -196,6 +196,26 @@ prototypes and a static reference). Gallery work is counted by wrapping `load_tr
 | T-3.4 | I | Two processes write reviews concurrently | No lost or interleaved audit lines; both events present — **Pass (Task 3.3)** |
 | T-3.5 | I | Synthetic-only tracklet | `NO_GENUINE_OBSERVATIONS`; never in the gallery — **Pass (Task 3.1)** |
 
+### Phase 4.1: D19 frame-accurate evidence extraction
+
+File: `tests/test_evidence_frame_alignment.py` (7 tests). Reference = independent sequential decode with production
+crop geometry/JPEG; `SeekLyingCapture` reproduces the VFR seek defect.
+
+| ID | Test | Pass condition | Result |
+|---|---|---|---|
+| T-4.1A/M | `test_a_m_vfr_seek_defect…` | old seek logic returns wrong pixels under the lying capture; extractor: 1 capture, 0 seeks, ≤ N+1 reads, all crops = reference, decoder PTS exact | Pass |
+| T-4.1B–E | `test_b_c_d_e_cfr_alignment…` | CFR crops = reference; sample key/bbox = Stage 9 row, key valid in Stage 2b; shared-frame crops exact; sparse frames 3/95 | Pass |
+| T-4.1F/L | `test_f_l_input_order…` | shuffled Stage 9 → identical tracklets; re-run → identical manifest SHA | Pass |
+| T-4.1G–I | `test_g_h_i…` | frame 120 (beyond video) → `FRAME_DECODE_FAILED`, no substitute; blank frame → BLURRY, not selected; synthetic-only → `NO_GENUINE_OBSERVATIONS` | Pass |
+| T-4.1J | `test_j_seek_era_manifests…` | seek-era manifest readable but not reused; rebuilt from v2 checkpoints to the corrected bytes; old crop schema → different fingerprint | Pass |
+| T-4.1J2 | `test_j_corrected_evidence_invalidates…` | memory on seek-era evidence → STALE after correction; old run `STALE_EVIDENCE_MANIFEST`; new run ID; history kept | Pass |
+| T-4.1J3 | `test_j_completed_generation_job…` | job fingerprint includes `{algorithm, crop_schema}`; seek-era key ≠ current | Pass |
+| T-4.1K | `test_identity_generation_jobs.py::test_c_d_i…` | killed worker → resume on the new path; no duplicate crops; SHA = uninterrupted | Pass |
+
+Replaced: `test_video_evidence_sampling.py::test_crop_seek_rejects_wrong_frame_position` →
+`test_crop_frames_are_read_sequentially_without_substitution` (the seek guard no longer exists).
+Real-video acceptance (scratch then operational daytime; Night Trial 4 scratch CFR regression): audit §20.
+
 ### Phase 4A: diagnostics executed (no production code change; no new pytest)
 
 Read-only probes on scratch copies (audit §19). Scripts in `scripts/probe_bpbreid/`: `p4a_visibility_probe.py`,

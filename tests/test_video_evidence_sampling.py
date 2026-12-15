@@ -15,7 +15,7 @@ from src.detection.detector_adapter import detect_video_batched
 from src.identity.contact_sheets import write_contact_sheets
 from src.identity.evidence_contracts import EVIDENCE_MANIFEST, ContactManifest, EvidenceManifest, EvidencePolicy, contact_manifest_path
 from src.identity.evidence_provenance import artifact_hash
-from src.identity.tracklet_crops import _feature_rows, _read_frame, extract_tracklet_crops
+from src.identity.tracklet_crops import _feature_rows, extract_tracklet_crops, iter_requested_frames
 from src.pipeline.context_snapshots import CONTEXT_MANIFEST, ContextManifest, ContextSampler, scheduled_frames
 from src.pipeline.job_config import PipelineParametersInput
 from src.storage import LocalStorageService
@@ -159,19 +159,31 @@ def test_ambiguous_or_malformed_features_cannot_displace_valid_candidates(tmp_pa
         assert indexed.keys() == valid == {(2, 1)}
 
 
-def test_crop_seek_rejects_wrong_frame_position():
+def test_crop_frames_are_read_sequentially_without_substitution():
+    """Replaces the former seek-guard test (D19 removed frame-index seeking): frames are reached only by read(),
+    counted from 0, and a frame the decoder cannot produce is reported as missing, never substituted."""
     class Capture:
+        def __init__(self, available):
+            self.available, self.reads = available, 0
+
         def set(self, *_):
-            return True
+            raise AssertionError("evidence extraction must never seek")
 
         def read(self):
-            return True, np.ones((4, 4, 3), np.uint8)
+            self.reads += 1
+            if self.reads > self.available:
+                return False, None
+            return True, np.full((4, 4, 3), self.reads - 1, np.uint8)
 
         def get(self, _):
-            return 7
+            return (self.reads - 1) * 40.0
 
-    assert _read_frame(Capture(), 5) is None
-    assert _read_frame(Capture(), 6) is not None
+    capture = Capture(available=7)
+    out = list(iter_requested_frames(capture, [6, 2, 2, 9]))
+    assert [fid for fid, _, _ in out] == [2, 6, 9]
+    assert int(out[0][1][0, 0, 0]) == 2 and int(out[1][1][0, 0, 0]) == 6
+    assert out[2][1] is None  # beyond the stream: missing, not the last decodable frame
+    assert out[1][2] == 0.24 and capture.reads == 8
 
 
 def test_quality_gates_determinism_reuse_and_contact_pages(evidence_job, monkeypatch, record_property):

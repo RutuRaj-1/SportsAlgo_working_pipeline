@@ -1,6 +1,6 @@
 # SportsAlgo Canonical Player Identity Backend: Status
 
-Last updated: 2026-12-15 (Phase 4A diagnostic complete). Branch `semiautomated-workflow`; Phase 0 baseline `07cb9ed`.
+Last updated: 2026-12-15 (Phase 4.1 complete: D19 fixed). Branch `semiautomated-workflow`; Phase 0 baseline `07cb9ed`.
 Update this file whenever a plan task lands: task ID, commit, tests run, and result.
 
 ## Current phase
@@ -8,7 +8,13 @@ Update this file whenever a plan task lands: task ID, commit, tests run, and res
 **Phase 1: complete** (`ac645b3`). **Phase 2: complete** — 2.1 (`e815d45`), 2.2 (`aa1186d`), 2.3 (`0da00f6`),
 2.4 (`f7d55ab`). **Phase 3: Task 3.3 complete** (`c35179b`, implemented before 3.1 on purpose); **Task 3.1
 complete** (`57e81cb`); **Phase 3C complete** (`c5f5d5f`); **Phase 3D complete** (3.2 backlog + 3.4 design).
-**Phase 3 complete.** **Phase 4A (visibility diagnostic) complete.** Next: **4.1 — fix D19** (plan), awaiting approval.
+**Phase 3 complete.** **Phase 4A (visibility diagnostic) complete.** **Phase 4.1 (D19) complete.** Next: **4.2 — fix
+D20** (plan), awaiting approval.
+
+Phase 4.1 delivered: evidence crops from one frame-accurate sequential decode pass (no seeks), `extraction_algorithm`
+provenance + crop schema 1.1.0, no reuse of seek-era evidence/checkpoints/jobs. Daytime evidence regenerated
+operationally: 472/472 crops verified exact (was 439/465 wrong), memory refreshed, new run `recon_ba0e1c143aacf1cd`,
+old run `STALE_EVIDENCE_MANIFEST` (kept); backup at `identity_backups/pre_phase41_seek_v1`. Audit §20.
 
 Phase 4A found: the production Swin6 candidate checkpoint's visibility head is degenerate (predicts background
 everywhere) — UNSUPPORTED_BY_CHECKPOINT, no pipeline defect; the six part embeddings are near-identical (one global
@@ -83,6 +89,8 @@ D2, D3, D6, D10 and the newly found D13. No canonical store, no new write paths 
 - `REAL_MATCH_REID_ACCURACY = NOT_MEASURED`.
 - Visibility masks: 1,450 of 1,450 evidence samples are `ALL_ZERO_UNAVAILABLE` (unmasked fallback, flagged).
 - Tests at Phase 0 baseline: Python 315 passed; frontend 15 passed; `tsc -b` exit 0.
+- Tests after Phase 4.1: Python 480 passed (473 + 7 new; 1 seek-guard test replaced), 0 failed; frontend
+  22 passed; `tsc -b` exit 0; `git diff --check` clean.
 - Phase 4A: diagnostics only (no production code change, no new pytest); checks run: diagnostic scripts on scratch
   stores, `py_compile`, `git diff --check`. Python suite not re-run (no source change since Phase 3D's 473 passed).
 - Tests after Phase 3D: Python 473 passed (468 + 5 new), 0 failed; frontend 22 passed; `tsc -b` exit 0; `git diff --check` clean.
@@ -134,7 +142,7 @@ Disconnected research implementations to reuse: `exp_det_track/candidate_generat
 | D16 | Medium | Windows concurrency: `resolve()` returned `\\?\` paths (false path-escape) and `os.replace`/reads hit transient sharing violations | 3C | Fixed (Phase 3C) |
 | D17 | Medium | Identity generation used `get_roster()`: rewrote roster/knowledge and marked preprocessing stale | 3D | Fixed (Phase 3D); already applied once to the two backlog matches (audit §18.2) |
 | D18 | Low | `GET /matches/{id}/roster` calls `get_roster()` (writes on a GET) | 6/9 | Open |
-| D19 | High | Evidence crops read by frame-index seek: wrong frame on VFR video (daytime: 439/465 crops, timestamps −0.8 s) | 4.1 | Open |
+| D19 | High | Evidence crops read by frame-index seek: wrong frame on VFR video (daytime: 439/465 crops, timestamps −0.8 s) | 4.1 | Fixed (Phase 4.1); daytime regenerated, 472/472 exact |
 | D20 | Medium | Mixed media-time bases (frame/fps vs decoder PTS) — up to 1.5 s error on VFR video | 4.2 | Open |
 | D11 | Low | Dead `src/identity.py` shadowed by package | later cleanup (needs user approval) | Open |
 | D12 | Info | Architecture doc out of date | 1 (doc) | Open |
@@ -147,7 +155,7 @@ Disconnected research implementations to reuse: `exp_det_track/candidate_generat
 | 1 | Domain models and persistence contracts | Done | T-1.1–T-1.7 pass; commit `ac645b3` (pushed) |
 | 2 | Hierarchical memory fixes | Done: 2.1 (`e815d45`), 2.2 (`aa1186d`), 2.3 (`0da00f6`), 2.4 (`f7d55ab`) | 2.1: 14 tests, §11; 2.2: 19, §12; 2.3: 17, §13; 2.4: 26, §14 |
 | 3 | Evidence and gallery orchestration | Done: 3.3 (`c35179b`), 3.1 (`57e81cb`), 3C (`c5f5d5f`), 3.2 + 3.4 (3D) | §15–§18; 3D: 5 safety tests + operational backlog |
-| 4 | Candidate generation and ranking | 4A diagnostic done; 4.1 (D19), 4.2 (D20), 4B not started | audit §19 |
+| 4 | Candidate generation and ranking | 4A done; 4.1 (D19) done; 4.2 (D20), 4B not started | audit §19–§20 |
 | 5 | Canonical store and reconciliation | Not started | — |
 | 6 | Review events and APIs | Not started | — |
 | 7 | GT and evaluation integration | Not started (annotation can start now) | — |
