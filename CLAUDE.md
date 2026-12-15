@@ -71,7 +71,10 @@ Permanent instructions for agents working in this repository. Keep this file sho
     `reconciliation_jobs.submit`; never add a route that runs reconciliation in-request without `sync`.
 14. Never use OpenCV frame-index seeking (`CAP_PROP_POS_FRAMES`) for frame-exact work: on variable-frame-rate video it
     returns another frame while reporting the requested index (D19). Decode sequentially
-    (`tracklet_crops.iter_requested_frames`); evidence manifests record `extraction_algorithm`. The production Swin6
+    (`tracklet_crops.iter_requested_frames`); evidence manifests record `extraction_algorithm`.
+15. Media time comes only from `media_clock.resolve_media_clock` (frame id -> seconds; verified decoder-PTS index or an
+    explicitly flagged `NOMINAL_FPS_UNVERIFIED` clock). Never compute `frame / fps` or mix it with decoder timestamps
+    in identity code. The short-term window applies to the genuine gap (query first genuine − target last genuine). The production Swin6
     checkpoint has no usable part visibility (audit §19): keep `ALL_ZERO_UNAVAILABLE` + flagged unmasked fallback.
 
 ## Working rules

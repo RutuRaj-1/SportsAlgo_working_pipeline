@@ -1329,3 +1329,114 @@ window still use `frame_id / fps`. On this VFR video those differ by −0.25…+
 frame→PTS table from one sequential pass (the same `iter_requested_frames` order), used by `tracklet_layer`
 (extents), `_build_genuine_retention`, `_extract_tracklet_span` and evidence timestamps; a reconciliation algorithm
 version bump; re-runs on the three matches. CFR videos are unaffected (PTS = frame/fps exactly).
+
+## 21. Phase 4.2 result (2026-12-15): D20 fixed — one authoritative media clock, genuine-gap short window
+
+### 21.1 Root cause and consumer map (before)
+
+| Consumer | Time base before 4.2 |
+|---|---|
+| `tracklet_layer` first/last timestamps (tracklet index) | `frame_id / container fps` |
+| Evidence sample `timestamp_seconds` | decoder PTS (correct frame since D19) |
+| Memory replay samples (rolling cache) | evidence capture PTS |
+| `GenuineRetentionIndex` (anchors, segments, as-of lookup) | `frame_id / fps` |
+| `_extract_tracklet_span` (spans, overlap, full-extent gap) | min/max over **both** evidence PTS and index `frame/fps` |
+| Query cutoff | span `first_seen` (mixed; includes a synthetic head) |
+| `genuine_temporal_gap_seconds` | cutoff (mixed) − last genuine (`frame/fps`) |
+| Canonical timeline / GT gap buckets | tracklet-index timestamps (else `frame/fps`) |
+
+On VFR video `frame/fps` and decoder PTS differ by up to 1.54 s (daytime), so overlap, retention, cutoffs and gaps
+were computed on two clocks at once; on CFR video both are identical.
+
+### 21.2 Architecture
+
+- `src/identity/media_clock.py`: `build_media_timestamp_index` decodes the video once sequentially (Stage 1/2b
+  numbering, `read()` from 0) and records `CAP_PROP_POS_MSEC` per frame into `outputs/<job>/identity/media_timestamps.json`
+  (schema 1.0.0; match, job, recorded video SHA-256 + size, decoder/backend provenance, frame count, raw origin,
+  origin-normalised ms rounded to 1e-6, CFR/VFR classification, validation, `content_sha256`). Validation: finite,
+  strictly increasing (repeated / backward counted), frame count = recorded count, source binding. Only a verified
+  index is published; failures return explicit reasons (`VIDEO_NOT_DECODABLE`, `NON_FINITE_TIMESTAMPS`,
+  `BACKWARD_TIMESTAMPS`, `REPEATED_TIMESTAMPS`, `FRAME_COUNT_MISMATCH`).
+- `resolve_media_clock` → `MediaClock` (`seconds(frame)`, `frame_at_or_before(t)`): `DECODER_PTS_VERIFIED` when a
+  valid index is bound to this match/job/video (checksum, scope, source re-checked), otherwise
+  `NOMINAL_FPS_UNVERIFIED` with a reason (`NO_TIMESTAMP_INDEX`, `INDEX_SOURCE_MISMATCH`, `INDEX_SCOPE_MISMATCH`,
+  `INDEX_CHECKSUM_MISMATCH`, `INDEX_BUILD_…`). The nominal clock is used everywhere consistently and is recorded in
+  memory/run provenance — never presented as verified. Frames beyond the decoded stream map to NaN (no extrapolation).
+- Builders: the generation workflow (`media_timestamp_index` progress stage, before the tracklet index) and the
+  background reconciliation worker (`ensure_media_timestamp_index` before prerequisites). The reconciliation engine
+  and memory only read it.
+- Consumers now on the clock: tracklet index first/last times (6-decimal when verified; frame-count durations stay
+  nominal and are labelled so), `GenuineRetentionIndex` (accepts a clock; a float FPS still works as a nominal clock),
+  memory replay samples (`timestamp_seconds` = clock time, `capture_timestamp_seconds` kept, `media_clock_status`),
+  spans (`_clock_span`: sample, index-extent and genuine-extent frames → one clock; new `first/last_genuine_timestamp`),
+  query ordering and cutoffs, gaps, `evidence_timestamp_mismatches` (capture PTS − origin vs clock, recorded per run).
+  Canonical timeline / GT consumers read the tracklet index and inherit the clock once the index is regenerated.
+
+### 21.3 Semantics and window policy (reconciliation 2.4.0)
+
+Full extent (genuine + synthetic) keeps conservative overlap/order protection and `temporal_gap_seconds` (query full
+start − target full end). Query reappearance = first **genuine** observation; rolling cutoff = that time (bounded by
+`as_of` in CAUSAL); retention anchor = last genuine observation known at the cutoff; `genuine_temporal_gap_seconds`
+= query first genuine − target last genuine. Short-term eligibility requires the full-extent check **and** the
+genuine gap ≤ window (inclusive, 1e-9); an explicit `GENUINE_GAP_EXCEEDS_SHORT_WINDOW` exclusion backs the retention
+expiry. Public field names keep their meanings; the genuine field is now measured from the genuine query start.
+Versioning: algorithm 2.4.0 (old runs `STALE_ALGORITHM_VERSION`); run input signature + manifest carry
+`media_clock` provenance and `short_window_gap_basis: GENUINE_OBSERVATION`; memory inputs include the index file
+(publishing/changing it makes memory STALE → refresh); generation job fingerprint includes the media-clock schema.
+Evidence images and manifests are unchanged (crops are not regenerated for timestamp metadata).
+
+### 21.4 Tests
+
+`tests/test_media_clock.py` (12): CFR index on a real MP4 (exact k/25, inverse lookup, no extrapolation,
+deterministic bytes); VFR controlled decoder (decoder times, not k/fps); invalid timestamps ×5 (explicit, not
+published, nominal with reason); source/scope/checksum binding; evidence capture times = clock; 18 s eligible; 30.0 s
+inclusive, one frame above excluded; synthetic tail + synthetic query head (full 24.5 s, genuine 30.5 s) excluded;
+full-extent overlap excluded; CAUSAL no future observations; shared VFR clock across memory replay, spans, retention
+and gaps, memory STALE and old run not CURRENT after publishing. Negative control against the 4.1 engine: algorithm
+2.3.0 admitted the synthetic-tail pair (reported genuine gap 29.5 s, true 30.5 s) and memory stayed READY after the
+index changed. Fixture correction: `test_shadow_reconciliation::test_long_gap_15s_20s_30s_boundary…` placed frame 10
+at 5.0 s on 30 fps (only valid under mixed clocks); three sample frames now equal `round(t × 30)`, assertions unchanged.
+No ffprobe / PyAV / working Media-Foundation backend is available, so no independent second decoder could
+cross-check the decoder timestamps (limitation; validation is internal consistency + frame count + CFR exactness).
+
+### 21.5 Three-match results (scratch, then operational; identical where the inputs are identical)
+
+| | Night `5e40ba80` | Daytime `9eacf882` | Night Trial 4 `a09ff1b0` |
+|---|---|---|---|
+| Index | VERIFIED, CFR, 9,049 frames, `154c748d…`, 109 KB, 35 s | VERIFIED, **VFR**, 2,652 frames, `fb0bb84c…`, 22 KB, 13.6 s | VERIFIED, CFR, 3,103 frames, `73a8ace2…`, 36 KB, 14.6 s |
+| Frame interval min/median/max (ms) | 33.333 / 33.333 / 33.333 | 25 / 34 / 50 | 33.333 / 33.333 / 33.333 |
+| Max deviation from `frame/fps` | 0.0 s | 1.544 s | 0.0 s |
+| Evidence capture vs clock | 1,450 / 1,450 equal (seek-era provenance kept) | 472 / 472 equal | 354 / 354 equal (seek-era kept) |
+| Tracklet index vs clock (before → after) | 0.0003 s rounding (index not regenerated) | 1.544 s → 0.0 s (regenerated) | 0.0003 s rounding (not regenerated) |
+| Run (operational) | `recon_ccaa6d67f57ca589` | `recon_faf4149d73b73df5` | `recon_481f6a29feb85df6` |
+| Candidates / queries / coverage | 2,371 / 477 / 97.5 % (baseline same) | 644 / 133 / 88.1 % (same) | 507 / 104 / 86.7 % (same) |
+| Ambiguous | 804 (804) | 190 (186) | 154 (154) |
+| Exclusions (overlap / no-embedding) | 4,062 (4,038 / 24); baseline 4,035 | 1,982 (1,689 / 293); baseline 1,898 | 1,200 (1,116 / 84); baseline 1,191 |
+| Genuine gap > 30 s / co-present | 0 / 0 | 0 / 0 (baseline 7) | 0 / 0 |
+| Membership vs baseline run | no stored baseline run (counts equal) | 620 common, 24 removed, 24 added | 507 / 507 identical |
+| Gap buckets 0–2/2–5/5–10/10–15/15–20/20–30/≥30 (full = genuine) | 403/284/365/317/368/633/1 (the 1 is exactly 30.0 s, inclusive) | 74/93/132/102/85/158/0 | 81/77/114/81/66/88/0 |
+| Memory revision | `fb6f1eb3…` | `0d3f1e72…` | `8d33e79e…` |
+| Reconciliation job wall (operational) | 77.0 s (incl. index build + memory rebuild) | 12.3 s (+ generation 28.4 s, evidence reused) | 25.4 s (incl. index + memory) |
+
+Extra overlap exclusions (+27 / +84 / +9) come from cutting queries at their first genuine observation: more
+full-extent overlaps are checked. **The seven daytime candidates** (baseline genuine gap 30.2–30.9 s): 2
+(`trk_1175→trk_0007`, `trk_1870→trk_0767`) are no longer retrieved — their genuine gap on the correct clock exceeds
+30 s; 5 remain eligible because their true genuine gaps are 29.5–29.9 s (the old values mixed clocks).
+
+### 21.6 Operational migration
+
+Pre-flight: 0 reviews / 0 ground-truth files on all three matches; backups at
+`matches/<m>/identity_backups/pre_phase42_mixed_clock/` (38 / 24 / 11 MB); 159 protected files hashed. Daytime:
+generation job `igj_46b2f21fb2f25119a450` (evidence manifest reused unchanged — 444 tracklets reused, 0 processed,
+SHA `46a26898…`; index + tracklet index + memory rebuilt) then reconciliation `irj_e49fd67eed0a96a3e5e7`. Nights:
+reconciliation jobs with `ensure_prerequisites` (`irj_f278af6e…`, `irj_8ad25fd2…`), run IDs identical to the scratch
+runs. After: protected hashes unchanged, 0 files removed, changes only under the three matches' identity jobs /
+memory / reconciliation / locks / job identity outputs (night: only the new index file there); all old runs kept
+(`STALE_ALGORITHM_VERSION`).
+
+### 21.7 Remaining limitations
+
+No independent decoder cross-check (above). Night tracklet indexes keep `frame/fps` values (exactly equal on CFR up to
+3-decimal rounding) until their next generation run; night evidence keeps `frame_index_seek_v1` provenance.
+Frame-count durations (`observed_duration_s`, `span_duration_s`, player analytics) remain nominal frame counts / fps.
+CAUSAL is still review-constrained offline replay. Real-match Re-ID accuracy `NOT_MEASURED`.

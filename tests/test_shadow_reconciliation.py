@@ -407,6 +407,8 @@ def test_long_gap_15s_20s_30s_boundary_and_persistent_expiry_recovery(tmp_path, 
     # Track 1 (t=0..5s) same synthetic appearance vector as Track 2 (t=20s -> gap=15s),
     # Track 3 (t=25s -> gap=20s from T1), Track 4 (t=35s -> gap=30.0s boundary from T1),
     # Track 5 (t=70s -> gap=65.0s beyond 30s rolling cache expiry; only recoverable via persistent gallery!).
+    # Phase 4.2 (D20): sample frame ids are consistent with their timestamps at 30 fps (one media clock); the
+    # earlier fixture put frame 10 at 5.0 s, which only worked while gaps mixed sample and frame time bases.
     same_vec = {0: 1.0, 4: 0.25}
     diff_vec = {1: 1.0}
     ws = _create_verified_reconciliation_workspace(
@@ -417,21 +419,21 @@ def test_long_gap_15s_20s_30s_boundary_and_persistent_expiry_recovery(tmp_path, 
                 "track_id": 1,
                 "samples": [
                     {"frame_id": 0, "timestamp_seconds": 0.0, "weights": same_vec},
-                    {"frame_id": 10, "timestamp_seconds": 5.0, "weights": same_vec},
+                    {"frame_id": 150, "timestamp_seconds": 5.0, "weights": same_vec},
                 ],
             },
             {
                 "track_id": 2,
                 "samples": [
                     {"frame_id": 600, "timestamp_seconds": 20.0, "weights": same_vec},
-                    {"frame_id": 610, "timestamp_seconds": 20.4, "weights": same_vec},
+                    {"frame_id": 612, "timestamp_seconds": 20.4, "weights": same_vec},
                 ],
             },
             {
                 "track_id": 3,
                 "samples": [
                     {"frame_id": 750, "timestamp_seconds": 25.0, "weights": same_vec},
-                    {"frame_id": 760, "timestamp_seconds": 25.5, "weights": same_vec},
+                    {"frame_id": 765, "timestamp_seconds": 25.5, "weights": same_vec},
                 ],
             },
             {

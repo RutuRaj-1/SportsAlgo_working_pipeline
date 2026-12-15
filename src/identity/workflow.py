@@ -143,6 +143,12 @@ def _run_identity_generation_locked(
         raise StorageConflictError("Identity generation requires a completed CV job.")
     sources = read_job_sources(st, match_id, job_id, allow_missing_legacy_video=not extract_crops)
     report("source_verification", 1, 1, {})
+    # Phase 4.2 (D20): the job's media clock (one sequential decode, verified decoder timestamps) is established
+    # before the tracklet index so every time below uses it; an unverifiable source stays explicitly nominal.
+    from .media_clock import ensure_media_timestamp_index
+
+    clock = ensure_media_timestamp_index(st, match_id, job_id) if extract_crops else None
+    report("media_timestamp_index", 1, 1, {"media_clock": clock.provenance() if clock else None})
     out_dir = st.get_job_output_dir(match_id, job_id)
     tracklets_idx = build_tracklet_representations(match_id, job_id, store=st)
 

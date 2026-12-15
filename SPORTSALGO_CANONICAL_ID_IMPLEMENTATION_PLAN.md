@@ -472,19 +472,17 @@ roster; a confirm action on a cannot-link pair stays disabled.
 
 ---
 
-## Next task (Phase 4: 4A and 4.1 done; 4.2 next, not started)
+## Next task (Phase 4: 4A, 4.1, 4.2 done; next Phase 5, not started)
 
-**4A — DONE (diagnostic, audit §19).** Degenerate visibility head (UNSUPPORTED_BY_CHECKPOINT); parts near-identical.
+**4A — DONE (§19).** Degenerate visibility head; parts near-identical.
+**4.1 — DONE (§20).** D19: frame-accurate sequential evidence extraction.
+**4.2 — DONE (§21).** D20: one verified per-job media clock (`media_clock.py`, decoder-PTS index) for tracklet
+extents, retention, replay, cutoffs and gaps; short-term window on the genuine disappearance gap (inclusive 30 s);
+reconciliation 2.4.0; the three matches migrated.
 
-**4.1 — DONE (audit §20).** D19 fixed: evidence crops come from one frame-accurate sequential decode pass;
-`extraction_algorithm` / crop schema 1.1.0 provenance; seek-era manifests, checkpoints and completed jobs are never
-reused; daytime evidence regenerated (472/472 crops verified exact) with memory refreshed and a new RETROSPECTIVE run.
-Night evidence keeps `frame_index_seek_v1` provenance (verified exact) and is re-extracted on its next generation run.
-
-Recommended sequence (each needs approval):
-1. **4.2 — Fix D20.** Per-job frame→PTS table from one sequential pass; tracklet index extents, genuine retention,
-   evidence timestamps and spans use it; bump the reconciliation algorithm version; re-run reconciliation on the three
-   matches (and optionally re-extract night evidence to `sequential_decode_v2`).
-2. **Phase 7 pilot (human):** blind ground-truth annotation of Night Trial 4.
-3. **4B — multi-cue shadow features** (motion/spatial, reliability-flagged; no ranking change until evaluated).
-4. **Owner decision (appearance):** session-29 checkpoints or retraining; optional `bn_foreg` evaluation.
+**Implementation order (decision recorded 2026-12-15):**
+1. **Phase 5 — canonical identity store** (event-sourced, built on `CanonicalIdentityLedger`).
+2. **Phase 6 — identity event-writing APIs** (link / cannot-link / revoke / merge / split / assign).
+3. **Minimum viable persistent-ID annotated video demonstration** (overlay of human-confirmed canonical identities).
+Multi-cue ranking (4B), alternative model experiments (session-29 checkpoints, `bn_foreg`) and calibration proceed
+separately and only against independently annotated ground truth (Phase 7 pilot: Night Trial 4).

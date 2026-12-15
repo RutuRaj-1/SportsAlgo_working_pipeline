@@ -350,7 +350,8 @@ def test_j_completed_generation_job_from_the_previous_extractor_is_not_reused(jo
     store, mid, jid, _ = job
     config = gj.IdentityGenerationConfig(job_id=jid)
     current_key, provenance = gj.submission_fingerprint(store, mid, jid, config)
-    assert provenance["evidence_extraction"] == {"algorithm": "sequential_decode_v2", "crop_schema": "1.1.0"}
+    assert provenance["evidence_extraction"] == {"algorithm": "sequential_decode_v2", "crop_schema": "1.1.0",
+                                                 "media_clock": "1.0.0"}  # Phase 4.2 adds the clock schema
     monkeypatch.setattr(tc, "CROP_SCHEMA_VERSION", "1.0.0")
     monkeypatch.setattr("src.identity.evidence_contracts.CURRENT_EXTRACTION_ALGORITHM", "frame_index_seek_v1")
     seek_era_key, _ = gj.submission_fingerprint(store, mid, jid, config)

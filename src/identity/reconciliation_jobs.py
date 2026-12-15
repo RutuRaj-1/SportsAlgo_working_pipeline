@@ -369,6 +369,14 @@ def execute_reconciliation(store, match_id, job_id, job, execution, report) -> i
                          stage="Failed (dependency failed)")
 
     report("prerequisites", 0, 1, {"ensure_prerequisites": request.ensure_prerequisites})
+    # Phase 4.2 (D20): establish the job's verified media clock before checking memory (a newly published index is
+    # a memory input, so memory then reads STALE and is refreshed when ensure_prerequisites is set).
+    from .media_clock import ensure_media_timestamp_index
+
+    clock = ensure_media_timestamp_index(store, match_id, source)
+    gj.append_event(store, match_id, job_id, "media_clock", JobStatus.RUNNING,
+                    f"Media clock {clock.status if clock else 'UNAVAILABLE'}",
+                    {"media_clock": clock.provenance() if clock else None, "attempt": execution["attempt"]})
     try:
         try:
             state = full_prerequisites(store, match_id, source)

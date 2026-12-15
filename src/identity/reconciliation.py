@@ -39,6 +39,7 @@ from .evidence_access import load_evidence, output_directory
 from .evidence_contracts import EVIDENCE_MANIFEST
 from .evidence_provenance import STAGE2B, STAGE9, artifact_hash
 from .identity_lock import identity_write_section
+from .media_clock import evidence_timestamp_mismatches, resolve_media_clock
 from .human_review import IdentityDecisionState, get_job_decision_state_map, list_review_audit_history
 from .memory_sources import feature_space, load_tracklet_evidence
 from .player_memory import PlayerIdentityMemory, _digest, decision_state_revision
@@ -57,7 +58,7 @@ RECONCILIATION_SCHEMA_VERSION = "1.0.0"
 #          not on its last evidence-crop capture time (R6). Falls back to crop time, reported, when unavailable.
 #   2.3.0: Path 1 applies projected tracklet<->tracklet decisions: active cannot-links and link/cannot-link
 #          conflicts are excluded (both modes); accepted links are annotated (RETROSPECTIVE only).
-RECONCILIATION_ALGORITHM_VERSION = "2.3.0"
+RECONCILIATION_ALGORITHM_VERSION = "2.4.0"  # 2.4.0: one media clock (D20); short window on the genuine gap
 DEFAULT_AMBIGUITY_MARGIN = 0.04
 
 
@@ -98,6 +99,9 @@ class TrackletSpanSummary(BaseModel):
     sample_count: int
     valid_timestamp: bool = True
     invalid_reason: Optional[str] = None
+    # Phase 4.2 (D20): genuine (non-synthetic) observation extent on the same media clock; None when unknown.
+    first_genuine_timestamp: Optional[float] = None
+    last_genuine_timestamp: Optional[float] = None
 
 
 def _require_valid_ts(val: Any) -> Optional[float]:
@@ -119,8 +123,17 @@ def _extract_tracklet_span(
     trk_meta: Optional[Dict[str, Any]],
     samples: Sequence[Dict[str, Any]],
     fps_hint: Optional[float] = None,
+    clock: Any = None,
+    genuine_extent: Optional[Tuple[int, int]] = None,
 ) -> TrackletSpanSummary:
-    """Resolve media timestamps cleanly (decoder PTS -> FPS fallback; reject negative/NaN/inverted)."""
+    """Resolve media timestamps cleanly (decoder PTS -> FPS fallback; reject negative/NaN/inverted).
+
+    Phase 4.2 (D20): with a ``media_clock.MediaClock`` every time is the clock's time of the frame id (sample frames,
+    tracklet-index extent frames and the genuine extent), so no two time bases are mixed; stored sample / index
+    timestamps are not used.
+    """
+    if clock is not None:
+        return _clock_span(trk_id, original_track_id, job_id, trk_meta, samples, clock, genuine_extent)
     if samples:
         pts_list: List[float] = []
         frame_list: List[int] = []
@@ -248,6 +261,38 @@ def _extract_tracklet_span(
         sample_count=0,
         valid_timestamp=True,
     )
+
+
+def _clock_span(trk_id, original_track_id, job_id, trk_meta, samples, clock, genuine_extent):
+    frames = [int(item["frame_id"]) for item in samples]
+    idx_f0, idx_f1 = (trk_meta or {}).get("first_frame"), (trk_meta or {}).get("last_frame")
+    if isinstance(idx_f0, int) and isinstance(idx_f1, int) and 0 <= idx_f0 <= idx_f1:
+        frames += [idx_f0, idx_f1]
+    if genuine_extent is not None:
+        frames += list(genuine_extent)
+    source = f"media_clock:{clock.status}"
+    if not frames:
+        return TrackletSpanSummary(job_id=job_id, tracklet_id=trk_id, source_track_id=int(original_track_id),
+                                   first_seen_frame=0, last_seen_frame=0, first_seen_timestamp=0.0,
+                                   last_seen_timestamp=0.0, timestamp_source="unavailable", sample_count=0,
+                                   valid_timestamp=False, invalid_reason="UNAVAILABLE_TIMESTAMP_DATA")
+    f0, f1 = min(frames), max(frames)
+    t0, t1 = clock.seconds(f0), clock.seconds(f1)
+    g0 = g1 = None
+    if genuine_extent is not None:
+        g0, g1 = clock.seconds(genuine_extent[0]), clock.seconds(genuine_extent[1])
+    times = [t0, t1] + ([g0, g1] if genuine_extent is not None else [])
+    if not all(math.isfinite(t) and t >= 0 for t in times) or t1 < t0:
+        return TrackletSpanSummary(job_id=job_id, tracklet_id=trk_id, source_track_id=int(original_track_id),
+                                   first_seen_frame=f0, last_seen_frame=f1, first_seen_timestamp=0.0,
+                                   last_seen_timestamp=0.0, timestamp_source="invalid", sample_count=len(samples),
+                                   valid_timestamp=False, invalid_reason="INVALID_TIMESTAMP_DATA")
+    return TrackletSpanSummary(job_id=job_id, tracklet_id=trk_id, source_track_id=int(original_track_id),
+                               first_seen_frame=f0, last_seen_frame=f1, first_seen_timestamp=round(t0, 9),
+                               last_seen_timestamp=round(t1, 9), timestamp_source=source, sample_count=len(samples),
+                               valid_timestamp=True,
+                               first_genuine_timestamp=None if g0 is None else round(g0, 9),
+                               last_genuine_timestamp=None if g1 is None else round(g1, 9))
 
 
 def validate_temporal_compatibility(
@@ -761,7 +806,9 @@ class ShadowReconciliationService:
         Returns (None, reason) instead of guessing when Stage 9 cannot be trusted for this evidence, has no
         synthetic flag, or FPS is unknown; the rolling cache then keeps the pre-2.2 crop-time expiry.
         """
-        if fps is None or not math.isfinite(float(fps)) or float(fps) <= 0:
+        if fps is None:
+            return None, "UNAVAILABLE_NO_VALID_FPS"
+        if not hasattr(fps, "seconds") and (not math.isfinite(float(fps)) or float(fps) <= 0):
             return None, "UNAVAILABLE_NO_VALID_FPS"
         stage9 = out_dir / STAGE9
         if artifact_hash(stage9) != evidence.sources.stage_9_sha256:
@@ -777,7 +824,8 @@ class ShadowReconciliationService:
         for tid, fid, synthetic in zip(*(col.to_pylist() for col in table.columns)):
             if synthetic is False and tid is not None and fid is not None:
                 frames.setdefault(make_tracklet_id(int(tid)), []).append(int(fid))
-        return GenuineRetentionIndex.from_genuine_frames(frames, float(fps), float(window_seconds)), "AVAILABLE"
+        clock_or_fps = fps if hasattr(fps, "seconds") else float(fps)
+        return GenuineRetentionIndex.from_genuine_frames(frames, clock_or_fps, float(window_seconds)), "AVAILABLE"
 
     def _compute_run_id(
         self,
@@ -788,6 +836,7 @@ class ShadowReconciliationService:
         config: ReconciliationConfig,
         effective_policy: Dict[str, Any],
         retention_status: str = "AVAILABLE",
+        media_clock: Optional[Dict[str, Any]] = None,
     ) -> Tuple[str, Dict[str, Any]]:
         input_sig = {
             "schema_version": RECONCILIATION_SCHEMA_VERSION,
@@ -807,6 +856,8 @@ class ShadowReconciliationService:
             "rolling_retention_anchor": "GENUINE_TRACKLET_OBSERVATION",
             "rolling_retention_status": retention_status,
             "decision_state_revision": decision_state_revision(mem_manifest),
+            "media_clock": media_clock,
+            "short_window_gap_basis": "GENUINE_OBSERVATION",
         }
         digest = _digest(input_sig)
         return f"recon_{digest[:16]}", input_sig
@@ -878,7 +929,12 @@ class ShadowReconciliationService:
             if idx_data.get("fps_verified")
             else (float(video_meta.fps) if video_meta and video_meta.fps else None)
         )
-        retention_index, retention_status = self._build_genuine_retention(out_dir, evidence, fps_hint, short_window_sec)
+        # Phase 4.2 (D20): one media clock for spans, retention, replay cutoffs and gaps (verified decoder PTS index
+        # when bound to this source; otherwise an explicitly flagged nominal clock).
+        clock = resolve_media_clock(self.store, self.match_id, job_id, fps_hint)
+        clock_provenance = clock.provenance() if clock is not None else {"status": "UNAVAILABLE"}
+        clock_provenance = {**clock_provenance, "evidence_timestamp_check": evidence_timestamp_mismatches(evidence, clock)}
+        retention_index, retention_status = self._build_genuine_retention(out_dir, evidence, clock, short_window_sec)
 
         run_id, input_sig = self._compute_run_id(
             job_id=job_id,
@@ -887,6 +943,7 @@ class ShadowReconciliationService:
             config=cfg,
             effective_policy=effective_policy,
             retention_status=retention_status,
+            media_clock=clock_provenance,
         )
 
         # Deterministic idempotency check
@@ -947,6 +1004,8 @@ class ShadowReconciliationService:
                 trk_meta_by_id.get(tid),
                 q_items,
                 fps_hint=fps_hint,
+                clock=clock,
+                genuine_extent=(retention_index.genuine_frame_extent(tid) if retention_index is not None else None),
             )
 
         roster = RosterManager(self.store).read_roster(self.match_id)
@@ -991,6 +1050,9 @@ class ShadowReconciliationService:
                     trk_meta_by_id.get(trk_id_c),
                     c_samps,
                     fps_hint=fps_hint,
+                    clock=clock,
+                    genuine_extent=(retention_index.genuine_frame_extent(trk_id_c)
+                                    if retention_index is not None else None),
                 )
             confirmed_spans_by_player.setdefault(pid_c, []).append(c_span)
 
@@ -1024,14 +1086,20 @@ class ShadowReconciliationService:
         )
         recovered_by_retention = 0
 
+        def _reappearance(span: TrackletSpanSummary) -> float:
+            """Query reappearance time: first GENUINE observation (D20); full-extent start if unknown."""
+            return (float(span.first_genuine_timestamp) if span.first_genuine_timestamp is not None
+                    else float(span.first_seen_timestamp))
+
         ordered_tracklets = sorted(
             evidence.tracklets,
             key=lambda t: (
-                spans_by_trk[t.tracklet_id].first_seen_timestamp,
+                _reappearance(spans_by_trk[t.tracklet_id]),
                 spans_by_trk[t.tracklet_id].first_seen_frame,
                 t.tracklet_id,
             ),
         )
+        genuine_window_blocks = 0
 
         candidates_out: List[Dict[str, Any]] = []
         comparisons_out: List[Dict[str, Any]] = []
@@ -1345,10 +1413,12 @@ class ShadowReconciliationService:
             # The rolling cache is always taken at the query's own first_seen time (bounded by as_of_timestamp
             # when given), in both modes. RETROSPECTIVE differs from CAUSAL only in keeping review labels in
             # the cache; it must not read the end-of-match cache (D1).
+            # Phase 4.2: the cutoff is the query's first GENUINE observation on the media clock (a synthetic head of
+            # the query track must not pull the cutoff earlier).
             recent_cutoff = (
-                min(float(cfg.as_of_timestamp), float(q_span.first_seen_timestamp))
+                min(float(cfg.as_of_timestamp), _reappearance(q_span))
                 if cfg.as_of_timestamp is not None
-                else float(q_span.first_seen_timestamp)
+                else _reappearance(q_span)
             )
             recent_entries = rolling_sweep.advance_to(recent_cutoff)
             recent_examined_total += len(recent_entries)
@@ -1384,6 +1454,31 @@ class ShadowReconciliationService:
                         }
                     )
                     continue
+
+                # Phase 4.2 (D20): short-term eligibility is the GENUINE disappearance gap (query first genuine
+                # observation minus the target's last genuine observation known at the cutoff), inclusive at the
+                # window; synthetic rows that shorten the full-extent gap cannot qualify a longer genuine gap.
+                target_last_genuine = rec.get("last_genuine_observation_timestamp")
+                if target_last_genuine is not None:
+                    genuine_gap = round(float(recent_cutoff) - float(target_last_genuine), 6)
+                    if genuine_gap > short_window_sec + 1e-9:
+                        genuine_window_blocks += 1
+                        exclusions_out.append(
+                            {
+                                "schema_version": RECONCILIATION_SCHEMA_VERSION,
+                                "reconciliation_run_id": run_id,
+                                "match_id": self.match_id,
+                                "job_id": job_id,
+                                "source_tracklet_id": trk_id,
+                                "target_type": ReconciliationCandidateType.TRACKLET_REAPPEARANCE_CANDIDATE.value,
+                                "target_id": prev_trk_id,
+                                "exclusion_reason": "GENUINE_GAP_EXCEEDS_SHORT_WINDOW",
+                                "genuine_gap_seconds": genuine_gap,
+                                "window_seconds": short_window_sec,
+                                "temporal_check": t_check,
+                            }
+                        )
+                        continue
 
                 # Human pairwise decisions (Task 2.3). Negative decisions block in both modes, like tracklet->player
                 # cannot-links; a link/cannot-link conflict is never resolved by event order.
@@ -1610,6 +1705,8 @@ class ShadowReconciliationService:
             "rolling_retention_status": retention_status,
             "candidates_recovered_by_genuine_retention": int(recovered_by_retention),
             "tracklet_pair_decisions_blocked": int(pair_blocks),
+            "genuine_gap_window_exclusions": int(genuine_window_blocks),
+            "media_clock": clock_provenance,
             "decision_state_revision": decision_state_revision(mem_manifest),
             "candidate_generation_seconds": gen_duration,
             "persistence_seconds": 0.0,
@@ -1674,6 +1771,8 @@ class ShadowReconciliationService:
                 "input_signature": input_sig,
                 "reconciliation_algorithm_version": RECONCILIATION_ALGORITHM_VERSION,
                 "decision_state_revision": decision_state_revision(mem_manifest),
+                "media_clock": clock_provenance,
+                "short_window_gap_basis": "GENUINE_OBSERVATION",
                 "calibration_status": safety["calibration_status"],
                 "shadow_mode": True,
                 "auto_confirm_enabled": False,

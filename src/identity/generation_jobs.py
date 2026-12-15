@@ -58,7 +58,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 # Work-based progress bands (never time-based). Monotonic within an attempt; 100 only after completion.
 STAGES: Dict[str, Tuple[int, int, str]] = {
     "source_verification": (0, 5, "Verifying CV job sources"),
-    "evidence_initialization": (5, 10, "Initialising evidence (tracklet index, checkpoints, features)"),
+    "media_timestamp_index": (5, 7, "Building media timestamp index"),
+    "evidence_initialization": (7, 10, "Initialising evidence (tracklet index, checkpoints, features)"),
     "tracklet_evidence": (10, 75, "Processing tracklet evidence"),
     "evidence_validation": (75, 80, "Validating evidence"),
     "manifest_publication": (80, 85, "Publishing evidence manifest"),
@@ -200,7 +201,10 @@ def _extraction_version() -> Dict[str, str]:
     from . import tracklet_crops
     from .evidence_contracts import CURRENT_EXTRACTION_ALGORITHM
 
-    return {"algorithm": CURRENT_EXTRACTION_ALGORITHM, "crop_schema": tracklet_crops.CROP_SCHEMA_VERSION}
+    from .media_clock import SCHEMA_VERSION as MEDIA_CLOCK_SCHEMA
+
+    return {"algorithm": CURRENT_EXTRACTION_ALGORITHM, "crop_schema": tracklet_crops.CROP_SCHEMA_VERSION,
+            "media_clock": MEDIA_CLOCK_SCHEMA}
 
 
 def submission_fingerprint(store: LocalStorageService, match_id: str, source_job_id: str,

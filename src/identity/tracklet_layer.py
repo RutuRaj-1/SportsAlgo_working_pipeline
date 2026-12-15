@@ -78,6 +78,11 @@ def build_tracklet_representations(
     fps = float(video_meta.fps) if (video_meta and video_meta.fps and video_meta.fps > 0) else None
     video_sha = video_meta.sha256 if video_meta else None
     manifest = st.get_job_output_manifest(match_id, job_id) or {}
+    # Phase 4.2 (D20): first/last/span media times come from the job's single media clock (verified decoder PTS
+    # index when present, else an explicitly flagged nominal clock). Observed duration stays a frame count / fps.
+    from .media_clock import resolve_media_clock
+
+    clock = resolve_media_clock(st, match_id, job_id, fps)
 
     s2b_path = out_dir / "stage_2b_embeddings.parquet"
     s2b_df: Optional[pd.DataFrame] = None
@@ -116,9 +121,10 @@ def build_tracklet_representations(
         last_f = unique_frames[-1]
         span_frames = int(last_f - first_f + 1)
 
-        first_s = round(first_f / fps, 3) if fps else None
-        last_s = round(last_f / fps, 3) if fps else None
-        obs_dur_s = round(len(unique_frames) / fps, 3) if fps else None
+        digits = 6 if clock and clock.verified else 3
+        first_s = round(clock.seconds(first_f), digits) if clock else None
+        last_s = round(clock.seconds(last_f), digits) if clock else None
+        obs_dur_s = round(len(unique_frames) / fps, 3) if fps else None  # frame-count durations (nominal)
         span_s = round(span_frames / fps, 3) if fps else None
 
         gaps = _extract_gap_intervals(unique_frames)
@@ -252,6 +258,7 @@ def build_tracklet_representations(
         "job_id": job_id,
         "generated_at": _utc_now(),
         "fps_verified": fps,
+        "media_clock": clock.provenance() if clock else None,
         "source_video_sha256": video_sha,
         "stage_9_sha256": s9_sha,
         "stage_2b_sha256": s2b_sha,

@@ -196,6 +196,27 @@ prototypes and a static reference). Gallery work is counted by wrapping `load_tr
 | T-3.4 | I | Two processes write reviews concurrently | No lost or interleaved audit lines; both events present — **Pass (Task 3.3)** |
 | T-3.5 | I | Synthetic-only tracklet | `NO_GENUINE_OBSERVATIONS`; never in the gallery — **Pass (Task 3.1)** |
 
+### Phase 4.2: D20 media clock and genuine-gap window
+
+File: `tests/test_media_clock.py` (12). Fixture correction in `test_shadow_reconciliation.py` (frame ids consistent
+with timestamps; assertions unchanged); `test_evidence_frame_alignment.py` fingerprint expectation extended with the
+media-clock schema.
+
+| ID | Test | Pass condition | Result |
+|---|---|---|---|
+| T-4.2A/L | CFR index, real MP4 | VERIFIED CFR; seconds(k) = k/25; inverse; NaN beyond stream; identical bytes on rebuild | Pass |
+| T-4.2B | VFR controlled decoder | VFR; decoder times (not k/fps); intervals 25/50 ms | Pass |
+| T-4.2I | invalid timestamps ×5 | INSUFFICIENT with reason; not published; nominal clock with `INDEX_BUILD_…` reason | Pass |
+| T-4.2J | binding | checksum / scope / source mismatch → nominal with the specific reason | Pass |
+| T-4.2K | evidence vs clock | all capture times equal the clock | Pass |
+| T-4.2D/E/F/G | workspace semantics | 18 s eligible; 30.0 s inclusive; +1 frame excluded; synthetic tail/head pair excluded; overlap excluded; algorithm 2.4.0; nominal clock flagged | Pass |
+| T-4.2H | CAUSAL | recent candidates never use observations after the query's first genuine time | Pass |
+| T-4.2C/M | shared VFR clock | memory STALE after index publish; old run not CURRENT; replay, spans, retention, gaps = clock; gap ≠ nominal | Pass |
+| T-4.2N | background jobs | generation / reconciliation job suites pass with the workers building the index | Pass |
+
+Negative control (4.1 engine + memory restored temporarily): algorithm 2.3.0, synthetic-tail pair admitted (reported
+genuine 29.5 s vs true 30.5 s), memory READY after the index changed.
+
 ### Phase 4.1: D19 frame-accurate evidence extraction
 
 File: `tests/test_evidence_frame_alignment.py` (7 tests). Reference = independent sequential decode with production

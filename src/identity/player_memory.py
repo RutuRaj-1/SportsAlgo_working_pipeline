@@ -3,6 +3,7 @@
 import hashlib
 import io
 import json
+import math
 import logging
 import os
 from pathlib import Path
@@ -22,6 +23,7 @@ from .evidence_contracts import EVIDENCE_MANIFEST
 from .evidence_provenance import artifact_hash
 from .human_review import PLAYER_ASSIGNING_ACTIONS
 from .identity_lock import identity_write_section
+from .media_clock import MEDIA_TIMESTAMPS, resolve_media_clock
 from .identity_events import TRACKLET_PAIR_CONSTRAINT, parse_identity_event_log, project_tracklet_relations
 from .memory_sources import (
     REFERENCE_INDEX, confined_artifact, evidence_jobs, feature_space, load_static_references, load_tracklet_evidence,
@@ -155,7 +157,8 @@ class PlayerIdentityMemory:
                 output = output_directory(self.store, self.match_id, job["job_id"])
                 jobs[job["job_id"]] = {
                     name: artifact_hash(confined_artifact(output, name))
-                    for name in (EVIDENCE_MANIFEST, REFERENCE_INDEX, "pipeline_manifest.json", "effective_config.json")
+                    for name in (EVIDENCE_MANIFEST, REFERENCE_INDEX, "pipeline_manifest.json", "effective_config.json",
+                                 MEDIA_TIMESTAMPS)
                 }
         video = self.store.get_match_video_abs_path(self.match_id)
         audit = self.store.safe_resolve(self.relative.parent / "reviews" / "audit_history.jsonl")
@@ -460,6 +463,9 @@ class PlayerIdentityMemory:
         references = {}
         dependencies = {}
         for other, output, evidence, _ in compatible:
+            # Phase 4.2 (D20): replay samples use the job's single media clock (frame id -> media seconds); the
+            # evidence capture timestamp is kept as provenance.
+            clock = resolve_media_clock(self.store, self.match_id, other)
             verified = {tracklet for (job, tracklet), review in confirmed.items()
                         if job == other and review["assigned_player_id"] in players}
             loaded, rejected = load_tracklet_evidence(output, evidence, verified, dependencies)
@@ -480,7 +486,13 @@ class PlayerIdentityMemory:
                 else:
                     quarantine.append({**item, "reason": "INACTIVE_PLAYER" if review else "UNVERIFIED_ASSOCIATION"})
                 tracks_with_samples.add(item["tracklet_id"])
-                if item["timestamp_seconds"] is not None:
+                if clock is not None:
+                    media_t = clock.seconds(item["frame_id"])
+                    if math.isfinite(media_t):
+                        samples.append({**item, "capture_timestamp_seconds": item["timestamp_seconds"],
+                                        "timestamp_seconds": round(media_t, 9),
+                                        "media_clock_status": clock.status})
+                elif item["timestamp_seconds"] is not None:
                     samples.append(item)
             for track in evidence.tracklets:
                 if track.tracklet_id not in tracks_with_samples:

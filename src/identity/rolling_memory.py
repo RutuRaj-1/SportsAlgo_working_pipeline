@@ -123,12 +123,20 @@ class GenuineRetentionIndex:
     would see it, so retention never depends on observations after the current time.
     """
 
-    def __init__(self, intervals_by_tracklet: Dict[str, Sequence[Tuple[int, int]]], fps: float, window_seconds: float):
-        if fps is None or not math.isfinite(fps) or fps <= 0:
-            raise ValueError("A finite positive FPS is required for genuine-observation retention.")
+    def __init__(self, intervals_by_tracklet: Dict[str, Sequence[Tuple[int, int]]], fps, window_seconds: float):
+        """``fps`` is either a positive nominal FPS (frame / fps) or a ``media_clock.MediaClock`` (Phase 4.2, D20:
+        frame -> authoritative media seconds, so retention uses the same clock as every other identity consumer)."""
+        from .media_clock import MediaClock
+
+        if isinstance(fps, MediaClock):
+            self.clock = fps
+        else:
+            if fps is None or not math.isfinite(fps) or fps <= 0:
+                raise ValueError("A finite positive FPS is required for genuine-observation retention.")
+            self.clock = MediaClock.nominal(float(fps), "RETENTION_NOMINAL_FPS")
         if not math.isfinite(window_seconds) or window_seconds <= 0:
             raise ValueError("A finite positive rolling window is required.")
-        self.fps = float(fps)
+        self.fps = self.clock.fps
         self.window_seconds = float(window_seconds)
         self._starts: Dict[str, List[int]] = {}
         self._intervals: Dict[str, List[Tuple[int, int]]] = {}
@@ -145,7 +153,8 @@ class GenuineRetentionIndex:
             seg_end = [0] * len(ordered)
             end = ordered[-1][1]
             for i in range(len(ordered) - 1, -1, -1):
-                if i < len(ordered) - 1 and (ordered[i + 1][0] - ordered[i][1]) / self.fps > self.window_seconds + 1e-9:
+                if i < len(ordered) - 1 and (self.clock.seconds(ordered[i + 1][0])
+                                             - self.clock.seconds(ordered[i][1])) > self.window_seconds + 1e-9:
                     end = ordered[i][1]
                 seg_end[i] = end
             self._starts[tracklet_id] = [a for a, _ in ordered]
@@ -153,7 +162,7 @@ class GenuineRetentionIndex:
             self._segment_end[tracklet_id] = seg_end
 
     @classmethod
-    def from_genuine_frames(cls, frames_by_tracklet: Dict[str, Sequence[int]], fps: float, window_seconds: float):
+    def from_genuine_frames(cls, frames_by_tracklet: Dict[str, Sequence[int]], fps, window_seconds: float):
         """Compress genuine frame ids into runs of consecutive frames."""
         intervals: Dict[str, List[Tuple[int, int]]] = {}
         for tracklet_id, frames in frames_by_tracklet.items():
@@ -181,22 +190,30 @@ class GenuineRetentionIndex:
     def retention_segment_end_seconds(self, tracklet_id: str, frame_id: int) -> Optional[float]:
         """Last genuine observation (s) of the retention segment containing ``frame_id``; None if not genuine."""
         i = self._interval_index(tracklet_id, frame_id)
-        return None if i is None else self._segment_end[tracklet_id][i] / self.fps
+        return None if i is None else self.clock.seconds(self._segment_end[tracklet_id][i])
 
     def last_genuine_observation_seconds(self, tracklet_id: str, as_of_seconds: float) -> Optional[float]:
         """Latest genuine observation (s) at or before ``as_of_seconds`` (causally known); None if none yet."""
         starts = self._starts.get(tracklet_id)
         if not starts:
             return None
-        frame = math.floor(as_of_seconds * self.fps + 1e-9)
+        frame = self.clock.frame_at_or_before(as_of_seconds)
         i = bisect.bisect_right(starts, frame) - 1
         if i < 0:
             return None
-        return min(self._intervals[tracklet_id][i][1], frame) / self.fps
+        return self.clock.seconds(min(self._intervals[tracklet_id][i][1], frame))
 
     def final_genuine_observation_seconds(self, tracklet_id: str) -> Optional[float]:
         intervals = self._intervals.get(tracklet_id)
-        return None if not intervals else intervals[-1][1] / self.fps
+        return None if not intervals else self.clock.seconds(intervals[-1][1])
+
+    def first_genuine_observation_seconds(self, tracklet_id: str) -> Optional[float]:
+        intervals = self._intervals.get(tracklet_id)
+        return None if not intervals else self.clock.seconds(intervals[0][0])
+
+    def genuine_frame_extent(self, tracklet_id: str) -> Optional[Tuple[int, int]]:
+        intervals = self._intervals.get(tracklet_id)
+        return None if not intervals else (intervals[0][0], intervals[-1][1])
 
 
 class RetentionAnchoredRollingMemory(RollingAppearanceMemory):
