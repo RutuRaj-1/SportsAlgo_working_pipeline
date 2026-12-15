@@ -560,7 +560,7 @@ def test_identity_generate_handles_zero_eligible_evidence_and_hash_mismatch(monk
     )
     gen_res = client.post(
         f"/api/matches/{ws_zero['match_id']}/identity/generate",
-        json={"job_id": ws_zero["job_id"], "extract_crops": True},
+        json={"job_id": ws_zero["job_id"], "extract_crops": True, "sync": True},
     )
     assert gen_res.status_code == 200, gen_res.text
     payload = gen_res.json()
@@ -578,6 +578,6 @@ def test_identity_generate_handles_zero_eligible_evidence_and_hash_mismatch(monk
 
     tamper_res = client.post(
         f"/api/matches/{ws_zero['match_id']}/identity/generate",
-        json={"job_id": ws_zero["job_id"], "extract_crops": True},
+        json={"job_id": ws_zero["job_id"], "extract_crops": True, "sync": True},
     )
     assert tamper_res.status_code in (400, 409, 500)

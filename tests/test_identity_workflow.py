@@ -521,7 +521,7 @@ class TestLiveGpuIdentityE2E(unittest.TestCase):
                 self.assertEqual(client.get(f"/api/jobs/{job_id}").json()["status"], "completed")
 
                 # Build tracklets + crops first, then inspect real extracted player crop to simulate a player reference photo
-                gen1 = client.post(f"/api/matches/{m_id}/identity/generate", json={"job_id": job_id})
+                gen1 = client.post(f"/api/matches/{m_id}/identity/generate", json={"job_id": job_id, "sync": True})
                 self.assertEqual(gen1.status_code, 200)
                 trks = gen1.json()["tracklets_index"]["tracklets"]
                 self.assertGreater(len(trks), 0)
@@ -547,7 +547,7 @@ class TestLiveGpuIdentityE2E(unittest.TestCase):
                 client.post(f"/api/matches/{m_id}/players/{plr_res['player_id']}/references", json={"asset_id": up_ref["image_id"]})
 
                 # Re-run identity generation now using REAL Swin6 BPBReID reference embedding on GPU!
-                gen2 = client.post(f"/api/matches/{m_id}/identity/generate", json={"job_id": job_id}).json()
+                gen2 = client.post(f"/api/matches/{m_id}/identity/generate", json={"job_id": job_id, "sync": True}).json()
                 self.assertGreaterEqual(gen2["manifest"]["counts"]["valid_reference_features"], 1)
                 self.assertGreater(gen2["manifest"]["counts"]["tracklets_with_candidates"], 0)
 

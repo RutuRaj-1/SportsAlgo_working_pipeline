@@ -46,7 +46,7 @@ def test_part8_contracts_and_job_isolation_and_restart_recovery(monkeypatch: pyt
     client = TestClient(app)
 
     # Generate identity + memory cleanly via API
-    gen = client.post(f"/api/matches/{mid}/identity/generate", json={"job_id": jid, "extract_crops": True})
+    gen = client.post(f"/api/matches/{mid}/identity/generate", json={"job_id": jid, "extract_crops": True, "sync": True})
     assert gen.status_code == 200, gen.text
 
     # Run RETROSPECTIVE reconciliation via alias route

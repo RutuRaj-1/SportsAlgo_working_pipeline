@@ -960,6 +960,66 @@ export async function archivePlayer(matchId: string, playerId: string) {
   return request(`/matches/${matchId}/players/${playerId}`, { method: 'DELETE' })
 }
 
+export interface IdentityGenerationJobStatus {
+  identity_generation_job_id: string
+  match_id: string
+  source_job_id?: string | null
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | string
+  terminal: boolean
+  progress_pct?: number | null
+  current_stage?: string | null
+  error_message?: string | null
+  status_url?: string
+  result?: any
+  outcome?: string
+}
+
+export interface IdentityGenerationWaitOptions {
+  pollIntervalMs?: number
+  timeoutMs?: number
+  onProgress?: (status: IdentityGenerationJobStatus) => void
+}
+
+export async function fetchIdentityGenerationJob(
+  matchId: string,
+  identityJobId: string
+): Promise<IdentityGenerationJobStatus> {
+  return request<IdentityGenerationJobStatus>(`/matches/${matchId}/identity/jobs/${identityJobId}`)
+}
+
+/**
+ * Poll a background identity-generation job until it is terminal. Resolves with the job's result (same
+ * `manifest` / `tracklets_index` keys the synchronous endpoint returned) only when status is `completed`;
+ * rejects on `failed`/`cancelled` or timeout. Never resolves early on HTTP 202.
+ */
+export async function waitForIdentityGenerationJob(
+  matchId: string,
+  identityJobId: string,
+  options: IdentityGenerationWaitOptions = {}
+): Promise<any> {
+  const interval = options.pollIntervalMs ?? 1500
+  const deadline = Date.now() + (options.timeoutMs ?? 2 * 60 * 60 * 1000)
+  for (;;) {
+    const status = await fetchIdentityGenerationJob(matchId, identityJobId)
+    options.onProgress?.(status)
+    if (status.status === 'completed') {
+      if (!status.result) {
+        throw new Error(`Identity generation job ${identityJobId} completed without a result summary.`)
+      }
+      return { ...status.result, identity_generation_job: status }
+    }
+    if (status.terminal || status.status === 'failed' || status.status === 'cancelled') {
+      throw new Error(
+        status.error_message || `Identity generation job ${identityJobId} ended with status ${status.status}.`
+      )
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting for identity generation job ${identityJobId}.`)
+    }
+    await new Promise((resolve) => setTimeout(resolve, interval))
+  }
+}
+
 export async function generateMatchIdentity(
   matchId: string,
   payload?: {
@@ -967,12 +1027,17 @@ export async function generateMatchIdentity(
     extract_crops?: boolean
     max_crops_per_track?: number
     min_appearance_similarity?: number
-  }
+  },
+  options?: IdentityGenerationWaitOptions
 ): Promise<any> {
-  return request(`/matches/${matchId}/identity/generate`, {
+  // Task 3.1: the endpoint now returns HTTP 202 with a persistent job; wait for completion so existing pages
+  // keep their "resolved = generation finished" semantics. A legacy synchronous body is returned unchanged.
+  const res: any = await request(`/matches/${matchId}/identity/generate`, {
     method: 'POST',
     body: JSON.stringify(payload || {}),
   })
+  if (!res || !res.identity_generation_job_id) return res
+  return waitForIdentityGenerationJob(matchId, res.identity_generation_job_id, options)
 }
 
 export async function fetchJobLineage(matchId: string, jobId: string): Promise<any> {

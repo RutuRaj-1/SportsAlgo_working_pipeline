@@ -88,6 +88,16 @@ def _on_startup_recover_jobs():
             print(f"[OK] Resumed {len(resumed)} queued CV job(s) on startup.")
     except Exception as exc:
         print("[WARN] Startup queued CV job recovery failed:", exc)
+    try:
+        from src.identity import generation_jobs
+        from src.storage import get_local_store
+
+        outcomes = generation_jobs.recover_jobs(
+            get_local_store(), enqueue=generation_jobs.get_identity_generation_runner().enqueue)
+        if outcomes:
+            print(f"[OK] Identity generation job recovery: {[o['outcome'] for o in outcomes]}")
+    except Exception as exc:
+        print("[WARN] Startup identity generation job recovery failed:", exc)
 
 
 @app.on_event("shutdown")
@@ -96,6 +106,12 @@ def _on_shutdown_pipeline_runner():
         from src.pipeline import get_pipeline_runner
 
         get_pipeline_runner().shutdown(wait=False)
+    except Exception:
+        pass
+    try:
+        from src.identity.generation_jobs import get_identity_generation_runner
+
+        get_identity_generation_runner().shutdown(wait=False)  # stops dispatch; workers keep running and own their jobs
     except Exception:
         pass
 

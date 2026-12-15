@@ -160,7 +160,7 @@ retrospective tracklet candidates distributed across the whole match, not only t
 
 ---
 
-## Phase 3: Evidence and gallery integration — Task 3.3 DONE (implemented first)
+## Phase 3: Evidence and gallery integration — Tasks 3.3 and 3.1 DONE
 
 **Objective.** Make evidence generation a tracked, resumable job. Let verified identities seed the
 gallery across jobs of the same match, and later across matches.
@@ -174,8 +174,18 @@ gallery across jobs of the same match, and later across matches.
 
 **Tasks**
 
-- **3.1** Run identity generation as a background job with a job record, `events.jsonl` progress, and HTTP 202
-  plus polling (D7). Keep the synchronous path for tests behind a flag.
+- **3.1 — DONE (Phase 3B).** Identity evidence generation runs as a persistent, resumable background job (D7,
+  evidence part). `POST /identity/generate` validates cheaply, persists an `identity_generation` job
+  (`matches/<m>/identity_jobs/igj_…/`: `job.json` JobManifest, `events.jsonl`, `execution.json`, `result.json`)
+  and returns 202; identical requests reuse the active job, an identical completed job returns 200, a failed job
+  is resumed. Polling: `GET /identity/jobs[/{id}]` (read-only). A worker process
+  (`src/identity/generation_worker.py`) owns the job through an OS lock, verifies the submission fingerprint, waits
+  (bounded) for the match generation lock and the host GPU slot (shared with the CV runner), runs the unchanged
+  generation with work-based progress, and marks COMPLETED only after evidence, index and a READY memory refresh.
+  Evidence extraction checkpoints per tracklet (fingerprinted by verified sources + policy, checksummed, crop
+  hashes re-verified). Startup recovery requeues RUNNING jobs whose owner is gone (bounded) and never touches a
+  job whose worker is alive. `sync: true` keeps the synchronous path for tests/internal callers. The frontend
+  client polls until completion. Reconciliation is still synchronous (Phase 3C).
 - **3.2** Process the backlog: `match_9eacf882/job_b582a02f` and `match_a09ff1b0/job_d64aec91` have lineage but no
   evidence. `match_5a8abb57/job_6fb903d0` is a legacy job without lineage and stays marked
   `lineage_available=false`.
@@ -397,9 +407,9 @@ roster; a confirm action on a cannot-link pair stays disabled.
 
 ---
 
-## Next task (Phase 3 Task 3.1, not started)
+## Next task (Phase 3C, not started)
 
-Phase 1, Phase 2 (Tasks 2.1–2.4) and Phase 3 Task 3.3 (cross-process identity locking, R2) are complete. The
-next task is **3.1**: identity generation / reconciliation as tracked background jobs (D7). Workers must use the
-existing locks in the documented order and must never hold `identity_writer_lock` across long computation.
-Then 3.2 (backlog evidence runs, user-executed). Do not start without approval.
+Phase 1, Phase 2 (2.1–2.4), Task 3.3 (cross-process locking) and Task 3.1 (background evidence generation) are
+complete. Next: **Phase 3C** — reconciliation as a tracked background job (the remaining part of D7), reusing the
+Task 3.1 job records, worker ownership lock, GPU slot and recovery policy. Then 3.2 (backlog evidence runs,
+user-executed) and 3.4 (design note). Do not start without approval.

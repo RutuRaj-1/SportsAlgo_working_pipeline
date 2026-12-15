@@ -591,7 +591,7 @@ class TestIdentityContractsAndApiPagination(unittest.TestCase):
         # Generate identity index (skip crop extraction for fast unit test!)
         g_res = client.post(
             f"/api/matches/{match_id}/identity/generate",
-            json={"job_id": job_id, "extract_crops": False},
+            json={"job_id": job_id, "extract_crops": False, "sync": True},
         )
         self.assertEqual(g_res.status_code, 200)
         self.assertEqual(g_res.json()["manifest"]["counts"]["tracklets"], 513)

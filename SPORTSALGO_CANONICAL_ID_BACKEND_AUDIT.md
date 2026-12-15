@@ -220,7 +220,7 @@ Identifier levels in practice:
 | D4 | Medium | `local_store.save_review` | Keeps one active legacy record per `(match_id, track_id)` with no `job_id`. | Reviewing track 12 in job A, then track 12 in job B, archives A's legacy record. The audit log stays correct; legacy `/reviews` consumers see the wrong state. |
 | D5 | Medium | `human_review.submit_identity_decision:398–467` | Four sequential writes (legacy JSON, match audit, job audit, decisions.json) with no transaction or recovery path. `decisions.json` cannot be rebuilt from the audit. | A crash between the match-audit append and the `decisions.json` write leaves memory (rebuilt from audit) and canonical views (read from decisions.json) disagreeing permanently. |
 | D6 | High | `RosterManager.get_roster(auto_init_teams=True)` → `_sync_manifest_and_knowledge` → `local_store.save_operator_knowledge` → `_mark_preprocessing_stale_unlocked` | Read paths (canonical workspace, `/identity/summary`, reconciliation, overlay map) rewrite `roster.json` and `operator_knowledge.json`, and **mark the match's input analysis stale**. Observed on the scratch copy: `roster/roster.json`, `knowledge/operator_knowledge.json`, `preprocessing/latest.json` and `preprocessing/runs/ana_170f840f9f/input_analysis.json` were all rewritten by status calls. | Opening the identity page invalidates preprocessing readiness; concurrent GET plus roster edit can race. |
-| D7 | Medium | `api_router.py:1988`, `:2152` | Identity generation (~25 min on 513 tracklets) and reconciliation run synchronously inside HTTP handlers, with `threading.Lock` only. | Client or proxy timeouts; a second API process bypasses the lock; no progress or resumability. |
+| D7 | Medium | `api_router.py:1988`, `:2152` | Identity generation (~25 min on 513 tracklets) and reconciliation run synchronously inside HTTP handlers, with `threading.Lock` only. | Client or proxy timeouts; a second API process bypasses the lock; no progress or resumability.  **Generation part addressed by Task 3.1 (§16); reconciliation still synchronous (Phase 3C).** |
 | D8 | Low | `POST /reviews` | When `job_id` is omitted, falls back to the latest CV job. | A stale UI submits a review against a newer job than the one the reviewer saw. |
 | D9 | Low | `api_router.py:2648` | `/identity/reconciliation/run` duplicates `/identity/reconciliation`. | Contract drift risk. |
 | D10 | Low | `canonical_mapping.py:214` | `Tuple` used in an annotation but not imported (harmless under `from __future__ import annotations`; fails linters). | — |
@@ -730,3 +730,107 @@ Background identity workers can call `run_identity_generation` (single-flight, 4
 reconciliation (publication revalidated) from another process. They must follow the lock order, never hold the
 writer lock across long computation or while waiting for another process, and treat `StorageLockTimeoutError`
 as retryable.
+
+## 16. Task 3.1 result (2026-12-15): background, resumable identity evidence generation (D7, evidence part)
+
+### 16.1 Previous path
+
+`POST /identity/generate` ran `run_identity_generation` inside the HTTP request (tracklet index → crop
+extraction from the video → reference index → candidates → analytics → `get_roster` → identity manifest →
+memory refresh), guarded only by an in-process non-blocking lock. No job record, progress, recovery or resume;
+the evidence manifest also embedded wall-clock timings, so identical inputs never gave an identical manifest SHA
+(new defect **D15**).
+
+### 16.2 Architecture
+
+- **Records** reuse `JobManifest` / `JobEvent` / `events.jsonl` but live in `matches/<m>/identity_jobs/igj_<20 hex>/`
+  (+ `execution.json`, `result.json`, `logs/worker.log`). Not in `jobs/`: ~10 CV-job consumers (job lists,
+  latest-CV resolution, `is_match_busy`, dashboards, CV restart recovery) and the identity-memory source inputs
+  treat every non-`input_analysis` entry there as a CV job, so a completed identity job would have changed memory
+  revisions. The ID is a digest of a cheap submission fingerprint (CV job id/completion, `pipeline_manifest.json`
+  and `effective_config.json` hashes, Stage 9 size, recorded video SHA + size, roster content, reference set,
+  request config) — no video hashing in the request.
+- **Submission** (`generation_jobs.submit`): explicit validation (match, job exists, not `input_analysis`,
+  completed, Stage 9 present, video present for crops) → under the match `identity_job_submit` lock: create +
+  persist + `job_created` event, or reuse an active job (202 `DEDUPLICATED`), or return a completed identical job
+  (200 `REUSED_COMPLETED`, nothing re-run), or resume a failed one (202 `RESUMED`). Then enqueue.
+- **Dispatcher**: `IdentityGenerationRunner` in the API process, one thread, launches one worker subprocess at a
+  time and waits; it never writes the record while a worker runs. Shutdown stops dispatch but does not kill
+  workers.
+- **Worker** (`python -m src.identity.generation_worker`): takes the job ownership OS lock
+  (`locks/identity_job_<id>.lock`, 10 s; else exit 3), increments the attempt, re-verifies the submission
+  fingerprint (mismatch → `SOURCE_CHANGED`, non-recoverable), then waits bounded for the match
+  `identity_generation` lock and the host `locks/gpu_worker.lock` (also taken by the CV runner around its
+  subprocess), runs the unchanged `run_identity_generation` with a progress callback, writes `result.json`, and
+  sets COMPLETED only if memory refresh returned READY (otherwise FAILED with the partial result).
+- **Lock order**: job ownership → identity_generation (match) → GPU slot (host) → REVIEW_MEMORY_LOCK → identity
+  writer. The CV runner takes only the GPU slot; the submission lock is taken alone (probes ownership
+  non-blocking). Waits use `interprocess_lock_waiting` (non-blocking first, reports `waiting_for_resource`, then
+  windows) bounded by `SPORTSALGO_GPU_WAIT_SECONDS` (default 6 h) → explicit recoverable failure.
+- **Progress**: work-based bands per stage (source verification 0–5, evidence initialisation 5–10, tracklet
+  evidence 10–75 by completed tracklets, validation 75–80, manifest publication 80–85, identity index 85–92,
+  memory refresh 92–99, 100 only on completion); monotonic within an attempt; ≤ ~20 tracklet events per run.
+- **Checkpoints** (`tracklet_crops.extract_tracklet_crops`): after a tracklet's crops are written, an atomic
+  checkpoint `identity/evidence_checkpoints/<fingerprint>/trk_*.json` (checksum, schema, fingerprint, tracklet
+  evidence, candidates examined). Fingerprint = verified sources (video, Stage 9, Stage 2b, checkpoint SHA,
+  provenance status) + evidence policy + schemas, so changed inputs never reuse. Reuse requires checksum,
+  fingerprint, model validation and every crop SHA-256 to verify (a crop file's presence is not proof). Stage 2b
+  features are streamed only for pending tracklets (per-(track, region) heaps are independent, so results are
+  identical). A published manifest for identical sources + policy covering exactly the Stage 9 tracklets, with
+  all crops verified, is reused unchanged. Crop paths are content-addressed (no duplicates). Recovery re-reads
+  the video frames of unfinished tracklets by frame index; there is no decoder-state resumption.
+- **D15 fix**: manifest `sampling_seconds`/`extraction_seconds` are written as 0.0 and real timings go to
+  `identity/evidence_run_metrics.json`; rejection-count keys are sorted, so fresh and checkpoint-restored
+  tracklets serialise identically. Existing manifests still validate.
+- **Recovery** (`generation_jobs.recover_jobs`, called on API startup): QUEUED → enqueue; RUNNING whose owner lock
+  is held → `OWNER_ALIVE`, untouched; RUNNING whose owner is gone → `job_interrupted`, requeued to resume from
+  checkpoints (≤ 2 automatic recoveries, then FAILED-recoverable); terminal → untouched. The dispatcher applies
+  the same rule when a worker exits without a terminal state.
+- **API**: `POST /identity/generate` → 202/200 with `identity_generation_job_id`, `status_url`; `sync: true`
+  keeps the legacy synchronous body (existing synchronous tests now pass it explicitly). `GET
+  /matches/{m}/identity/jobs` and `/identity/jobs/{id}` are read-only (no locks, no writes).
+- **Client**: `generateMatchIdentity` polls the job and resolves with the stored result (same `manifest` /
+  `tracklets_index` keys) only on `completed`; rejects on failure/timeout. No page changes.
+
+### 16.3 Verification
+
+`tests/test_identity_generation_jobs.py` (15 tests) and `frontend/tests/identityGenerationJobs.test.ts` (4) pass;
+see the test matrix. Workers are real processes; the A/B tests run the production worker subprocess launched by
+the in-API runner through `TestClient`. Windows only; the POSIX lock branch is not runtime-verified.
+
+Controlled benchmark (temporary store, real 51-frame MP4, 23 tracklets incl. one synthetic-only and one with no
+eligible observation; one run each):
+
+| Measurement | Value |
+|---|---|
+| `POST` → 202 | 0.101 s; 5 duplicate POSTs 0.016–0.023 s, all 202 `DEDUPLICATED` |
+| Status poll latency | median 0.009 s, max 0.056 s (40 polls during the run) |
+| Queue → worker start (subprocess launch + imports: job-management overhead) | 4.78 s |
+| Worker processing (worker start → completed) | 3.70 s: sources 0.51, init 0.02, tracklets 1.46, validation 0.16, publication 0.02, identity index 1.15, memory 0.34 |
+| Submit → completed wall | 8.61 s; 23 tracklets, 105 crops, memory READY, 36 events |
+| Killed after 10 checkpoints → recovery scan → resume | recovery 0.03 s (`REQUEUED`); resume process 8.65 s; 10 tracklets reused, 13 processed, 0 rejected; tracklet stage 0.81 s vs 1.46 s |
+| Manifest SHA: API uninterrupted / killed+resumed / direct uninterrupted | `d51c6a86…` / `d51c6a86…` / `d51c6a86…` |
+
+Asynchronous execution does not make extraction faster; it moves it out of the request and adds ~5 s worker
+start-up on this machine.
+
+Real-match regression (scratch copy of `match_5e40ba80/job_e9f2f4b9`; nothing written to the real store): the
+existing manifest qualified for reuse (probe 0.36 s), so the background job (202 in 0.055 s) reused all 513
+tracklets, regenerated 0 crops, left the 1,450 crop files and the manifest bytes unchanged, and completed with
+memory READY (worker 23.7 s, 13 events; the time is the identity index, candidates, analytics and memory
+rebuild). An identical resubmission returned 200 `REUSED_COMPLETED`. The unchanged generation step rewrites the
+reference-index manifest, so memory did a full rebuild (`SOURCE_INPUTS_CHANGED:jobs`) and reconciliation got a
+new run ID (`recon_938579258b6de45d`) with identical results: 513 inspected, 489 eligible, 2,371 candidates,
+477 queries, 804 ambiguous, 4,035 exclusions, 0 co-present.
+
+### 16.4 Remaining limitations
+
+- **D7 is not fully resolved**: reconciliation still runs synchronously inside the HTTP request (Phase 3C).
+- Only crop extraction is checkpointed; tracklet index, reference index, candidates, analytics and memory refresh
+  re-run on resume (deterministic, cheap relative to video decoding on large jobs).
+- The dispatcher runs one identity worker at a time per API process; the GPU slot serialises identity workers and
+  CV jobs host-wide. One Uvicorn worker is still required (dispatcher and CV runner state are per process).
+- A worker that dies before taking ownership leaves the job QUEUED until the next startup recovery or
+  resubmission.
+- The reference-index manifest is rewritten on every generation (pre-existing), which invalidates memory and
+  reconciliation runs even when evidence is reused.

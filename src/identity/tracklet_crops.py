@@ -284,11 +284,111 @@ def update_tracklet_crop_metadata(output, manifest):
     atomic_write(path, json.dumps(index, indent=2).encode())
 
 
+CHECKPOINT_SCHEMA_VERSION = "1.0.0"
+CHECKPOINT_DIR = "evidence_checkpoints"
+RUN_METRICS = "identity/evidence_run_metrics.json"
+_FAILED_REASONS = ("FRAME_DECODE_FAILED", "JPEG_ENCODE_FAILED", "JPEG_WRITE_FAILED")
+
+
+def _canonical(value) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+def evidence_fingerprint(sources, policy) -> str:
+    """Everything that determines per-tracklet evidence: verified sources, policy and crop/checkpoint schema.
+
+    A changed video, Stage 9/2b artifact, checkpoint hash or evidence policy yields a different fingerprint, so
+    checkpoints from incompatible inputs live in a different directory and can never be reused.
+    """
+    return hashlib.sha256(_canonical({
+        "crop_schema": CROP_SCHEMA_VERSION, "checkpoint_schema": CHECKPOINT_SCHEMA_VERSION,
+        "sources": sources.model_dump(mode="json"), "policy": policy.model_dump(mode="json"),
+    })).hexdigest()
+
+
+def _crops_verified(output, track) -> bool:
+    """A crop file's presence is not proof of completed work: its bytes must match the recorded SHA-256."""
+    from .evidence_provenance import artifact_hash
+    return all(artifact_hash(output / "identity" / sample.crop_relative_path) == sample.crop_sha256
+               for sample in track.samples)
+
+
+def _write_checkpoint(directory, fingerprint, track, examined):
+    payload = {"schema_version": CHECKPOINT_SCHEMA_VERSION, "fingerprint": fingerprint,
+               "tracklet": track.model_dump(mode="json"), "candidates_examined": int(examined)}
+    payload["checksum"] = hashlib.sha256(_canonical(payload)).hexdigest()
+    atomic_write(directory / f"{track.tracklet_id}.json", _canonical(payload))
+
+
+def _load_checkpoint(output, directory, fingerprint, track_id):
+    """Return (TrackletEvidence, candidates_examined) for a verified checkpoint, else None (retry the tracklet)."""
+    tid = make_tracklet_id(track_id)
+    path = directory / f"{tid}.json"
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_bytes())
+        checksum = payload.pop("checksum")
+        if (checksum != hashlib.sha256(_canonical(payload)).hexdigest()
+                or payload.get("schema_version") != CHECKPOINT_SCHEMA_VERSION
+                or payload.get("fingerprint") != fingerprint):
+            return None
+        track = TrackletEvidence.model_validate(payload["tracklet"])
+        examined = int(payload["candidates_examined"])
+    except (ValueError, KeyError, TypeError):
+        return None
+    if track.tracklet_id != tid or track.source_track_id != track_id or examined < 0 or not _crops_verified(output, track):
+        return None
+    return track, examined
+
+
+def _reusable_manifest(output, sources, policy):
+    """An existing published manifest for the same verified sources and policy, with every crop verified."""
+    path = output / EVIDENCE_MANIFEST
+    if not path.is_file():
+        return None
+    try:
+        manifest = EvidenceManifest.model_validate_json(path.read_bytes())
+    except ValueError:
+        return None
+    if manifest.sources != sources or manifest.policy != policy:
+        return None
+    # It must cover exactly the Stage 9 tracklets (same verified stage hash, but never trust a partial manifest).
+    track_ids = pd.read_parquet(output / STAGE9, columns=["track_id"])["track_id"].unique()
+    if sorted(make_tracklet_id(int(track_id)) for track_id in track_ids) != sorted(
+            track.tracklet_id for track in manifest.tracklets):
+        return None
+    return manifest if all(_crops_verified(output, track) for track in manifest.tracklets) else None
+
+
+def _stats(match_id, job_id, manifest, contacts, run):
+    totals = manifest.rejected_observation_counts
+    return {"match_id": match_id, "job_id": job_id, "tracklets_processed": manifest.tracklet_count,
+            "crops_extracted": manifest.crop_count, "crops_failed": sum(totals.get(r, 0) for r in _FAILED_REASONS),
+            "evidence_manifest": EVIDENCE_MANIFEST, "candidates_examined": manifest.candidates_examined,
+            "crop_size_bytes": manifest.crop_size_bytes, "sampling_seconds": run["sampling_seconds"],
+            "extraction_seconds": run["extraction_seconds"],
+            "contact_pages": contacts.total_pages if contacts else None,
+            "contact_size_bytes": contacts.image_size_bytes if contacts else None,
+            "rejected_observation_counts": dict(totals), "evidence_reuse": run["reuse"]}
+
+
 def extract_tracklet_crops(match_id, job_id, *, max_crops_per_track=5, preview_max_dim=None,
-                           policy=None, store=None):
-    """Replace the existing early/middle/late gallery with traceable evidence samples."""
+                           policy=None, store=None, progress=None):
+    """Build traceable, quality-gated evidence samples with per-tracklet resumable checkpoints (Task 3.1).
+
+    Selection, quality gates, synthetic exclusion and visibility reporting are unchanged. Each completed tracklet
+    is checkpointed atomically under ``identity/evidence_checkpoints/<fingerprint>/`` after its crops are written;
+    a later run reuses a checkpoint only if its checksum, fingerprint, schema and every crop SHA-256 verify, and
+    re-processes the tracklet otherwise. An existing manifest for identical verified sources and policy whose
+    crops all verify is reused unchanged. Crop paths are content-addressed, so a re-processed tracklet never
+    duplicates files. The manifest's ``sampling_seconds``/``extraction_seconds`` are written as 0.0 so identical
+    inputs give an identical manifest SHA (D15); real timings go to ``identity/evidence_run_metrics.json``.
+    Recovery re-reads video frames for unfinished tracklets (seek by frame index); it does not resume a decoder.
+    """
     started = perf_counter()
     store = store or get_local_store()
+    report = progress or (lambda *args, **kwargs: None)
     sources = read_job_sources(store, match_id, job_id)
     output = store.get_job_output_dir(match_id, job_id)
     configuration = store.get_job(job_id, match_id=match_id).get("configuration_snapshot") or {}
@@ -297,14 +397,35 @@ def extract_tracklet_crops(match_id, job_id, *, max_crops_per_track=5, preview_m
         min_bbox_height=configuration.get("min_crop_height") or REID_MIN_BBOX_H,
         min_sharpness=REID_CROP_GATE_BLUR_VAR_MIN,
     )
+    fingerprint = evidence_fingerprint(sources, policy)
+    reuse = {"fingerprint": fingerprint, "manifest_reused": False, "tracklets_reused": 0,
+             "tracklets_processed": 0, "checkpoints_rejected": 0}
+
+    existing = _reusable_manifest(output, sources, policy)
+    if existing is not None:
+        report("evidence_initialization", 1, 1, {"manifest_reused": True})
+        report("tracklet_evidence", existing.tracklet_count, existing.tracklet_count, {"tracklets_reused": existing.tracklet_count})
+        if read_job_sources(store, match_id, job_id) != sources:
+            raise StorageConflictError("Evidence sources changed during extraction.")
+        report("evidence_validation", 1, 1, {})
+        data = (output / EVIDENCE_MANIFEST).read_bytes()
+        contacts = write_contact_sheets(output, existing, hashlib.sha256(data).hexdigest())
+        update_tracklet_crop_metadata(output, existing)
+        report("manifest_publication", 1, 1, {"manifest_reused": True})
+        reuse.update(manifest_reused=True, tracklets_reused=existing.tracklet_count)
+        run = {"sampling_seconds": perf_counter() - started, "extraction_seconds": 0.0, "reuse": reuse}
+        atomic_write(output / RUN_METRICS, _canonical(run))
+        return _stats(match_id, job_id, existing, contacts, run)
+
     rows = pd.read_parquet(output / STAGE9, columns=[
         "track_id", "frame_id", "src_det_idx", "is_synthetic", "conf", "x1", "y1", "x2", "y2",
     ])
     if rows.duplicated(["track_id", "frame_id"]).any():
         raise StorageValidationError("DUPLICATE_TRACK_FRAME_CONFLICT in evidence source")
+    checkpoint_dir = output / "identity" / CHECKPOINT_DIR / fingerprint
     capture = cv2.VideoCapture(str(store.get_match_video_abs_path(match_id)))
-    tracks = []
-    total_examined = 0
+    tracks = {}
+    examined_by_track = {}
     image_seconds = 0.0
     try:
         if not capture.isOpened():
@@ -312,17 +433,37 @@ def extract_tracklet_crops(match_id, job_id, *, max_crops_per_track=5, preview_m
         fps = capture.get(cv2.CAP_PROP_FPS)
         plans, keys = _plan_tracks(rows, policy, int(capture.get(cv2.CAP_PROP_FRAME_WIDTH)),
                                    int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT)))
+        for track_id in plans:
+            loaded = _load_checkpoint(output, checkpoint_dir, fingerprint, track_id)
+            if loaded is not None:
+                tracks[track_id], examined_by_track[track_id] = loaded
+            elif (checkpoint_dir / f"{make_tracklet_id(track_id)}.json").is_file():
+                reuse["checkpoints_rejected"] += 1
+        reuse["tracklets_reused"] = len(tracks)
+        pending = [track_id for track_id in plans if track_id not in tracks]
         verified = sources.feature_provenance_status == "VERIFIED"
-        features, valid_keys = (_feature_rows(output / STAGE2B, keys, policy.candidates_per_region)
-                                if verified else ({}, set()))
-        for track_id, (genuine, observations, rejected) in plans.items():
+        # Per-(track, region) heaps are independent, so restricting keys to pending tracks yields the same
+        # features for those tracks as a full pass.
+        pending_set = set(pending)
+        pending_keys = {key: [entry for entry in entries if entry[0][0] in pending_set]
+                        for key, entries in keys.items()}
+        pending_keys = {key: entries for key, entries in pending_keys.items() if entries}
+        features, valid_keys = (_feature_rows(output / STAGE2B, pending_keys, policy.candidates_per_region)
+                                if verified and pending_keys else ({}, set()))
+        report("evidence_initialization", 1, 1, {"tracklets": len(plans), "tracklets_reused": len(tracks),
+                                                 "checkpoints_rejected": reuse["checkpoints_rejected"]})
+        total = len(plans)
+        step = max(1, total // 20)
+        done = len(tracks)
+        report("tracklet_evidence", done, total, {"tracklets_reused": len(tracks)})
+        for track_id in pending:
+            genuine, observations, rejected = plans[track_id]
             if not verified:
                 count = sum(map(len, observations))
                 if count:
                     rejected["FEATURE_PROVENANCE_" + sources.feature_provenance_status] += count
                 observations = []
             shortlist = _shortlist(observations, features, valid_keys, policy.candidates_per_region, rejected)
-            total_examined += len(shortlist)
             eligible = []
             for candidate in sorted(shortlist, key=lambda item: item.frame_id):
                 before = perf_counter()
@@ -344,32 +485,41 @@ def extract_tracklet_crops(match_id, job_id, *, max_crops_per_track=5, preview_m
                     rejected["JPEG_WRITE_FAILED"] += 1
                 image_seconds += perf_counter() - before
             status = "READY" if samples else "NO_ELIGIBLE_OBSERVATIONS" if genuine else "NO_GENUINE_OBSERVATIONS"
-            tracks.append(TrackletEvidence(tracklet_id=tid, source_track_id=track_id, evidence_status=status,
-                                          crop_count=len(samples), samples=samples, rejected_observation_counts=dict(rejected)))
+            track = TrackletEvidence(tracklet_id=tid, source_track_id=track_id, evidence_status=status,
+                                     crop_count=len(samples), samples=samples,
+                                     # sorted: fresh and checkpoint-restored tracklets serialise identically
+                                     rejected_observation_counts=dict(sorted(rejected.items())))
+            _write_checkpoint(checkpoint_dir, fingerprint, track, len(shortlist))
+            tracks[track_id], examined_by_track[track_id] = track, len(shortlist)
+            reuse["tracklets_processed"] += 1
+            done += 1
+            if done % step == 0 or done == total:
+                report("tracklet_evidence", done, total, {"tracklets_reused": reuse["tracklets_reused"],
+                                                          "tracklets_processed": reuse["tracklets_processed"]})
     finally:
         capture.release()
+    ordered = [tracks[track_id] for track_id in plans]
     if read_job_sources(store, match_id, job_id) != sources:
         raise StorageConflictError("Evidence sources changed during extraction.")
     totals = Counter()
-    for track in tracks:
+    for track in ordered:
         totals.update(track.rejected_observation_counts)
     manifest = EvidenceManifest(
-        match_id=match_id, job_id=job_id, sources=sources, policy=policy, tracklets=tracks,
-        tracklet_count=len(tracks), crop_count=sum(track.crop_count for track in tracks),
-        candidates_examined=total_examined, extraction_seconds=image_seconds,
-        sampling_seconds=perf_counter() - started,
-        crop_size_bytes=sum(sample.file_size_bytes for track in tracks for sample in track.samples),
-        rejected_observation_counts=dict(totals),
+        match_id=match_id, job_id=job_id, sources=sources, policy=policy, tracklets=ordered,
+        tracklet_count=len(ordered), crop_count=sum(track.crop_count for track in ordered),
+        candidates_examined=sum(examined_by_track.values()), extraction_seconds=0.0, sampling_seconds=0.0,
+        crop_size_bytes=sum(sample.file_size_bytes for track in ordered for sample in track.samples),
+        rejected_observation_counts=dict(sorted(totals.items())),
     )
+    if not all(_crops_verified(output, track) for track in ordered):
+        raise StorageConflictError("Evidence crop files changed before publication.")
+    report("evidence_validation", 1, 1, {"tracklets": len(ordered), "crops": manifest.crop_count})
     manifest_path = output / EVIDENCE_MANIFEST
     data = manifest.model_dump_json(indent=2).encode()
     contacts = write_contact_sheets(output, manifest, hashlib.sha256(data).hexdigest())
     atomic_write(manifest_path, data)
     update_tracklet_crop_metadata(output, manifest)
-    return {"match_id": match_id, "job_id": job_id, "tracklets_processed": len(tracks),
-            "crops_extracted": manifest.crop_count, "crops_failed": sum(totals.get(reason, 0) for reason in (
-                "FRAME_DECODE_FAILED", "JPEG_ENCODE_FAILED", "JPEG_WRITE_FAILED",
-            )), "evidence_manifest": EVIDENCE_MANIFEST, "candidates_examined": total_examined,
-            "crop_size_bytes": manifest.crop_size_bytes, "sampling_seconds": manifest.sampling_seconds,
-            "extraction_seconds": manifest.extraction_seconds, "contact_pages": contacts.total_pages,
-            "contact_size_bytes": contacts.image_size_bytes, "rejected_observation_counts": dict(totals)}
+    report("manifest_publication", 1, 1, {"evidence_manifest_sha256": hashlib.sha256(data).hexdigest()})
+    run = {"sampling_seconds": perf_counter() - started, "extraction_seconds": image_seconds, "reuse": reuse}
+    atomic_write(output / RUN_METRICS, _canonical(run))
+    return _stats(match_id, job_id, manifest, contacts, run)

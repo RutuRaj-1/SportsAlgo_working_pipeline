@@ -59,6 +59,11 @@ Permanent instructions for agents working in this repository. Keep this file sho
     `identity_writer_lock`; never acquire outward, never hold the writer lock across long computation or while
     waiting on another process. Compute outside, revalidate inputs under the lock, then publish. Never delete
     lock files. Locks do not replace source checksums or make multi-file writes transactional (D5).
+12. Identity evidence generation runs as a background job (`src/identity/generation_jobs.py`, worker
+    `generation_worker.py`); records live in `matches/<m>/identity_jobs/`, never in `jobs/`. Only the worker that
+    holds the job ownership lock writes a running job's record. GPU work takes the host `locks/gpu_worker.lock`
+    (shared with the CV runner). Evidence checkpoints are reused only after checksum, fingerprint and crop-hash
+    verification. API tests that need the legacy synchronous body pass `"sync": true`.
 
 ## Working rules
 

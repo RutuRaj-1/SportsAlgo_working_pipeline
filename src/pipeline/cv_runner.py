@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -18,6 +19,7 @@ from src.storage.local_store import (
     register_active_job,
     unregister_active_job,
 )
+from src.storage.process_lock import gpu_wait_seconds, gpu_worker_lock_path, interprocess_lock_waiting
 from src.storage.schemas import JobStatus
 from .job_config import EffectiveJobConfig
 
@@ -220,6 +222,7 @@ class PipelineRunner:
         child_env["PYTHONIOENCODING"] = "utf-8"
 
         now_start = _utc_now()
+        gpu_slot = ExitStack()
         try:
             st.update_job(
                 match_id,
@@ -237,6 +240,16 @@ class PipelineRunner:
                 status=JobStatus.RUNNING,
                 message="Isolated CV worker process started on bounded single-GPU queue.",
             )
+
+            def _waiting_for_gpu(_waited: float, first: bool) -> None:
+                if first:
+                    st.update_job(match_id, job_id, status=JobStatus.RUNNING,
+                                  current_stage="Waiting for GPU worker slot (identity generation running)")
+
+            # Task 3.1: host-wide single-GPU slot shared with identity-generation workers (separate processes).
+            gpu_slot.enter_context(interprocess_lock_waiting(
+                gpu_worker_lock_path(st), label="GPU worker slot", max_wait=gpu_wait_seconds(),
+                on_wait=_waiting_for_gpu))
 
             worker_py = _resolve_worker_python()
             proc = subprocess.Popen(
@@ -380,6 +393,7 @@ class PipelineRunner:
             except Exception:
                 pass
         finally:
+            gpu_slot.close()
             unregister_active_job(job_id)
             with self._lock:
                 self._live_procs.pop(job_id, None)

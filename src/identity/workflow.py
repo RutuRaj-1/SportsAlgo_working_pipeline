@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from src.exp_det_track.postprocess.lineage import load_job_lineage
 from src.storage.local_store import LocalStorageService, StorageConflictError, StorageError, _utc_now, get_local_store
@@ -103,6 +103,7 @@ def run_identity_generation(
     extract_crops: bool = True,
     max_crops_per_track: int = 5,
     min_appearance_similarity: float = -1.0,
+    progress: Optional[Callable[..., None]] = None,
 ) -> Dict[str, Any]:
     """
     Execute complete Prompt 06 identity preparation + candidate ranking + analytics
@@ -117,7 +118,8 @@ def run_identity_generation(
     with identity_generation_lock(st, match_id):
         return _run_identity_generation_locked(
             match_id, job_id, st, feature_extractor=feature_extractor, extract_crops=extract_crops,
-            max_crops_per_track=max_crops_per_track, min_appearance_similarity=min_appearance_similarity)
+            max_crops_per_track=max_crops_per_track, min_appearance_similarity=min_appearance_similarity,
+            progress=progress)
 
 
 def _run_identity_generation_locked(
@@ -129,7 +131,10 @@ def _run_identity_generation_locked(
     extract_crops: bool,
     max_crops_per_track: int,
     min_appearance_similarity: float,
+    progress: Optional[Callable[..., None]] = None,
 ) -> Dict[str, Any]:
+    report = progress or (lambda *args, **kwargs: None)
+    report("source_verification", 0, 1, {})
     job = st.get_job(job_id, match_id=match_id)
     if job.get("pipeline_id") == "input_analysis":
         raise ValueError(f"Job '{job_id}' is input_analysis; provide a completed CV job_id.")
@@ -137,6 +142,7 @@ def _run_identity_generation_locked(
     if job.get("status") != "completed":
         raise StorageConflictError("Identity generation requires a completed CV job.")
     sources = read_job_sources(st, match_id, job_id, allow_missing_legacy_video=not extract_crops)
+    report("source_verification", 1, 1, {})
     out_dir = st.get_job_output_dir(match_id, job_id)
     tracklets_idx = build_tracklet_representations(match_id, job_id, store=st)
 
@@ -147,6 +153,7 @@ def _run_identity_generation_locked(
             job_id,
             max_crops_per_track=max_crops_per_track,
             store=st,
+            progress=report,
         )
         # Reload enriched index containing extracted crops provenance
         tracklets_idx = json.loads((out_dir / "identity" / "tracklets_index.json").read_text(encoding="utf-8"))
@@ -155,7 +162,9 @@ def _run_identity_generation_locked(
         if evidence and not stale:
             update_tracklet_crop_metadata(out_dir, evidence)
             tracklets_idx = json.loads((out_dir / "identity" / "tracklets_index.json").read_text(encoding="utf-8"))
+        report("manifest_publication", 1, 1, {"extract_crops": False, "existing_evidence": bool(evidence and not stale)})
 
+    report("identity_index", 0, 1, {})
     ref_manifest = build_reference_embedding_index(
         match_id,
         job_id,
@@ -210,8 +219,11 @@ def _run_identity_generation_locked(
     (out_dir / "identity" / "identity_manifest.json").write_text(
         json.dumps(identity_manifest, indent=2), encoding="utf-8"
     )
+    report("identity_index", 1, 1, {})
     from .player_memory import refresh_player_memory
+    report("memory_refresh", 0, 1, {})
     memory_summary = refresh_player_memory(st, match_id, job_id)
+    report("memory_refresh", 1, 1, {"memory_health": memory_summary.get("memory_health")})
     return {
         "manifest": identity_manifest,
         "tracklets_index": tracklets_idx,

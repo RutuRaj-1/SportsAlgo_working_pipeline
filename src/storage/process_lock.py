@@ -146,3 +146,48 @@ def interprocess_lock(path: Path, *, timeout: float, label: str = "storage",
                     os.close(fd)
     finally:
         state.mutex.release()
+
+
+@contextmanager
+def interprocess_lock_waiting(path: Path, *, label: str, max_wait: float, poll_window: float = 2.0,
+                              on_wait=None) -> Iterator[Path]:
+    """Wait (bounded by ``max_wait``) for a lock. The first attempt is non-blocking; if it fails,
+    ``on_wait(waited_seconds, first=True)`` is called immediately (so a worker can report what it is waiting for),
+    then attempts continue in short windows with ``first=False``. Raises StorageLockTimeoutError at the bound."""
+    deadline = time.monotonic() + max(float(max_wait), 0.0)
+    attempt_timeout = 0.0
+    calls = 0
+    while True:
+        try:
+            context = interprocess_lock(path, timeout=attempt_timeout, label=label)
+            held = context.__enter__()
+            break
+        except StorageLockTimeoutError:
+            remaining = deadline - time.monotonic()
+            if on_wait is not None:
+                on_wait(float(max_wait) - max(remaining, 0.0), first=calls == 0)
+            calls += 1
+            if remaining <= 0:
+                raise StorageLockTimeoutError(label, Path(path), float(max_wait)) from None
+            attempt_timeout = min(poll_window, remaining)
+    try:
+        yield held
+    finally:
+        context.__exit__(None, None, None)
+
+
+GPU_WORKER_LOCK = "gpu_worker"
+DEFAULT_GPU_WAIT_SECONDS = 6 * 3600.0
+
+
+def gpu_worker_lock_path(store) -> Path:
+    """Host-wide single-GPU worker slot shared by CV pipeline jobs and identity-generation workers."""
+    return store.safe_resolve(Path("locks") / f"{GPU_WORKER_LOCK}.lock")
+
+
+def gpu_wait_seconds() -> float:
+    try:
+        value = float(os.environ.get("SPORTSALGO_GPU_WAIT_SECONDS", DEFAULT_GPU_WAIT_SECONDS))
+    except ValueError:
+        return DEFAULT_GPU_WAIT_SECONDS
+    return value if value > 0 else DEFAULT_GPU_WAIT_SECONDS

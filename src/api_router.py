@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional
 
 import pandas as pd
 from fastapi import APIRouter, File, Form, HTTPException, Query, Response, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field, ValidationError
 
 from src.pipeline import (
@@ -143,6 +143,9 @@ class IdentityGenerateRequest(BaseModel):
     extract_crops: bool = True
     max_crops_per_track: int = Field(5, ge=1, le=5)
     min_appearance_similarity: float = Field(-1.0, ge=-1.0, le=1.0)
+    # Task 3.1: default is an asynchronous, persistent background job (HTTP 202). ``sync`` keeps the legacy
+    # in-request execution for tests and internal callers (same convention as input-analysis ``sync``).
+    sync: bool = False
 
 
 class ReconciliationRunRequest(BaseModel):
@@ -1987,10 +1990,60 @@ def archive_match_player(match_id: str, player_id: str):
 
 @router.post("/matches/{match_id}/identity/generate")
 def generate_match_identity(match_id: str, payload: Optional[IdentityGenerateRequest] = None):
-    from src.identity import resolve_latest_cv_job, run_identity_generation
+    """Submit identity evidence generation.
 
+    Default: validate cheaply, persist an ``identity_generation`` job and return HTTP 202 with its ID and
+    ``status_url``; a background worker process does the work (identical requests reuse the active job; an
+    identical completed job returns 200). ``sync: true`` runs the legacy synchronous path and returns its result.
+    """
     store = get_local_store()
     req = payload or IdentityGenerateRequest()
+    if not req.sync:
+        from src.identity import generation_jobs
+
+        try:
+            code, body = generation_jobs.submit(
+                store, match_id,
+                generation_jobs.IdentityGenerationConfig(**req.model_dump(exclude={"sync"})),
+                enqueue=generation_jobs.get_identity_generation_runner().enqueue,
+            )
+        except StorageError as exc:
+            raise _handle_storage_error(exc)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return JSONResponse(status_code=code, content=body)
+    return _generate_match_identity_sync(match_id, store, req)
+
+
+@router.get("/matches/{match_id}/identity/jobs")
+def list_identity_generation_jobs(match_id: str):
+    """Read-only list of persistent identity-generation jobs for a match."""
+    from src.identity import generation_jobs
+
+    store = get_local_store()
+    try:
+        store.get_match(match_id)
+        return {"match_id": match_id, "jobs": generation_jobs.list_jobs(store, match_id)}
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/identity/jobs/{identity_job_id}")
+def get_identity_generation_job(match_id: str, identity_job_id: str):
+    """Read-only status, progress events, execution/attempt info and (when completed) the result summary."""
+    from src.identity import generation_jobs
+
+    store = get_local_store()
+    try:
+        store.get_match(match_id)
+        return generation_jobs.job_status(store, match_id, identity_job_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+def _generate_match_identity_sync(match_id: str, store, req: "IdentityGenerateRequest"):
+    from src.identity import resolve_latest_cv_job, run_identity_generation
+
     try:
         store.get_match(match_id)
         target_job_id = req.job_id

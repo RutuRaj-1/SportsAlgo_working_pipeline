@@ -190,11 +190,37 @@ prototypes and a static reference). Gallery work is counted by wrapping `load_tr
 
 | ID | Type | Test | Pass condition |
 |---|---|---|---|
-| T-3.1 | I | `POST /identity/generate` async | 202 in <1 s; job record and progress events |
-| T-3.2 | I | Kill and resume | No duplicate crops; manifest SHA equals an uninterrupted run |
-| T-3.3 | U | Identical inputs | Identical evidence manifest SHA |
+| T-3.1 | I | `POST /identity/generate` async | 202 in <1 s; job record and progress events — **Pass (Task 3.1)** |
+| T-3.2 | I | Kill and resume | No duplicate crops; manifest SHA equals an uninterrupted run — **Pass (Task 3.1)** |
+| T-3.3 | U | Identical inputs | Identical evidence manifest SHA — **Pass (Task 3.1, after the D15 fix)** |
 | T-3.4 | I | Two processes write reviews concurrently | No lost or interleaved audit lines; both events present — **Pass (Task 3.3)** |
-| T-3.5 | I | Synthetic-only tracklet | `NO_GENUINE_OBSERVATIONS`; never in the gallery |
+| T-3.5 | I | Synthetic-only tracklet | `NO_GENUINE_OBSERVATIONS`; never in the gallery — **Pass (Task 3.1)** |
+
+### Phase 3: Task 3.1 implemented (background, resumable identity evidence generation)
+
+Files: `tests/test_identity_generation_jobs.py` (15 tests; helpers in `tests/identity_job_workers.py`) and
+`frontend/tests/identityGenerationJobs.test.ts` (4). Fixture: small real MP4 + real Stage 9/2b (7 tracklets, track 2
+synthetic-only). Workers are real `spawn` processes; A and B run the production worker subprocess via the in-API
+runner. Windows only.
+
+| ID | Test | Pass condition | Result |
+|---|---|---|---|
+| T-3.1 | A/O `test_a_o_api_returns_202_fast…` | 202 < 1 s, `igj_` id ≠ CV job id, `status_url`, persisted `job.json` + `job_created`; no `manifest` in the 202 body; background completion with result, memory READY, manifest hash; identical resubmission → 200 `REUSED_COMPLETED`; `sync: true` → legacy body | Pass |
+| T-3.1b | O invalid sources | unknown job 404, running job 409, missing Stage 9 400; no job record created | Pass |
+| T-3.1c | B/K worker waiting for the GPU slot | 202 < 1 s; status "Waiting for GPU worker slot"; 10 status + memory GETs < 1 s each; no tracklet work until release; then completed | Pass |
+| T-3.1d | K CV runner vs identity worker | CV subprocess not launched while the GPU slot is held; launched with the slot held after release | Pass |
+| T-3.2 / T-3.3 | C/D/I kill after 3 checkpoints → `recover_jobs` → resume | `REQUEUED`; attempt 2; 3 reused, 4 processed, 0 rejected; crop files == manifest crops (no duplicates); manifest SHA and content equal to an uninterrupted run on an identical copy; progress monotonic per attempt, 100 only at completion, publication before memory refresh | Pass |
+| T-3.1e | E 3 concurrent submissions | one job, outcomes `CREATED` + 2 `DEDUPLICATED`; dispatcher refuses a second enqueue | Pass |
+| T-3.1f | J live paused worker + restart recovery | `OWNER_ALIVE`, record byte-identical; second worker exits 3; one `worker_started`; resubmission `DEDUPLICATED` | Pass |
+| T-3.1g | F config change / video changed after submission | distinct job id; worker `SOURCE_CHANGED` (non-recoverable); resubmission → new job | Pass |
+| T-3.1h | F checkpoint keying | same inputs reuse all; policy change or re-produced Stage 2b → new fingerprint, 0 reused | Pass |
+| T-3.1i | G truncated / tampered checkpoint, tampered / missing crop | 4 rejected and re-processed, manifest reuse refused, final SHA equals the original | Pass |
+| T-3.1j | H worker exception (child process) | FAILED with the message, recoverable, < 100 %, no completion event or result; not re-run implicitly; resubmission resumes to completion | Pass |
+| T-3.1k | H memory refresh not READY | FAILED "memory refresh", partial result recorded, evidence published, < 100 % | Pass |
+| T-3.1l | L generation lock held elsewhere, short wait bound | `waiting_for_resource`, bounded recoverable failure < 15 s; sync API 409; resubmission resumes after release | Pass |
+| T-3.5 | M synthetic-only track 2 | `NO_GENUINE_OBSERVATIONS`, no samples; after `manual_assign` no prototype or replay sample from trk_0002 | Pass |
+| T-3.1n | N polling | job, job list and memory GETs leave every match file byte- and mtime-identical; unknown/invalid id 404/400 | Pass |
+| T-3.1o | frontend adapter | 202 → polls to completion (progress 40/80/100); failure rejects with the persisted error; 200 completed reuse and legacy bodies resolve; bounded timeout | Pass |
 
 ### Phase 3: Task 3.3 implemented (cross-process identity locking, R2)
 
