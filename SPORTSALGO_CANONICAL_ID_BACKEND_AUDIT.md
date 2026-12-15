@@ -220,7 +220,7 @@ Identifier levels in practice:
 | D4 | Medium | `local_store.save_review` | Keeps one active legacy record per `(match_id, track_id)` with no `job_id`. | Reviewing track 12 in job A, then track 12 in job B, archives A's legacy record. The audit log stays correct; legacy `/reviews` consumers see the wrong state. |
 | D5 | Medium | `human_review.submit_identity_decision:398–467` | Four sequential writes (legacy JSON, match audit, job audit, decisions.json) with no transaction or recovery path. `decisions.json` cannot be rebuilt from the audit. | A crash between the match-audit append and the `decisions.json` write leaves memory (rebuilt from audit) and canonical views (read from decisions.json) disagreeing permanently. |
 | D6 | High | `RosterManager.get_roster(auto_init_teams=True)` → `_sync_manifest_and_knowledge` → `local_store.save_operator_knowledge` → `_mark_preprocessing_stale_unlocked` | Read paths (canonical workspace, `/identity/summary`, reconciliation, overlay map) rewrite `roster.json` and `operator_knowledge.json`, and **mark the match's input analysis stale**. Observed on the scratch copy: `roster/roster.json`, `knowledge/operator_knowledge.json`, `preprocessing/latest.json` and `preprocessing/runs/ana_170f840f9f/input_analysis.json` were all rewritten by status calls. | Opening the identity page invalidates preprocessing readiness; concurrent GET plus roster edit can race. |
-| D7 | Medium | `api_router.py:1988`, `:2152` | Identity generation (~25 min on 513 tracklets) and reconciliation run synchronously inside HTTP handlers, with `threading.Lock` only. | Client or proxy timeouts; a second API process bypasses the lock; no progress or resumability.  **Generation part addressed by Task 3.1 (§16); reconciliation still synchronous (Phase 3C).** |
+| D7 | Medium | `api_router.py:1988`, `:2152` | Identity generation (~25 min on 513 tracklets) and reconciliation run synchronously inside HTTP handlers, with `threading.Lock` only. | Client or proxy timeouts; a second API process bypasses the lock; no progress or resumability.  **Resolved: generation (Task 3.1, §16) and reconciliation (Phase 3C, §17) run as background jobs.** |
 | D8 | Low | `POST /reviews` | When `job_id` is omitted, falls back to the latest CV job. | A stale UI submits a review against a newer job than the one the reviewer saw. |
 | D9 | Low | `api_router.py:2648` | `/identity/reconciliation/run` duplicates `/identity/reconciliation`. | Contract drift risk. |
 | D10 | Low | `canonical_mapping.py:214` | `Tuple` used in an annotation but not imported (harmless under `from __future__ import annotations`; fails linters). | — |
@@ -834,3 +834,113 @@ new run ID (`recon_938579258b6de45d`) with identical results: 513 inspected, 489
   resubmission.
 - The reference-index manifest is rewritten on every generation (pre-existing), which invalidates memory and
   reconciliation runs even when evidence is reused.
+
+## 17. Phase 3C result (2026-12-15): reconciliation as persistent background jobs (D7 resolved, D9 consolidated)
+
+### 17.1 Previous path
+
+`POST /matches/{m}/jobs/{j}/identity/reconciliation` (and the `/reconciliation/run` alias, which already called
+the same handler) ran `ShadowReconciliationService.generate_tracklet_candidates` inside the request (~15–20 s on
+the night match): validation + memory READY check, genuine-retention index, deterministic `run_id` from inputs,
+idempotent reuse when the run bundle existed, candidate generation, and (Task 3.3) publication under the writer
+lock after revalidating memory revision and evidence hash.
+
+### 17.2 Architecture
+
+- **Same infrastructure as Task 3.1.** `irj_` jobs live in `matches/<m>/identity_jobs/` with the same `job.json`
+  (JobManifest, `job_type: reconciliation`), `events.jsonl`, `execution.json`, `result.json`; the same dispatcher,
+  worker module (dispatches on `job_type`), ownership lock, `recover_jobs` and status/list endpoints. The
+  dispatcher now has two single-worker lanes: `gpu` (evidence generation) and `cpu` (reconciliation), so a
+  generation waiting for the GPU slot cannot block reconciliation and neither lane fans out. Reconciliation is
+  CPU-only (NumPy; no torch), so it does **not** take the host GPU slot.
+- **Execution job ≠ reconciliation run.** The job (`irj_<20 hex>`, `_<suffix>` for `force_rebuild` re-runs) is a
+  digest of the request (mode, as-of, window, top-K, tracklet, `ensure_prerequisites`), algorithm version, memory
+  pointer revision, evidence-manifest SHA, review-log SHA and dependency job. The run ID (`recon_…`) is computed
+  exactly as before. `result.json` stores `reconciliation_run_id`, the manifest, metrics, memory/decision
+  revisions, evidence SHA and artifact names.
+- **Submission** (`reconciliation_jobs.submit`, used by both POST routes): source job exists, is a completed CV
+  job; structural prerequisites without hashing — evidence manifest present and schema-valid for this match/job,
+  memory pointer/manifest/marker consistent and compatible with the job. Outcomes: 202 `CREATED`, 202
+  `DEDUPLICATED` (identical active job), 200 `REUSED_COMPLETED` (identical completed job whose run bundle still
+  exists; nothing recomputed), 202 `RESUMED` (identical failed job re-run from verified inputs). Changed memory,
+  evidence, review log, mode or configuration → a new job. `force_rebuild` never reuses a completed job.
+- **Prerequisite codes** (409 at submission, or job FAILED in the worker): `EVIDENCE_NOT_INITIALIZED`,
+  `EVIDENCE_GENERATION_PENDING`, `EVIDENCE_GENERATION_FAILED`, `EVIDENCE_STALE`, `EVIDENCE_CORRUPT`,
+  `MEMORY_UNINITIALIZED`, `MEMORY_NEEDS_REBUILD`, `MEMORY_STALE`, `MEMORY_CORRUPT`, `MEMORY_INCOMPATIBLE_JOB`,
+  `UNSUPPORTED_SOURCE_CONFIGURATION`. The worker checks evidence before memory (stale evidence always also stales
+  memory; evidence is the root cause). Another CV job is never substituted.
+- **Combined workflow (opt-in, `ensure_prerequisites: true`).** Missing/unusable evidence → submit or reuse the
+  generation job and record it as `dependency_job_id`; the reconciliation worker waits (bounded,
+  `SPORTSALGO_DEPENDENCY_WAIT_SECONDS`, stage "Waiting for dependency…"); a failed dependency fails the job with
+  `DEPENDENCY_FAILED` and reconciliation never starts. A non-READY memory is refreshed through the existing
+  `refresh_player_memory`. Nothing is triggered by reads; automatic Stage 9 chaining is **deferred** (it would need
+  an opt-in hook after `worker_entry` completes; the CV completion semantics are unchanged).
+- **Progress** (report-only callback added to `generate_tracklet_candidates`; candidate data, ordering and the run
+  signature are untouched — verified byte-identical): prerequisites 0–2, source verification 2–5, memory
+  verification 5–8, candidate retrieval (features, spans) 8–15, candidate generation 15–85 by completed source
+  tracklets (retrieval, comparison, ranking and temporal / cannot-link / decision constraints are interleaved in
+  the algorithm and reported together), result validation 85–90, artifact publication 90–99, 100 only after the
+  published bundle is re-read with checksum verification. Timings stay out of run content (events only).
+- **Stale-publication safeguards.** Computation runs outside the writer lock; publication re-verifies memory READY
+  at the same revision (which covers decision state, roster and references) and the evidence hash under the lock.
+  A review event or source change mid-computation → `STALE_EXECUTION` (recoverable), the previous latest pointer
+  is kept; resubmission creates a new job against the new inputs. A publication I/O failure → FAILED, no pointer,
+  no result; resubmission resumes.
+- **Recovery.** Interrupted reconciliation restarts the computation from verified inputs (no per-candidate
+  checkpoints; ~20 s on the night match). Live owners are never duplicated (`OWNER_ALIVE`).
+- **API / D9.** Both POST routes delegate to one submission service and dedupe to the same job; `sync: true`
+  keeps the legacy synchronous body for tests/internal callers (existing synchronous tests pass it explicitly).
+  No production route bypasses the job path by default.
+- **Client.** `runJobReconciliation` polls the job and resolves with the stored result (`manifest`, `run_metrics`,
+  `idempotent_reuse`) only on `completed`; rejects on failure/stale/timeout; a requeued job keeps polling.
+
+### 17.3 D16 (found by the new process-level tests, fixed)
+
+Under concurrent processes on Windows: (a) `Path.resolve()` intermittently returned `\\?\C:\…` for a file another
+process was creating/locking, so `safe_resolve` raised a false "path escapes root" (1 in ~4 runs of the 3-process
+submission test); (b) `os.replace` over, or a read of, a file another process had open (API status poll vs worker
+publishing `job.json`) raised a transient `PermissionError`, crashing a worker mid-run (recovery then completed it
+on attempt 2). Fixes: `safe_resolve` normalises only the drive-letter `\\?\` form (UNC and others unchanged);
+`src/storage/fs_retry.py` adds bounded retries (40 × 25 ms) for Windows sharing violations to the store's atomic
+JSON writes, `image_artifacts.atomic_write` and job-record reads. After the fix: 12/12 stress runs of both tests,
+full suite green.
+
+### 17.4 Verification
+
+`tests/test_reconciliation_jobs.py` (14 tests) and `frontend/tests/reconciliationJobs.test.ts` (3) pass. Windows
+only; POSIX locking/recovery not runtime-verified.
+
+Real-match regression (scratch copy of `match_5e40ba80/job_e9f2f4b9`; existing Stage 9/2b, 1,450 crops, evidence
+and READY memory reused; no regeneration; nothing written to the real store). Synchronous reference first (outputs
+moved aside), then background jobs through the production API + runner + worker subprocess:
+
+| | RETROSPECTIVE | CAUSAL |
+|---|---|---|
+| Synchronous reference | 18.0 s, `recon_307649e73a844ca4` | 15.1 s, `recon_1b828ff92dca649d` |
+| POST → 202 | 0.167 s | 0.090 s |
+| Queue → worker start (process launch + imports) | 3.57 s | 3.82 s |
+| Worker total | 20.75 s | 19.92 s |
+| of which prerequisites / sources / memory | 4.89 / 2.06 / 0.22 s | 3.94 / 2.00 / 0.21 s |
+| candidate retrieval / generation | 5.24 / 6.89 s | 5.23 / 7.03 s |
+| validation / publication | 0.02 / 1.43 s | 0.01 / 1.49 s |
+| Submit → completed | 24.99 s | 23.89 s |
+| Status poll | median 7.9 ms, max 51 ms | median 7.4 ms, max 48 ms |
+| Identical resubmission | 200 `REUSED_COMPLETED`, 0.070 s | 200 `REUSED_COMPLETED`, 0.073 s |
+| Run ID equal to sync | yes | yes |
+| candidates / comparisons / exclusions / tracklet outcomes / input signature | identical | identical |
+
+Both modes: 513 inspected, 489 eligible, 24 ineligible, 2,371 candidates, 477 queries (97.5 %), 12 eligible
+unresolved, 804 ambiguous, 4,035 exclusions, 0 co-present, 370 candidates at 15–20 s and 632 at 20–30 s
+(`temporal_gap_seconds`; by `genuine_temporal_gap_seconds` 366 / 632). The background path adds the worker
+start-up and the explicit prerequisite verification (one extra memory/evidence hashing pass, ~4–5 s here); it is
+not faster. Single runs; no performance claim.
+
+### 17.5 Status and limitations
+
+- **D7 resolved**: evidence generation (3.1) and reconciliation (3C) both run as persistent, recoverable
+  background jobs by default; synchronous execution only with an explicit `sync: true`.
+- **D9 consolidated**: the alias and the primary route share one submission service and one job.
+- Interrupted reconciliation restarts its computation (no partial resumption). Prerequisite verification hashes
+  the video once more than the synchronous path. One Uvicorn worker, single host, local NTFS/ext4 only; Linux
+  runtime not verified. Automatic Stage 9 chaining is not implemented. CAUSAL remains review-constrained offline
+  replay. Real-match Re-ID accuracy `NOT_MEASURED`.

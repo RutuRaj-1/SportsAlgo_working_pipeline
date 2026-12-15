@@ -28,6 +28,8 @@ from typing import Any, BinaryIO, Dict, List, Optional, Tuple
 
 from pydantic import BaseModel
 
+from .fs_retry import read_bytes_with_retry, replace_with_retry
+
 from .schemas import (
     HumanReviewRecord,
     JobEvent,
@@ -113,6 +115,17 @@ class StorageSecurityError(StorageError):
 
 class StorageConflictError(StorageError):
     """Raised when an operation conflicts with existing non-overwritable state."""
+
+
+def _strip_extended_drive_prefix(path: Path) -> Path:
+    """D16: on Windows, ``Path.resolve()`` (CPython 3.11 ``ntpath.realpath``) can return an extended-length
+    ``\\\\?\\C:\\...`` path when another process holds or is creating the file at that moment. It names the same
+    location as ``C:\\...``; normalise only that drive-letter form so containment checks compare like with like.
+    UNC (``\\\\?\\UNC\\``) and every other form are left untouched and still fail containment."""
+    text = str(path)
+    if os.name == "nt" and text.startswith("\\\\?\\") and len(text) >= 7 and text[5] == ":" and text[4].isalpha():
+        return Path(text[4:])
+    return path
 
 
 def _utc_now() -> str:
@@ -256,7 +269,7 @@ class LocalStorageService:
                 except ValueError as exc:
                     raise StorageSecurityError("Symlink escapes local storage root.") from exc
 
-        resolved = candidate.resolve()
+        resolved = _strip_extended_drive_prefix(candidate.resolve())
         try:
             resolved.relative_to(self.root)
         except ValueError as exc:
@@ -279,7 +292,7 @@ class LocalStorageService:
                 fh.write(text)
                 fh.flush()
                 os.fsync(fh.fileno())
-            os.replace(str(tmp_path), str(target_path))
+            replace_with_retry(str(tmp_path), str(target_path))  # D16: Windows sharing violations
         except Exception:
             try:
                 if tmp_path.exists():
@@ -304,7 +317,7 @@ class LocalStorageService:
         if not path.is_file():
             raise StorageNotFoundError(f"Missing manifest: {path.name}")
         try:
-            raw_text = path.read_text(encoding="utf-8")
+            raw_text = read_bytes_with_retry(path).decode("utf-8")
             parsed = json.loads(raw_text)
             return model_cls.model_validate(parsed)
         except json.JSONDecodeError as exc:

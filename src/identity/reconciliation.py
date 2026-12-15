@@ -15,7 +15,7 @@ import math
 from enum import Enum
 from pathlib import Path
 from time import perf_counter
-from typing import Any, Dict, Iterable, List, Literal, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, Sequence, Set, Tuple
 
 import numpy as np
 import pyarrow.parquet as pq
@@ -848,9 +848,12 @@ class ShadowReconciliationService:
         job_id: str,
         *,
         config: Optional[ReconciliationConfig] = None,
+        progress: Optional[Callable[..., None]] = None,
     ) -> Dict[str, Any]:
         """
         Execute shadow-mode long-gap candidate reconciliation for a completed job.
+        ``progress(stage, completed, total, detail)`` (Task 3C) is report-only: it never sees or alters candidate
+        data, ordering or the run signature.
         Combines:
           Path 1: RollingAppearanceMemory recent tracklets (media-time bounded short window).
           Path 2: PlayerIdentityMemory confirmed player prototypes + compatible static references.
@@ -858,8 +861,13 @@ class ShadowReconciliationService:
         """
         t_start = perf_counter()
         cfg = config or ReconciliationConfig()
+        report = progress or (lambda *args, **kwargs: None)
+        report("source_verification", 0, 1, {})
         job, out_dir, evidence, mem_manifest, effective_policy = self._validate_job_and_memory(job_id, cfg)
         evidence_sha = artifact_hash(out_dir / EVIDENCE_MANIFEST) or ""
+        report("source_verification", 1, 1, {"evidence_manifest_sha256": evidence_sha})
+        report("memory_verification", 1, 1, {"memory_revision": mem_manifest["memory_revision"],
+                                             "decision_state_revision": decision_state_revision(mem_manifest)})
         short_window_sec = float(effective_policy["identity_memory_short_window_seconds"])
 
         idx_path = out_dir / "identity" / "tracklets_index.json"
@@ -885,6 +893,7 @@ class ShadowReconciliationService:
         existing_run_dir = self._run_dir(run_id)
         if not cfg.force_rebuild and (existing_run_dir / "manifest.json").is_file():
             existing = self._load_run_bundle(run_id)
+            report("artifact_publication", 0, 1, {"idempotent_reuse": True, "reconciliation_run_id": run_id})
             with identity_write_section(self.store, self.match_id):
                 self._revalidate_publication(out_dir, mem_manifest, evidence_sha)
                 atomic_write(
@@ -900,8 +909,10 @@ class ShadowReconciliationService:
                         }
                     ),
                 )
+            report("artifact_publication", 1, 1, {"idempotent_reuse": True, "reconciliation_run_id": run_id})
             return {**existing, "idempotent_reuse": True}
 
+        report("candidate_retrieval", 0, 1, {})
         # Load verified Stage 2b features ONCE for all job tracklets using Prompt 04 integrity verifier
         all_trk_ids = {t.tracklet_id for t in evidence.tracklets}
         dependencies: Dict[Path, str] = {}
@@ -1026,7 +1037,12 @@ class ShadowReconciliationService:
         source_inspected = 0
         eligible_sources = 0
 
-        for trk in ordered_tracklets:
+        report("candidate_retrieval", 1, 1, {"tracklets": len(ordered_tracklets)})
+        progress_total = len(ordered_tracklets)
+        progress_step = max(1, progress_total // 20)
+        for progress_index, trk in enumerate(ordered_tracklets, 1):
+            if progress_index % progress_step == 0 or progress_index == progress_total:
+                report("candidate_generation", progress_index, progress_total, {})
             trk_id = trk.tracklet_id
             if target_set is not None and trk_id not in target_set:
                 continue
@@ -1605,10 +1621,12 @@ class ShadowReconciliationService:
         cands_bytes = _encode_jsonl(candidates_out)
         cmps_bytes = _encode_jsonl(comparisons_out)
         excls_bytes = _encode_jsonl(exclusions_out)
+        report("result_validation", 1, 1, {"candidates": len(candidates_out), "exclusions": len(exclusions_out)})
 
         # Task 3.3: candidate generation above runs without the match lock (it is long). Publication of the
         # run bundle and the latest pointer is serialised across processes, after re-verifying that identity
         # memory and the evidence manifest are still exactly the inputs this run was computed from.
+        report("artifact_publication", 0, 1, {"reconciliation_run_id": run_id})
         with identity_write_section(self.store, self.match_id):
             self._revalidate_publication(out_dir, mem_manifest, evidence_sha)
             target_dir = self._run_dir(run_id)
@@ -1675,6 +1693,7 @@ class ShadowReconciliationService:
                     }
                 ),
             )
+        report("artifact_publication", 1, 1, {"reconciliation_run_id": run_id})
         return {
             "manifest": manifest,
             "candidates": candidates_out,

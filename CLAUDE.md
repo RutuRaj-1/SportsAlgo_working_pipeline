@@ -64,6 +64,10 @@ Permanent instructions for agents working in this repository. Keep this file sho
     holds the job ownership lock writes a running job's record. GPU work takes the host `locks/gpu_worker.lock`
     (shared with the CV runner). Evidence checkpoints are reused only after checksum, fingerprint and crop-hash
     verification. API tests that need the legacy synchronous body pass `"sync": true`.
+13. Reconciliation also runs as a background job (`src/identity/reconciliation_jobs.py`, `irj_` prefix, same store,
+    worker and recovery; CPU lane, no GPU slot). A job is an execution; the `recon_…` run ID is the deterministic
+    result and must not change. Progress callbacks are report-only. Both reconciliation POST routes go through
+    `reconciliation_jobs.submit`; never add a route that runs reconciliation in-request without `sync`.
 
 ## Working rules
 

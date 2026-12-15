@@ -39,6 +39,7 @@ from src.storage.local_store import (
     StorageValidationError,
     _utc_now,
 )
+from src.storage.fs_retry import read_bytes_with_retry
 from src.storage.process_lock import StorageLockTimeoutError, interprocess_lock
 from src.storage.schemas import JobEvent, JobManifest, JobStatus
 
@@ -85,10 +86,23 @@ def jobs_root(store: LocalStorageService, match_id: str) -> Path:
     return store.safe_resolve(Path("matches") / clean / "identity_jobs")
 
 
+# Operation prefixes: one record format, store, dispatcher, worker and recovery for every identity operation.
+JOB_PREFIXES = {"igj_": JOB_TYPE, "irj_": "reconciliation"}
+# Dispatcher lanes: GPU-capable generation and CPU-only reconciliation each run one worker at a time, so a
+# generation waiting for the GPU slot never blocks reconciliation, and neither lane can fan out.
+LANES = {"igj_": "gpu", "irj_": "cpu"}
+
+
+def job_prefix(job_id: str) -> str:
+    prefix = job_id[:4]
+    if prefix not in JOB_PREFIXES:
+        raise StorageValidationError("Identity job IDs start with 'igj_' (generation) or 'irj_' (reconciliation).")
+    return prefix
+
+
 def job_dir(store: LocalStorageService, match_id: str, job_id: str) -> Path:
-    clean = store.validate_identifier(job_id, "identity_generation_job_id")
-    if not clean.startswith("igj_"):
-        raise StorageValidationError("Identity generation job IDs start with 'igj_'.")
+    clean = store.validate_identifier(job_id, "identity_job_id")
+    job_prefix(clean)
     return jobs_root(store, match_id) / clean
 
 
@@ -129,7 +143,7 @@ def _read_json(path: Path) -> Optional[Dict[str, Any]]:
     if not path.is_file():
         return None
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(read_bytes_with_retry(path).decode("utf-8"))
     except ValueError:
         return None
 
@@ -148,7 +162,7 @@ def read_events(store: LocalStorageService, match_id: str, job_id: str, limit: O
     if not path.is_file():
         return []
     events = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in read_bytes_with_retry(path).decode("utf-8").splitlines():
         try:
             events.append(json.loads(line))
         except ValueError:
@@ -234,8 +248,10 @@ def job_status(store: LocalStorageService, match_id: str, job_id: str, *, event_
     job = read_job(store, match_id, job_id)
     folder = job_dir(store, match_id, job_id)
     result = _read_json(folder / "result.json")  # complete when COMPLETED; partial (if any) when FAILED
+    reconciliation = job.job_type == "reconciliation"
     return {
-        "identity_generation_job_id": job.job_id,
+        "identity_job_id": job.job_id,
+        **({"reconciliation_job_id": job.job_id} if reconciliation else {"identity_generation_job_id": job.job_id}),
         "match_id": match_id,
         "source_job_id": job.configuration.get("source_job_id"),
         "job_type": job.job_type,
@@ -249,6 +265,7 @@ def job_status(store: LocalStorageService, match_id: str, job_id: str, *, event_
         "completed_at": job.completed_at,
         "updated_at": job.updated_at,
         "configuration": job.configuration,
+        "dependency_job_id": job.configuration.get("dependency_job_id"),
         "execution": read_execution(store, match_id, job_id),
         "result": result,
         "events": read_events(store, match_id, job_id, limit=event_limit),
@@ -392,7 +409,7 @@ def recover_jobs(store: LocalStorageService, *, enqueue: Optional[Callable[[Path
         if not root.is_dir():
             continue
         for folder in sorted(root.iterdir()):
-            if not (folder.is_dir() and (folder / "job.json").is_file() and folder.name.startswith("igj_")):
+            if not (folder.is_dir() and (folder / "job.json").is_file() and folder.name[:4] in JOB_PREFIXES):
                 continue
             match_id, job_id = match_dir.name, folder.name
             try:
@@ -419,7 +436,8 @@ def recover_jobs(store: LocalStorageService, *, enqueue: Optional[Callable[[Path
 class IdentityGenerationRunner:
     def __init__(self) -> None:
         self._lock = threading.RLock()
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sportsalgo-identity-worker")
+        self._executors = {lane: ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"sportsalgo-identity-{lane}")
+                           for lane in set(LANES.values())}
         self._futures: Dict[str, Future] = {}
         self._procs: Dict[str, subprocess.Popen] = {}
         self._shutdown = False
@@ -431,7 +449,8 @@ class IdentityGenerationRunner:
             current = self._futures.get(job_id)
             if current is not None and not current.done():
                 return False
-            self._futures[job_id] = self._executor.submit(self._run, Path(store_root), match_id, job_id)
+            executor = self._executors[LANES[job_prefix(job_id)]]
+            self._futures[job_id] = executor.submit(self._run, Path(store_root), match_id, job_id)
             return True
 
     def _run(self, store_root: Path, match_id: str, job_id: str) -> Optional[int]:
@@ -484,7 +503,8 @@ class IdentityGenerationRunner:
         an OS lock, keep updating its record, and survive an API restart (recovery never duplicates them)."""
         with self._lock:
             self._shutdown = True
-        self._executor.shutdown(wait=wait, cancel_futures=not wait)
+        for executor in self._executors.values():
+            executor.shutdown(wait=wait, cancel_futures=not wait)
 
 
 _RUNNER: Optional[IdentityGenerationRunner] = None

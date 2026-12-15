@@ -997,6 +997,15 @@ export async function waitForIdentityGenerationJob(
   identityJobId: string,
   options: IdentityGenerationWaitOptions = {}
 ): Promise<any> {
+  return waitForIdentityJob(matchId, identityJobId, options)
+}
+
+/** Generic poller for any persistent identity job (`igj_` generation or `irj_` reconciliation). */
+export async function waitForIdentityJob(
+  matchId: string,
+  identityJobId: string,
+  options: IdentityGenerationWaitOptions = {}
+): Promise<any> {
   const interval = options.pollIntervalMs ?? 1500
   const deadline = Date.now() + (options.timeoutMs ?? 2 * 60 * 60 * 1000)
   for (;;) {
@@ -1004,17 +1013,17 @@ export async function waitForIdentityGenerationJob(
     options.onProgress?.(status)
     if (status.status === 'completed') {
       if (!status.result) {
-        throw new Error(`Identity generation job ${identityJobId} completed without a result summary.`)
+        throw new Error(`Identity job ${identityJobId} completed without a result summary.`)
       }
       return { ...status.result, identity_generation_job: status }
     }
     if (status.terminal || status.status === 'failed' || status.status === 'cancelled') {
       throw new Error(
-        status.error_message || `Identity generation job ${identityJobId} ended with status ${status.status}.`
+        status.error_message || `Identity job ${identityJobId} ended with status ${status.status}.`
       )
     }
     if (Date.now() >= deadline) {
-      throw new Error(`Timed out waiting for identity generation job ${identityJobId}.`)
+      throw new Error(`Timed out waiting for identity job ${identityJobId}.`)
     }
     await new Promise((resolve) => setTimeout(resolve, interval))
   }
@@ -1102,12 +1111,17 @@ export async function fetchPlayerIdentityMemorySummary(
 export async function runJobReconciliation(
   matchId: string,
   jobId: string,
-  payload: ReconciliationRunRequest
+  payload: ReconciliationRunRequest,
+  options?: IdentityGenerationWaitOptions
 ): Promise<ReconciliationRunResponse> {
-  return request<ReconciliationRunResponse>(`/matches/${matchId}/jobs/${jobId}/identity/reconciliation`, {
+  // Phase 3C: the endpoint returns HTTP 202 with a persistent reconciliation job; resolve only once the run is
+  // published (same `manifest` / `run_metrics` / `idempotent_reuse` keys as before). Legacy bodies pass through.
+  const res: any = await request(`/matches/${matchId}/jobs/${jobId}/identity/reconciliation`, {
     method: 'POST',
     body: JSON.stringify(payload),
   })
+  if (!res || !res.reconciliation_job_id) return res as ReconciliationRunResponse
+  return (await waitForIdentityJob(matchId, res.reconciliation_job_id, options)) as ReconciliationRunResponse
 }
 
 export async function fetchReconciliationStatus(

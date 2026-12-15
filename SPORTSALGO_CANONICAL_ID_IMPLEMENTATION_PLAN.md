@@ -160,7 +160,7 @@ retrospective tracklet candidates distributed across the whole match, not only t
 
 ---
 
-## Phase 3: Evidence and gallery integration — Tasks 3.3 and 3.1 DONE
+## Phase 3: Evidence and gallery integration — Tasks 3.3, 3.1 and 3C DONE
 
 **Objective.** Make evidence generation a tracked, resumable job. Let verified identities seed the
 gallery across jobs of the same match, and later across matches.
@@ -186,6 +186,16 @@ gallery across jobs of the same match, and later across matches.
   hashes re-verified). Startup recovery requeues RUNNING jobs whose owner is gone (bounded) and never touches a
   job whose worker is alive. `sync: true` keeps the synchronous path for tests/internal callers. The frontend
   client polls until completion. Reconciliation is still synchronous (Phase 3C).
+- **3C — DONE.** Reconciliation runs as a persistent background job on the Task 3.1 architecture (`irj_` jobs in
+  `identity_jobs/`, same record/event/execution files, worker process, ownership lock and recovery; CPU dispatcher
+  lane, no GPU slot). Both POST routes (`/identity/reconciliation` and the `/run` alias) call one submission service
+  → 202 (identical active job reused; identical completed job with an existing run → 200). Execution job ≠
+  deterministic run: the job fingerprint covers request + memory pointer revision + evidence SHA + review-log SHA +
+  algorithm version; the run ID is unchanged. Structural prerequisite checks at submission (explicit 409 codes),
+  full checks in the worker, publication revalidated under the writer lock (stale → `STALE_EXECUTION`). Opt-in
+  `ensure_prerequisites` combined workflow: evidence-generation dependency → memory refresh → reconcile. Automatic
+  Stage 9 chaining deferred (not default; would need an opt-in hook in `worker_entry`). `sync: true` keeps the
+  legacy synchronous path. D7 resolved; D9 consolidated.
 - **3.2** Process the backlog: `match_9eacf882/job_b582a02f` and `match_a09ff1b0/job_d64aec91` have lineage but no
   evidence. `match_5a8abb57/job_6fb903d0` is a legacy job without lineage and stays marked
   `lineage_available=false`.
@@ -407,9 +417,9 @@ roster; a confirm action on a cannot-link pair stays disabled.
 
 ---
 
-## Next task (Phase 3C, not started)
+## Next task (Phase 3D, not started)
 
-Phase 1, Phase 2 (2.1–2.4), Task 3.3 (cross-process locking) and Task 3.1 (background evidence generation) are
-complete. Next: **Phase 3C** — reconciliation as a tracked background job (the remaining part of D7), reusing the
-Task 3.1 job records, worker ownership lock, GPU slot and recovery policy. Then 3.2 (backlog evidence runs,
-user-executed) and 3.4 (design note). Do not start without approval.
+Phase 1, Phase 2 (2.1–2.4) and Phase 3 Tasks 3.3, 3.1 and 3C are complete; evidence generation and reconciliation
+both run as persistent, recoverable background jobs (D7 resolved). Next: **Phase 3D** as scoped by the user (e.g.
+3.2 backlog evidence runs, user-executed; 3.4 design note; optional opt-in Stage 9 chaining). Do not start without
+approval.

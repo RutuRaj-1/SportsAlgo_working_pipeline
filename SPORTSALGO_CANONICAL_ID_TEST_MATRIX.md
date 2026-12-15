@@ -196,6 +196,29 @@ prototypes and a static reference). Gallery work is counted by wrapping `load_tr
 | T-3.4 | I | Two processes write reviews concurrently | No lost or interleaved audit lines; both events present — **Pass (Task 3.3)** |
 | T-3.5 | I | Synthetic-only tracklet | `NO_GENUINE_OBSERVATIONS`; never in the gallery — **Pass (Task 3.1)** |
 
+### Phase 3: Phase 3C implemented (reconciliation as background jobs)
+
+Files: `tests/test_reconciliation_jobs.py` (14; child entry points in `tests/reconciliation_job_workers.py`) and
+`frontend/tests/reconciliationJobs.test.ts` (3). Fixtures: `ws` (READY memory, non-empty gallery) and `gen` (real
+MP4, no evidence) for the combined workflow. Windows only.
+
+| ID | Test | Pass condition | Result |
+|---|---|---|---|
+| T-3C.A/C/M | async submission vs sync reference | 202 < 1 s, durable `irj_` job, no manifest in the 202 body; background (production runner + worker subprocess) run ID equals the synchronous run on an identical copy; candidates, comparisons, exclusions, outcomes, signature, revisions identical; monotonic progress, publication before completion, < 60 events | Pass |
+| T-3C.B/O | writer lock held elsewhere + GPU slot held | job blocks at publication; second submission 202 and status/memory GETs < 1 s; both complete after release; reconciliation completes while the GPU slot is held (CPU-only) | Pass |
+| T-3C.D | 3 concurrent identical submissions | one job: `CREATED` + 2 `DEDUPLICATED` | Pass |
+| T-3C.Q | `/reconciliation/run` alias then primary route | same job id, `DEDUPLICATED`; invalid mode 400 on the alias | Pass |
+| T-3C.E | completed reuse | identical resubmission 200 `REUSED_COMPLETED` < 1 s, no new events; `force_rebuild` → new job that recomputes the same run ID; other mode → new job; vanished run bundle → new job | Pass |
+| T-3C.F | evidence prerequisites | corrupt → `EVIDENCE_CORRUPT`; missing → `EVIDENCE_NOT_INITIALIZED`; pending/failed generation → `EVIDENCE_GENERATION_PENDING`/`_FAILED`; no job accepted; video changed → worker `EVIDENCE_STALE`, no result | Pass |
+| T-3C.G | memory prerequisites | no pointer → 409 `MEMORY_UNINITIALIZED`/`NEEDS_REBUILD`; review log ahead of memory → worker `MEMORY_STALE`, no result, < 100 %; `ensure_prerequisites` refreshes memory and completes | Pass |
+| T-3C.H | combined workflow (API) / failed dependency | plain → 409 `EVIDENCE_NOT_INITIALIZED`; `ensure_prerequisites` → generation dependency, reconciliation work only after it completed, same evidence SHA; failed generation → `DEPENDENCY_FAILED`, no stages, no run | Pass |
+| T-3C.I | review event during computation | `STALE_EXECUTION` (recoverable), latest pointer unchanged; resubmission → new job, completes | Pass |
+| T-3C.J | worker killed mid-computation → `recover_jobs` | `REQUEUED`; attempt 2 completes with the sync run ID; exactly one run dir; identical content; writer lock free during computation | Pass |
+| T-3C.K | live paused worker + restart | `OWNER_ALIVE`, record byte-identical; second worker exits 3; one `worker_started` | Pass |
+| T-3C.L | run-manifest write fails | FAILED, no result, no pointer, status `initialized: false`; resubmission `RESUMED` completes | Pass |
+| T-3C.P | polling | job, list, reconciliation status and memory GETs leave all match files byte/mtime-identical | Pass |
+| T-3C.N | frontend | 202 polled to completion; failed / stale reject; requeued keeps polling; 200 reuse and legacy bodies resolve | Pass |
+
 ### Phase 3: Task 3.1 implemented (background, resumable identity evidence generation)
 
 Files: `tests/test_identity_generation_jobs.py` (15 tests; helpers in `tests/identity_job_workers.py`) and

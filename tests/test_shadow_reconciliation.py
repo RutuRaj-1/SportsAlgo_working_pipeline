@@ -723,7 +723,7 @@ def test_api_endpoints_idempotency_corruption_staleness_and_recovery(tmp_path, m
     # Generate reconciliation run 1
     r1 = client.post(
         f"/api/matches/{mid}/jobs/{jid}/identity/reconciliation",
-        json={"reconciliation_mode": "CAUSAL", "top_k": 5},
+        json={"reconciliation_mode": "CAUSAL", "top_k": 5, "sync": True},
     )
     assert r1.status_code == 200
     assert r1.json()["idempotent_reuse"] is False
@@ -735,7 +735,7 @@ def test_api_endpoints_idempotency_corruption_staleness_and_recovery(tmp_path, m
     # Repeat call is deterministic & idempotent
     r2 = client.post(
         f"/api/matches/{mid}/jobs/{jid}/identity/reconciliation",
-        json={"reconciliation_mode": "CAUSAL", "top_k": 5},
+        json={"reconciliation_mode": "CAUSAL", "top_k": 5, "sync": True},
     )
     assert r2.status_code == 200
     assert r2.json()["idempotent_reuse"] is True
@@ -773,7 +773,7 @@ def test_api_endpoints_idempotency_corruption_staleness_and_recovery(tmp_path, m
     assert st_stale["staleness_status"] == "STALE"
 
     # New run preserves prior run directory while producing a new run ID
-    r3 = client.post(f"/api/matches/{mid}/jobs/{jid}/identity/reconciliation", json={"reconciliation_mode": "CAUSAL"})
+    r3 = client.post(f"/api/matches/{mid}/jobs/{jid}/identity/reconciliation", json={"reconciliation_mode": "CAUSAL", "sync": True})
     assert r3.status_code == 200
     run_id_2 = r3.json()["manifest"]["reconciliation_run_id"]
     assert run_id_2 != run_id_1
@@ -789,8 +789,8 @@ def test_api_endpoints_idempotency_corruption_staleness_and_recovery(tmp_path, m
     # Missing / uninitialized Prompt 04 memory fails safely on rebuild/generate
     active_ptr = ws["store"].safe_resolve(Path("matches") / mid / "identity_memory" / "active.json")
     active_ptr.unlink()
-    assert client.post(f"/api/matches/{mid}/jobs/{jid}/identity/reconciliation", json={}).status_code == 409
+    assert client.post(f"/api/matches/{mid}/jobs/{jid}/identity/reconciliation", json={"sync": True}).status_code == 409
     refresh_player_memory(store, mid, jid)
     assert client.post(
-        f"/api/matches/{mid}/jobs/{jid}/identity/reconciliation", json={"force_rebuild": True}
+        f"/api/matches/{mid}/jobs/{jid}/identity/reconciliation", json={"force_rebuild": True, "sync": True}
     ).status_code == 200

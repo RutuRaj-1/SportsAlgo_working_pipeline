@@ -52,7 +52,7 @@ def test_part8_contracts_and_job_isolation_and_restart_recovery(monkeypatch: pyt
     # Run RETROSPECTIVE reconciliation via alias route
     rec = client.post(
         f"/api/matches/{mid}/jobs/{jid}/identity/reconciliation/run",
-        json={"reconciliation_mode": "RETROSPECTIVE", "force_rebuild": True},
+        json={"reconciliation_mode": "RETROSPECTIVE", "force_rebuild": True, "sync": True},
     )
     assert rec.status_code == 200, rec.text
     run_id = rec.json()["manifest"]["reconciliation_run_id"]

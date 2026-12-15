@@ -155,6 +155,11 @@ class ReconciliationRunRequest(BaseModel):
     top_k: int = Field(5, ge=1, le=25)
     tracklet_id: Optional[str] = None
     force_rebuild: bool = False
+    # Phase 3C: default is a persistent background job (HTTP 202). ``ensure_prerequisites`` opts in to the
+    # combined workflow (evidence generation dependency + memory refresh). ``sync`` keeps the legacy in-request
+    # execution for tests and internal callers.
+    ensure_prerequisites: bool = False
+    sync: bool = False
 
 
 class HumanReviewRequest(BaseModel):
@@ -2210,6 +2215,13 @@ def run_job_shadow_reconciliation(
 ):
     from src.identity.reconciliation import ReconciliationConfig, ShadowReconciliationService
 
+    """Submit shadow reconciliation (both POST routes; the ``/run`` alias delegates here).
+
+    Default: cheap validation + structural prerequisite checks, persist an ``irj_`` reconciliation job, return
+    HTTP 202 with ``reconciliation_job_id`` and ``status_url`` (identical active job reused; identical completed job
+    with a still-present run returns 200). Missing or unusable prerequisites -> 409 with an explicit code.
+    ``sync: true`` runs the legacy synchronous path and returns its body.
+    """
     req = payload or ReconciliationRunRequest()
     if req.reconciliation_mode not in {"CAUSAL", "RETROSPECTIVE"}:
         raise HTTPException(
@@ -2218,6 +2230,20 @@ def run_job_shadow_reconciliation(
         )
 
     store = get_local_store()
+    if not req.sync:
+        from src.identity import generation_jobs, reconciliation_jobs
+
+        try:
+            code, body = reconciliation_jobs.submit(
+                store, match_id, job_id,
+                reconciliation_jobs.ReconciliationJobRequest(**req.model_dump(exclude={"sync"})),
+                enqueue=generation_jobs.get_identity_generation_runner().enqueue,
+            )
+        except StorageError as exc:
+            raise _handle_storage_error(exc)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return JSONResponse(status_code=code, content=body)
     try:
         target_ids = None
         if req.tracklet_id:

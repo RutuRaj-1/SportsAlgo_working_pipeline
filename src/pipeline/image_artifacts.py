@@ -7,6 +7,8 @@ from pathlib import Path
 
 import cv2
 
+from src.storage.fs_retry import replace_with_retry
+
 
 def atomic_write(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -16,7 +18,7 @@ def atomic_write(path: Path, data: bytes) -> None:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        replace_with_retry(temporary, path)  # D16: transient Windows sharing violations
     finally:
         Path(temporary).unlink(missing_ok=True)
 

@@ -1,4 +1,4 @@
-"""Identity-generation worker process (Phase 3 Task 3.1).
+"""Identity job worker process (Phase 3 Task 3.1 generation; Phase 3C reconciliation).
 
 ``python -m src.identity.generation_worker --store-root R --match-id M --job-id igj_...``
 
@@ -46,13 +46,15 @@ PERMANENT_ERRORS = (StorageValidationError, StorageNotFoundError, ValueError)
 class ProgressReporter:
     """Work-based, monotonic progress for one attempt; bounded events (stage changes + <= ~20 tracklet steps)."""
 
-    def __init__(self, store: LocalStorageService, match_id: str, job_id: str, attempt: int) -> None:
+    def __init__(self, store: LocalStorageService, match_id: str, job_id: str, attempt: int,
+                 stages: Optional[Dict[str, Any]] = None) -> None:
         self.store, self.match_id, self.job_id, self.attempt = store, match_id, job_id, attempt
+        self.stages = stages or gj.STAGES
         self.pct = 0
         self.stage: Optional[str] = None
 
     def __call__(self, stage: str, completed: int, total: int, detail: Optional[Dict[str, Any]] = None) -> None:
-        low, high, label = gj.STAGES[stage]
+        low, high, label = self.stages[stage]
         fraction = (completed / total) if total else 1.0
         pct = max(self.pct, int(low + (high - low) * min(max(fraction, 0.0), 1.0)))
         changed = stage != self.stage
@@ -118,8 +120,13 @@ def _execute(store: LocalStorageService, match_id: str, job_id: str) -> int:
     gj.update_job(store, match_id, job_id, status=JobStatus.RUNNING, progress_pct=0,
                   started_at=job.started_at or _utc_now(), current_stage="Worker started", error_message=None)
     gj.append_event(store, match_id, job_id, "worker_started", JobStatus.RUNNING,
-                    f"Identity generation worker started (attempt {execution['attempt']}).",
-                    {"attempt": execution["attempt"], "worker_pid": os.getpid()})
+                    f"Identity {job.job_type} worker started (attempt {execution['attempt']}).",
+                    {"attempt": execution["attempt"], "worker_pid": os.getpid(), "job_type": job.job_type})
+    if job.job_type == "reconciliation":
+        from .reconciliation_jobs import RECONCILIATION_STAGES, execute_reconciliation
+
+        report = ProgressReporter(store, match_id, job_id, execution["attempt"], RECONCILIATION_STAGES)
+        return execute_reconciliation(store, match_id, job_id, job, execution, report)
     report = ProgressReporter(store, match_id, job_id, execution["attempt"])
 
     config = gj.IdentityGenerationConfig.model_validate(job.configuration["request"])

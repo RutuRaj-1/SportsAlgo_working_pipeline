@@ -1,13 +1,20 @@
 # SportsAlgo Canonical Player Identity Backend: Status
 
-Last updated: 2026-12-15 (Phase 3 Tasks 3.3 and 3.1 complete). Branch `semiautomated-workflow`; Phase 0 baseline `07cb9ed`.
+Last updated: 2026-12-15 (Phase 3 Tasks 3.3, 3.1 and 3C complete). Branch `semiautomated-workflow`; Phase 0 baseline `07cb9ed`.
 Update this file whenever a plan task lands: task ID, commit, tests run, and result.
 
 ## Current phase
 
 **Phase 1: complete** (`ac645b3`). **Phase 2: complete** — 2.1 (`e815d45`), 2.2 (`aa1186d`), 2.3 (`0da00f6`),
 2.4 (`f7d55ab`). **Phase 3: Task 3.3 complete** (`c35179b`, implemented before 3.1 on purpose); **Task 3.1
-complete**. Next: **Phase 3C** (background reconciliation, rest of D7), awaiting approval.
+complete** (`57e81cb`); **Phase 3C complete**. Next: **Phase 3D** (as scoped by the user), awaiting approval.
+
+Phase 3C delivered: reconciliation as persistent background jobs on the Task 3.1 architecture (`irj_` jobs, CPU
+lane, no GPU slot). Both POST routes share one submission service → 202 (0.09–0.17 s on the real match); explicit
+prerequisite codes; opt-in combined evidence → memory → reconciliation workflow; stale publication refused
+(`STALE_EXECUTION`); kill/restart recovery recomputes the same run. Real match: background run IDs and full
+candidate/comparison/exclusion/outcome content identical to the synchronous reference in both modes. D7 resolved,
+D9 consolidated, D16 (Windows concurrent path/replace) fixed (audit §17).
 
 Task 3.1 delivered: identity evidence generation as persistent, resumable background jobs. `POST
 /identity/generate` → 202 (0.10 s on the fixture) with an `igj_` job (records in `matches/<m>/identity_jobs/`,
@@ -60,6 +67,7 @@ D2, D3, D6, D10 and the newly found D13. No canonical store, no new write paths 
 - `REAL_MATCH_REID_ACCURACY = NOT_MEASURED`.
 - Visibility masks: 1,450 of 1,450 evidence samples are `ALL_ZERO_UNAVAILABLE` (unmasked fallback, flagged).
 - Tests at Phase 0 baseline: Python 315 passed; frontend 15 passed; `tsc -b` exit 0.
+- Tests after Phase 3C: Python 468 passed (454 + 14 new), 0 failed; frontend 22 passed (19 + 3 new); `tsc -b` exit 0; `git diff --check` clean.
 - Tests after Task 3.1: Python 454 passed (439 + 15 new), 0 failed; frontend 19 passed (15 + 4 new); `tsc -b` exit 0; `git diff --check` clean.
 - Tests after Task 3.3: Python 439 passed (414 + 25 new), 0 failed; frontend 15 passed; `tsc -b` exit 0; `git diff --check` clean. Negative control (lock disabled): 7 concurrency tests failed.
 - Tests after Task 2.4: Python 414 passed (388 + 26 new), 0 failed; frontend 15 passed; `tsc -b` exit 0; `git diff --check` clean.
@@ -97,13 +105,14 @@ Disconnected research implementations to reuse: `exp_det_track/candidate_generat
 | D4 | Medium | Legacy review record keyed by (match, track_id), not job | 6.3 | Open |
 | D5 | Medium | Multi-file review write is not transactional; decisions.json not rebuildable | 5.3, 6.1 | Open |
 | D6 | High | GET paths rewrite roster/knowledge files and mark preprocessing stale | 1.5 (new `RosterManager.read_roster`) | Fixed (Phase 1) |
-| D7 | Medium | Identity generation and reconciliation run synchronously in HTTP handlers | 3.1, 3C | Generation fixed (Task 3.1); reconciliation open (3C) |
+| D7 | Medium | Identity generation and reconciliation run synchronously in HTTP handlers | 3.1, 3C | Fixed (Task 3.1 + Phase 3C) |
 | D8 | Low | `/reviews` falls back to the latest job | 6.3 | Open |
-| D9 | Low | Duplicate reconciliation POST route | 6.3 | Open |
+| D9 | Low | Duplicate reconciliation POST route | 3C | Consolidated (one submission service; alias kept) |
 | D10 | Low | Missing `Tuple` import in canonical_mapping | 1.4 | Fixed (Phase 1) |
 | D13 | Medium | Candidates route raised `NameError` (HTTP 500) when memory not READY | 1 (found during D3) | Fixed (Phase 1) |
 | D14 | Medium | Memory revision depended on whether a previous manifest existed (`MemoryPolicy` default 30 vs 30.0) | 2.4 | Fixed (Task 2.4) |
 | D15 | Medium | Evidence manifest embedded wall-clock timings, so identical inputs never gave an identical manifest SHA | 3.1 | Fixed (Task 3.1) |
+| D16 | Medium | Windows concurrency: `resolve()` returned `\\?\` paths (false path-escape) and `os.replace`/reads hit transient sharing violations | 3C | Fixed (Phase 3C) |
 | D11 | Low | Dead `src/identity.py` shadowed by package | later cleanup (needs user approval) | Open |
 | D12 | Info | Architecture doc out of date | 1 (doc) | Open |
 
@@ -114,7 +123,7 @@ Disconnected research implementations to reuse: `exp_det_track/candidate_generat
 | 0 | Audit and blueprint | Done | This file + audit, plan, test matrix, `CLAUDE.md` |
 | 1 | Domain models and persistence contracts | Done | T-1.1–T-1.7 pass; commit `ac645b3` (pushed) |
 | 2 | Hierarchical memory fixes | Done: 2.1 (`e815d45`), 2.2 (`aa1186d`), 2.3 (`0da00f6`), 2.4 (`f7d55ab`) | 2.1: 14 tests, §11; 2.2: 19, §12; 2.3: 17, §13; 2.4: 26, §14 |
-| 3 | Evidence and gallery orchestration | 3.3 done (`c35179b`), 3.1 done; 3C, 3.2, 3.4 not started | 3.3: 25 tests, §15; 3.1: 15 + 4 tests, §16 |
+| 3 | Evidence and gallery orchestration | 3.3 (`c35179b`), 3.1 (`57e81cb`), 3C done; 3.2, 3.4 not started | 3.3: 25 tests, §15; 3.1: 15 + 4, §16; 3C: 14 + 3, §17 |
 | 4 | Candidate generation and ranking | Not started | — |
 | 5 | Canonical store and reconciliation | Not started | — |
 | 6 | Review events and APIs | Not started | — |
