@@ -1846,3 +1846,104 @@ On the real night match a decision-only refresh measured 1.1 s (Task 2.4).
 - **Negative controls** (safeguards monkeypatched off, temporary stores):
   - torn-log guard disabled → 2/2 torn-log tests fail;
   - deterministic event IDs + idempotency scan disabled → 5/5 idempotency / concurrency / acceptance tests fail.
+
+## 24. Phase 7A (2026-12-16): first real persistent-ID demonstration — REVIEW_REQUIRED (no human decisions yet)
+
+Status: **REVIEW_REQUIRED.** The demonstration workspace, the evidence verification, the review pack and the overlay-map
+optimisation are done. No identity event has been submitted, because no reviewer decisions exist yet. No annotated
+demonstration MP4 with persistent IDs exists yet, and none is claimed.
+
+### 24.1 Dataset and workspace
+
+- **Dataset.** Night Trial 4, `match_a09ff1b0/job_d64aec91`, verified current state:
+  - **Video:** 3,103 frames, 30 fps, 103.43 s, 1920×1066; media clock `DECODER_PTS_VERIFIED`, `CONSTANT_FRAME_RATE`.
+  - **Tracklets:** 204 (120 evidence-READY, 84 `NO_ELIGIBLE_OBSERVATIONS`); 354 crops.
+  - **Reconciliation:** run `recon_481f6a29feb85df6` (HEALTHY, RETROSPECTIVE, 507 TRACKLET candidates from 104 sources).
+  - **Identity state:** memory READY; empty roster; no audit log; canonical projection NOT_BUILT (0 identities, 204 unresolved).
+- **Workspace.** A persistent workspace outside Git and OneDrive (`SportsAlgo_demos/phase7a_night_trial4/`, path
+  recorded in STATUS, not committed). It holds a copy of the match without `identity_backups/` (1,080 files, 564 MB), used
+  through `SPORTSALGO_DATA_ROOT`, plus `review_pack/`, `video/`, `screenshots/`, `reports/` and `tools/build_review_pack.py`.
+- **Originals.** Before any work: 2,077 files of the original match hashed, 159 protected files (incl. model checkpoints)
+  hashed, and size/mtime of the 14,596 files of the three real matches recorded.
+
+### 24.2 Evidence verification (no regeneration needed)
+
+All 354 Night Trial 4 crops are byte-identical (SHA-256) to crops re-cut from the sequentially decoded frame with the
+production crop/encode path. For all 354 samples:
+- the Stage 9 row exists, the bbox is equal, `src_det_idx` is equal and the row is genuine;
+- the Stage 2b `(frame_id, det_idx)` row has `embed_valid=True`;
+- the stored timestamp equals the verified media clock.
+
+The manifest still says `extraction_algorithm = frame_index_seek_v1` (seek-era provenance). On this constant-frame-rate
+video the result is exact, consistent with §20. Synthetic rows were not used as evidence.
+
+### 24.3 Overlay-map optimisation (`player_memory.verified_snapshot`, `canonical_mapping._inspect_job_reconciliation_status`)
+
+- **Cause, confirmed by measurement.** `resolve_overlay_identity_map` read candidates in pages of 200. Each page call
+  re-ran `get_reconciliation_status` → `PlayerIdentityMemory._load()` → `_dependencies_current` (about 1,450 gallery
+  files), and re-parsed and re-checksummed the immutable run bundle. On the night match: 25 full memory verifications
+  and 36,350 dependency-file checks for one map.
+- **Change.**
+  - **Memory snapshot.** One `PlayerIdentityMemory.verified_snapshot()` per mapping operation.
+    - The first `_load` verifies fully; later reads reuse it only while a cheap fingerprint is unchanged (pointer,
+      rebuild marker, manifest bytes, source inputs including the review log); otherwise they verify again.
+    - On exit the gallery dependencies are verified once more.
+    - `end_check` = `UNCHANGED` or `SOURCES_CHANGED_DURING_SNAPSHOT`. The scope is one operation, never a global cache.
+  - **Candidate reads.** Candidates are read in one page sized from the run's own candidate count; the paging loop is
+    kept as a fallback, and every page is pinned to one run ID.
+  - **Provenance.** The overlay map adds `memory_snapshot` (status `CONSISTENT` / `SOURCES_CHANGED_DURING_MAPPING`,
+    verifications, reuses, candidate canonical revisions, overlay canonical revision). If the sources or the canonical
+    revision change during the mapping, the result is labelled a historical snapshot; it is never mixed silently.
+
+| Same inputs, warm process, no `tracemalloc` | Before (`f12e1ce`) | After |
+|---|---|---|
+| Night `5e40ba80/e9f2f4b9` (scratch copy), 513 tracks, 2,371 candidates | 36.6 s; 25 memory loads; 36,350 dependency checks | 6.2 s; 3 loads (2 verifications); 2,908 checks |
+| Night Trial 4 (workspace), 204 tracks, 507 candidates | 3.1 s; 7 loads; 2,506 checks | 1.5 s; 3 loads; 716 checks |
+| Overlay content (all keys except the new `memory_snapshot`) | — | identical on both matches |
+
+Peak traced Python memory on the night match: 183 MB before, 134 MB after (measured with `tracemalloc`, which itself
+slows the run: 121 s before / 10.9 s after under tracing). The earlier "90 s" figure was a cold-cache measurement.
+
+### 24.4 Review pack (human checkpoint)
+
+- **Built by** `tools/build_review_pack.py` in the workspace, in 46 s: one sequential decode pass, no seeking, media
+  time from the verified clock.
+- **Shortlist.** 8 candidate relationships, chosen from rank-1 candidates of the current run with genuine gaps of
+  13.5–29.4 s. They form three possible three-appearance chains (two links each) plus two single pairs; 6 of the 8
+  gaps are 15–20 s. The appearance similarity only shortlisted them; it is not evidence.
+- **Per relationship:** all evidence crops of both tracklets, a contact sheet, four full-frame context images (first and
+  last genuine frame of each tracklet, with the Stage 9 boxes), a clip from 2 s before the disappearance to 2 s after
+  the reappearance (all 8 decode to the exact expected frame counts), and `info.json` (frames, times, genuine gap,
+  overlap check, shortlisting data).
+- **Pack-level files:** `index.html`, `REVIEW_INSTRUCTIONS.md`, `decisions_template.csv` and `pack_manifest.json`
+  (run, evidence, video, clock and canonical-revision provenance), 176 MB.
+- **Reviewer notes.**
+  - Some pack tracklets genuinely co-occur (listed in the pack), so at most one of them can belong to a given chain.
+  - In one relationship each tracklet contains a crop of a different-looking player (possible occlusion or identity
+    switch).
+  - One relationship has a model margin of 0.000.
+- **Not done (by design).** No decisions were taken on the reviewer's behalf and no events were submitted. Manual review
+  effort is `NOT_MEASURED` (no review has happened).
+
+### 24.5 Encoding limitation
+
+The OpenCV build in the venv writes only `mp4v` (MPEG-4 Part 2). `avc1`/`H264` fail to open, and there is no `ffmpeg`,
+`imageio-ffmpeg` or PyAV. Review clips (and the final render, unless an H.264 encoder is installed with approval) play
+in VLC and the Windows players but usually not in browsers.
+
+### 24.6 Remaining steps (after real decisions are supplied)
+
+1. Submit `SAME_PERSON` → `link_tracklets` and `DIFFERENT_PERSON` → `cannot_link_tracklets` through
+   `POST /identity/events` in the workspace. Each event has `job_id`, a fresh idempotency key, the supplied reviewer
+   name and `expected_canonical_revision`. `UNCERTAIN` rows are left unresolved, and refused conflicts are reported.
+2. Verify identity growth and stability, the genuine gaps, a restart, and `projection-status` CONSISTENT.
+3. Refresh reconciliation through the background job if its run is `STALE_MEMORY_REVISION`.
+4. Render the full 103 s video through the production overlay path and verify the frames at every appearance boundary.
+5. Measure and document the results.
+
+### 24.7 Regression results
+
+`python -m pytest tests -q -p no:cacheprovider --ignore=tests/validation` → **566 passed** (563 + 3 new), 0 failed. Frontend
+`npm test` 26 passed; `npx tsc -b --noEmit` exit 0; `git diff --check` exit 0. The original Night Trial 4 files (2,077
+SHA-256), the 159 protected files including model checkpoints, and the size/mtime of all 14,596 files of the three real
+matches are unchanged.

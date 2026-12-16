@@ -6,6 +6,7 @@ import json
 import math
 import logging
 import os
+from contextlib import contextmanager
 from pathlib import Path
 from time import perf_counter
 
@@ -613,7 +614,67 @@ class PlayerIdentityMemory:
             raise StorageConflictError("Identity memory projection checksum failed.")
         return manifest
 
+    # -- Phase 7A: one verified snapshot per read operation ------------------------------------------------------
+    def _snapshot_fingerprint(self):
+        """Cheap identity of the published memory and its sources: pointer, rebuild marker, manifest bytes and the
+        source inputs (video, roster, references, review log, per-job manifests). Re-checked on every reuse."""
+        def raw(path):
+            try:
+                return hashlib.sha256(path.read_bytes()).hexdigest()
+            except OSError:
+                return None
+        pointer = raw(self.active)
+        manifest = None
+        try:
+            scope = _read(self.active)["memory_scope_id"] if self.active.is_file() else None
+            manifest = raw(self._directory(scope) / "manifest.json") if scope else None
+        except (OSError, ValueError, KeyError, StorageConflictError):
+            manifest = None
+        return _digest([pointer, raw(self.root / "rebuild_needed.json"), manifest, self._state()[2]])
+
+    @contextmanager
+    def verified_snapshot(self):
+        """Verify the published memory once and reuse that verification for every ``_load`` inside the block.
+
+        The expensive per-file gallery dependency verification runs once at entry (first ``_load``) and once more at
+        exit; every reuse re-checks the cheap fingerprint (pointer, marker, manifest, source inputs) and verifies
+        again if it changed. ``snapshot["end_check"]`` reports ``UNCHANGED`` or ``SOURCES_CHANGED_DURING_SNAPSHOT`` (the
+        caller then labels its result a historical snapshot). Scoped to one operation: never a global cache."""
+        snap = {"verifications": 0, "reuses": 0, "fingerprint": None, "result": None, "end_check": None,
+                "sources_changed": False}
+        previous = getattr(self, "_snapshot", None)
+        self._snapshot = snap
+        try:
+            yield snap
+            manifest, health = snap["result"] or (None, None)
+            if snap["sources_changed"]:
+                snap["end_check"] = "SOURCES_CHANGED_DURING_SNAPSHOT"
+            elif manifest is not None and health == "READY":
+                snap["verifications"] += 1
+                same = self._dependencies_current(manifest["dependencies"]) and \
+                    self._snapshot_fingerprint() == snap["fingerprint"]
+                snap["end_check"] = "UNCHANGED" if same else "SOURCES_CHANGED_DURING_SNAPSHOT"
+            else:
+                snap["end_check"] = "NOT_APPLICABLE"
+        finally:
+            self._snapshot = previous
+
     def _load(self):
+        snap = getattr(self, "_snapshot", None)
+        if snap is None:
+            return self._load_verified()
+        fingerprint = self._snapshot_fingerprint()
+        if snap["result"] is not None and snap["fingerprint"] == fingerprint:
+            snap["reuses"] += 1
+            return snap["result"]
+        if snap["result"] is not None:
+            snap["sources_changed"] = True  # sources changed after this operation's first verified read
+        snap["verifications"] += 1
+        result = self._load_verified()
+        snap.update(result=result, fingerprint=fingerprint)
+        return result
+
+    def _load_verified(self):
         if not self.active.is_file():
             return None, "NEEDS_REBUILD" if (self.root / "rebuild_needed.json").exists() else "UNINITIALIZED"
         try:

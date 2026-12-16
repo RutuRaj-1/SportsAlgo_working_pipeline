@@ -421,6 +421,15 @@ fixture helper is used only for setup rows that a scenario does not exercise (le
 | §18 A–F | I (process) | `test_identity_event_crash_recovery[A…F]`, `test_legacy_review_crash_recovery[C, F]` | child killed with `os._exit` at each boundary: A not committed, B torn → blocked → quarantine; C–F committed, lag detected exactly, startup recovery repairs, retry reuses the event, final state = deterministic replay | Pass |
 | client | F | `identityEvents.test.ts` | committed / replay / recovery-required outcomes; structured error code and body; read URLs | Pass |
 
+### Phase 7A: Overlay memory snapshot and real-footage demonstration (`tests/test_overlay_memory_snapshot.py`, 3)
+
+| Test | Pass condition | Result |
+|---|---|---|
+| `test_overlay_map_is_identical_with_one_verified_snapshot` | overlay content identical to the pre-7A behaviour (every read verified, 1-candidate pages); 1 full verification + 1 exit check; pages pinned to one canonical revision; paging fallback still loads every page | Pass |
+| `test_snapshot_reverifies_when_sources_change_and_flags_dependency_drift` | a changed source input forces re-verification and is reported; a changed gallery dependency is caught by the exit check; outside a snapshot every read verifies as before | Pass |
+| `test_event_committed_during_mapping_is_reported_not_mixed` | an identity event committed mid-mapping → `SOURCES_CHANGED_DURING_MAPPING`; recomputation → CONSISTENT and PROVISIONAL | Pass |
+| Real-footage demonstration (operational check, not pytest) | evidence 354/354 exact; review pack built; decisions, events, MP4 | REVIEW_REQUIRED |
+
 ### Phase 7: Evaluation
 
 | ID | Type | Test | Pass condition |

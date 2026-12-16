@@ -221,6 +221,39 @@ def _inspect_job_reconciliation_status(
     match_id: str,
     job_id: str,
 ) -> Tuple[Dict[str, Any], Dict[str, List[Dict[str, Any]]]]:
+    """Phase 7A: one verified identity-memory snapshot per mapping operation (see ``_inspect_reconciliation_body``).
+
+    The status read and every candidate page reuse one verification of the published memory instead of re-verifying
+    its ~1,450 gallery dependency files on each call. Pages are pinned to one run ID; the snapshot is re-checked at the
+    end and every page's canonical revision is compared. ``memory_snapshot.status`` is ``CONSISTENT`` or
+    ``SOURCES_CHANGED_DURING_MAPPING`` (the result is then a historical snapshot and should be recomputed).
+    """
+    holder: Dict[str, Any] = {}
+    try:
+        status_out, by_trk = _inspect_reconciliation_body(st, match_id, job_id, holder)
+    finally:
+        cm = holder.get("cm")
+        if cm is not None:
+            cm.__exit__(None, None, None)
+    snap = holder.get("snapshot")
+    if snap is not None:
+        revisions = sorted({str((c.get("canonical_reference") or {}).get("projection_revision"))
+                            for rows in by_trk.values() for c in rows})
+        consistent = snap.get("end_check") in ("UNCHANGED", "NOT_APPLICABLE") and len(revisions) <= 1
+        status_out["memory_snapshot"] = {
+            "status": "CONSISTENT" if consistent else "SOURCES_CHANGED_DURING_MAPPING",
+            "memory_verifications": snap["verifications"], "memory_reuses": snap["reuses"],
+            "end_check": snap["end_check"], "candidate_canonical_revisions": revisions,
+        }
+    return status_out, by_trk
+
+
+def _inspect_reconciliation_body(
+    st: LocalStorageService,
+    match_id: str,
+    job_id: str,
+    holder: Dict[str, Any],
+) -> Tuple[Dict[str, Any], Dict[str, List[Dict[str, Any]]]]:
     """
     Read the latest ShadowReconciliationService run status and its unverified candidates grouped by
     source_tracklet_id.
@@ -262,6 +295,8 @@ def _inspect_job_reconciliation_status(
 
     try:
         svc = ShadowReconciliationService(match_id, store=st)
+        holder["cm"] = svc.memory.verified_snapshot()
+        holder["snapshot"] = holder["cm"].__enter__()
         rec_status = svc.get_reconciliation_status(job_id)
     except _CORRUPT_ARTIFACT_ERRORS as exc:
         return _failed("CORRUPT", exc)
@@ -292,14 +327,17 @@ def _inspect_job_reconciliation_status(
         return status_out, {}
 
     run_id = status_out["reconciliation_run_id"]
+    # Phase 7A: each page re-parses and re-checksums the immutable run bundle, so read the whole run in one page
+    # (sized from the run's own candidate count); the loop remains as a fallback. Every page is pinned to run_id.
+    page_size = max(200, int(status_out["candidate_count"] or 0))
     try:
-        cands_resp = svc.get_reconciliation_candidates(job_id, run_id=run_id, limit=200, offset=0)
+        cands_resp = svc.get_reconciliation_candidates(job_id, run_id=run_id, limit=page_size, offset=0)
         all_cands = list(cands_resp.get("candidates") or [])
         total_cands = int(cands_resp.get("total") or len(all_cands))
-        # Load additional pages when total > 200 so long videos remain complete
-        off = 200
+        # Load additional pages when total > page_size so long videos remain complete
+        off = len(all_cands)
         while off < total_cands:
-            page = svc.get_reconciliation_candidates(job_id, run_id=run_id, limit=200, offset=off)
+            page = svc.get_reconciliation_candidates(job_id, run_id=run_id, limit=page_size, offset=off)
             rows = page.get("candidates") or []
             if not rows:
                 break
@@ -1125,8 +1163,20 @@ def resolve_overlay_identity_map(
         "canonical_identities_count": len({v["canonical_identity_id"] for v in tracks_overlay.values()
                                             if v.get("canonical_identity_id")}),
         "canonical_projection": {**lookup.provenance(), "error": lookup.projection.get("error")},
+        # Phase 7A: provenance of the single verified memory snapshot used for every candidate page.
+        "memory_snapshot": _overlay_snapshot(rec_summary, lookup),
         "tracks": tracks_overlay,
     }
+
+
+def _overlay_snapshot(rec_summary: Dict[str, Any], lookup: Any) -> Optional[Dict[str, Any]]:
+    snap = rec_summary.get("memory_snapshot")
+    if snap is None:
+        return None
+    revisions = [r for r in snap["candidate_canonical_revisions"] if r != "None"]
+    if revisions and revisions != [str(lookup.revision)]:
+        return {**snap, "status": "SOURCES_CHANGED_DURING_MAPPING", "overlay_canonical_revision": lookup.revision}
+    return {**snap, "overlay_canonical_revision": lookup.revision}
 
 
 def build_identity_workspace_summary(

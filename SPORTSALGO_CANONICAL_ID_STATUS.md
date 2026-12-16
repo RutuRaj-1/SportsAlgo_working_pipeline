@@ -1,6 +1,6 @@
 # SportsAlgo Canonical Player Identity Backend: Status
 
-Last updated: 2026-12-15 (Phase 6 complete: event-first identity transactions and production identity APIs). Branch `semiautomated-workflow`; Phase 0 baseline `07cb9ed`.
+Last updated: 2026-12-16 (Phase 7A REVIEW_REQUIRED: demonstration prepared, waiting for real reviewer decisions). Branch `semiautomated-workflow`; Phase 0 baseline `07cb9ed`.
 Update this file whenever a plan task lands: task ID, commit, tests run, and result.
 
 ## Current phase
@@ -10,8 +10,20 @@ Update this file whenever a plan task lands: task ID, commit, tests run, and res
 complete** (`57e81cb`); **Phase 3C complete** (`c5f5d5f`); **Phase 3D complete** (3.2 backlog + 3.4 design).
 **Phase 3 complete.** **Phase 4A (visibility diagnostic) complete.** **Phase 4.1 (D19) complete.** **Phase 4.2 (D20) complete.**
 **Phase 5 (canonical identity store) complete.** **Phase 6 (identity event APIs, event-first transactions, D4/D5/D8)
-complete.** Next (decision): the first persistent-ID annotated video demonstration with real human decisions; awaiting
-approval.
+complete.** **Phase 7A (first real persistent-ID video demonstration): REVIEW_REQUIRED** — prepared and waiting for real
+reviewer decisions; no identity event has been submitted and no persistent-ID MP4 exists yet.
+
+Phase 7A so far (audit §24):
+- **Workspace.** `%USERPROFILE%\SportsAlgo_demos\phase7a_night_trial4` (outside Git and OneDrive), holding a copy of
+  Night Trial 4 `match_a09ff1b0/job_d64aec91`: 204 tracklets, 507 candidates, run `recon_481f6a29feb85df6` HEALTHY.
+- **Evidence.** 354/354 crops verified byte-exact against sequential decode, with bbox / det_idx / Stage 2b / media clock
+  consistent; no regeneration needed.
+- **Overlay map.** One verified memory snapshot per mapping plus a single-page candidate read: night 36.6 s → 6.2 s,
+  Night Trial 4 3.1 s → 1.5 s, identical content.
+- **Review pack.** 8 shortlisted relationships (6 with 15–20 s gaps; three possible chains) with crops, context frames
+  and clips.
+- **Blocking human action.** A named reviewer must answer R1–R8 (`review_pack/index.html`).
+- **Encoding.** Only the `mp4v` codec is available (no H.264 encoder in the environment).
 
 Phase 6 delivered: `src/identity/identity_transactions.py` and the production identity APIs.
 - **Event-first commit.** The authoritative audit append + fsync is the commit point. Projections follow in a fixed order
@@ -136,6 +148,7 @@ D2, D3, D6, D10 and the newly found D13. No canonical store, no new write paths 
 - `REAL_MATCH_REID_ACCURACY = NOT_MEASURED`.
 - Visibility masks: 1,450 of 1,450 evidence samples are `ALL_ZERO_UNAVAILABLE` (unmasked fallback, flagged).
 - Tests at Phase 0 baseline: Python 315 passed; frontend 15 passed; `tsc -b` exit 0.
+- Tests after Phase 7A (overlay snapshot): Python 566 passed (563 + 3 new), 0 failed; frontend 26 passed; `tsc -b` exit 0; `git diff --check` clean.
 - Tests after Phase 6: Python 563 passed (527 + 36 new: 28 API, 8 process-level crash recovery), 0 failed; frontend 26 passed (22 + 4 new); `tsc -b` exit 0; `git diff --check` clean. Negative controls: torn-log guard disabled → 2/2 torn tests fail; deterministic event IDs + idempotency scan disabled → 5/5 idempotency/acceptance tests fail.
 - Tests after Phase 5: Python 527 passed (492 + 35 new; 1 expectation updated in `test_memory_refresh.py` for the gallery gate), 0 failed; frontend 22 passed; `tsc -b` exit 0; `git diff --check` clean.
 - Tests after Phase 4.2: Python 492 passed (480 + 12 new), 0 failed; frontend 22 passed; `tsc -b` exit 0;
@@ -209,6 +222,7 @@ Disconnected research implementations to reuse: `exp_det_track/candidate_generat
 | 4 | Candidate generation and ranking | 4A, 4.1 (D19), 4.2 (D20) done; 4B deferred (needs GT) | audit §19–§21 |
 | 5 | Canonical store and reconciliation | Done | T-5.1–T-5.9 + regressions (35 tests); audit §22 |
 | 6 | Review events and APIs | Done | 28 API + 8 process-level crash tests + 4 frontend; audit §23 |
+| 7A | Real-footage persistent-ID demonstration | REVIEW_REQUIRED (prepared; waiting for reviewer decisions) | overlay snapshot (3 tests), evidence 354/354 exact, review pack; audit §24 |
 | 7 | GT and evaluation integration | Not started (annotation can start now) | — |
 | 8 | End-to-end validation | Not started | — |
 | 9 | Frontend integration | Not started | — |
@@ -216,7 +230,8 @@ Disconnected research implementations to reuse: `exp_det_track/candidate_generat
 
 ## Human actions needed (cannot be automated)
 
-1. Approve the persistent-ID video demonstration and record real human-inspected link / cannot-link decisions through
-   `POST /identity/events` (Phase 6 APIs); optionally enter a roster for VERIFIED identities.
+1. **Phase 7A:** review R1–R8 in `%USERPROFILE%\SportsAlgo_demos\phase7a_night_trial4\review_pack\index.html` and send
+   SAME_PERSON / DIFFERENT_PERSON / UNCERTAIN per row plus the reviewer name (`REVIEW_INSTRUCTIONS.md`). Optionally approve
+   installing an H.264 encoder (for example `imageio-ffmpeg`) for a browser-playable MP4.
 2. Ground-truth annotation of `match_5e40ba80/job_e9f2f4b9` (Phase 7.2).
 3. Decide whether to remove the dead `src/identity.py` (D11).
