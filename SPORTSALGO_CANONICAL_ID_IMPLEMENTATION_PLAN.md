@@ -498,23 +498,22 @@ roster; a confirm action on a cannot-link pair stays disabled.
 
 ---
 
-## Next task (Phase 7B COMPLETED; next: independent ground truth, then multi-cue grouping)
+## Next task (Phase 7C ANNOTATION_REQUIRED: human labels, then measured baseline, then Phase 4B)
 
-**Phase 7A — DONE (§24).** **D21 — FIXED (§25).** **Phase 7B — DONE (§26).**
+**Phase 7B — DONE (§26).** **Phase 7C — ANNOTATION_REQUIRED (§27).**
 
-- **Phase 7B result.**
-  - Shadow-mode grouping proposals (`grouping.py`, `ipg_` jobs, 5 API routes) in UNASSISTED and ASSISTED modes.
-  - Deterministic and conflict-free on all three real matches.
-  - Machine proposals never become authoritative except through human `link_tracklets` events.
-- **Recommended next task (1): independent evaluation.**
-  1. Create blind, FROZEN ground-truth datasets for Night Trial 4 and the Reference Night with the existing annotation
-     service. Annotators must not see proposals; use a HOLDOUT split.
-  2. Run `grouping_evaluation.evaluate_proposal_run` on the CONSERVATIVE and EXPLORATORY unassisted runs, reporting
-     pairwise precision, recall and F1, false merges and splits, purity, coverage and gap buckets.
-  3. Do not tune on the HOLDOUT.
-- **Recommended next task (2): multi-cue improvements (Phase 4B).** Only after (1) gives a baseline: motion and spatial
-  continuity (`candidate_generator`, `multi_cue_fusion`), team and jersey cues, interior-gap insertion for assisted
-  mode, and tracklet segmentation for contamination (RI1). Compare against the 7B baseline on the same frozen data.
-- **Later.** The canonical revision retention policy (§23.11) and Phase 10.
+1. **Human (blocking).** Label the blind Night Trial 4 pilot, then import (`ingest_annotations.py`), check and freeze
+   (`freeze_dataset.py`) and evaluate (`evaluate_baseline.py`).
+2. **After the pilot.** If usable, build and label the Reference Night DEVELOPMENT pack (21 batches). Decide on the
+   `match_88443e23` HOLDOUT candidate.
+3. **Then Phase 4B (multi-cue), only with a measured baseline.** Target the dominant failure stage from §27
+   attribution:
+   - `CORRECT_CANDIDATE_NOT_RETRIEVED` / `RANKED_TOO_LOW` → retrieval and ranking cues;
+   - `AMBIGUOUS_COMPETITOR` / `SIMILARITY_BELOW_THRESHOLD` → appearance discrimination plus spatial and motion
+     continuity;
+   - `CONTAMINATED_TRACKLET` → tracklet segmentation;
+   - `ASSIGNMENT_CONFLICT` → assignment cost design.
+
+   Evaluate on DEVELOPMENT only and keep the HOLDOUT sealed.
 
 **Performance follow-up (Phase 10).** `PlayerIdentityMemory._load` re-verifies about 2,900 dependency files on every candidate page (90 s for the night overlay map).

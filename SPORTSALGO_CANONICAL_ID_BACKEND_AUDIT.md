@@ -2436,3 +2436,106 @@ The candidate counts match the baselines (2,371 / 644 / 507) and reconciliation 
 - **Original data.** After all experiments, the 14,596 files of the three real matches and the 159 protected files
   (including the Swin6 checkpoint) are SHA-256 identical, with no new files. The real store has no audit log and no
   `identity_proposals/`.
+
+## 27. Phase 7C (2026-12-16): blind ground truth and frozen grouping baselines — ANNOTATION_REQUIRED
+
+**Status: ANNOTATION_REQUIRED.** The blind annotation workflow, the frozen baselines and the evaluation tooling are
+ready. No human ground-truth label exists yet, so retrieval, grouping and failure-attribution metrics are all
+`NOT_MEASURED`. Nothing in this section is an accuracy result.
+
+### 27.1 Reused services and narrow additions
+
+- **Reused unchanged.**
+  - `GroundTruthAnnotationService` and its API: DRAFT/FROZEN lifecycle, identities `GT_PLAYER_*`, six label states,
+    condition tags, adjudication and revisions; the tracklet universe comes from Stage 9 including evidence-ineligible
+    tracklets.
+  - `ReIDEvaluationService`: Recall@1/5, Precision@1/5, MRR, coverage and gap buckets, evaluated on FROZEN datasets
+    only.
+  - `validate_no_split_leakage`.
+- **The existing UI is not blind enough for this task.** The HumanReviewPage ground-truth tab is blind by itself, but
+  its sibling tabs show candidates and similarities, and it has no crops for evidence-ineligible tracklets and no
+  clips.
+- **Additions** (tests in `tests/test_grouping_baseline_evaluation.py`, 8):
+  - `src/identity/annotation_ingest.py`: a strict validator for blind-pack exports, plus ingestion into DRAFT datasets
+    through the service. It is idempotent, records the reviewer and prediction exposure, and never freezes.
+  - `grouping_evaluation.py`:
+    - exclusion accounting (excluded tracklets and pairs, UNANNOTATED counted);
+    - undefined denominators reported as `None`;
+    - the predicted group-size distribution;
+    - `unassisted_provenance` (baseline role verified);
+    - a dataset/run source-video consistency check;
+    - `attribute_failures`, which gives the first failure stage for each missed *consecutive* same-identity pair using
+      stored decisions only, plus a false-link list.
+- **Failure stages.** `GT_LABELS_GENUINELY_CO_PRESENT`, `NO_ELIGIBLE_APPEARANCE`, `OUTSIDE_SHORT_WINDOW`,
+  `CORRECT_CANDIDATE_NOT_RETRIEVED` (with the reconciliation exclusion reason, or `NOT_IN_TOP_K`),
+  `SIMILARITY_BELOW_THRESHOLD`, `AMBIGUOUS_COMPETITOR`, `CORRECT_CANDIDATE_RANKED_TOO_LOW`, `ASSIGNMENT_CONFLICT`,
+  `COMPONENT_CONFLICT`, `UNATTRIBUTED`.
+
+### 27.2 Dataset roles and leakage controls
+
+| Match | Role | Source video | Notes |
+|---|---|---|---|
+| `match_a09ff1b0` Night Trial 4 | PILOT | `04fdf0f978a2…` | The Phase 7A reviewer is exposed to candidate predictions; a different reviewer is preferred; the 8 Phase 7A decisions are never imported |
+| `match_5e40ba80` Reference Night | DEVELOPMENT | `2a2ae97bd010…` | Pack is built after the pilot proves usable (21 batches of 25) |
+| `match_9eacf882` Daytime | DIAGNOSTIC | `ef1aed487f22…` | Readiness only (18 batches); annotation deferred |
+| `match_5a8abb57` | EXCLUDED | `2a2ae97bd010…` | **Duplicate footage** of the DEVELOPMENT video; never a holdout |
+| `match_88443e23` Night Trial 3 | HOLDOUT_CANDIDATE | `53208b7f47d7…` | Distinct footage, unused by any experiment; sealed (no grouping run, outputs not inspected) pending user confirmation |
+
+No holdout exists yet; none is claimed.
+
+### 27.3 Frozen unassisted baselines (before any label)
+
+- **Workspace.** `%USERPROFILE%\SportsAlgo_demos\phase7c_ground_truth`, copied from the Phase 7B scratch runs.
+  - Its 6,290 source files (input and outputs) are byte-identical to the operational originals.
+  - It has no audit log, no canonical store and no review issues.
+  - Every reconciliation run's decision state is empty (`8e3cbc3e…`); unassisted provenance is verified per run.
+- **Fingerprints.** Configuration fingerprints: CONSERVATIVE `fdd8e567bf9f11cd…`, EXPLORATORY `573501be6ac30f21…`. Swin6
+  checkpoint `ed8820feda35…`; reconciliation 2.4.0; grouping `constrained_chain_assignment` 1.0.0
+  (UNCALIBRATED_HEURISTIC).
+- **Frozen artifacts.** `frozen_predictions/`: 27 files (proposal runs, reconciliation bundles); `SHA256SUMS` sha
+  `5ec2965fe8205dac…`, verified before every evaluation.
+
+| Match | Profile | Proposal run | Content sha | Reconciliation run (candidates) | Video |
+|---|---|---|---|---|---|
+| Night Trial 4 | CONSERVATIVE | `gpr_b8abf7f1a7aa3d50e986` | `369f7dbf3fa6168f…` | `recon_35a1bfdf3200cbfe` (507) | `04fdf0f978a2…` |
+| Night Trial 4 | EXPLORATORY | `gpr_9755779b8373b306540e` | `ee215c6bece05388…` | `recon_35a1bfdf3200cbfe` (507) | `04fdf0f978a2…` |
+| Reference Night | CONSERVATIVE | `gpr_26fe562bb124f9fa2270` | `5b062f6fc3f0619f…` | `recon_a7f927b280c909eb` (2371) | `2a2ae97bd010…` |
+| Reference Night | EXPLORATORY | `gpr_5b6225a56d182e7ceef8` | `468949e90ae499c5…` | `recon_a7f927b280c909eb` (2371) | `2a2ae97bd010…` |
+| Daytime | CONSERVATIVE | `gpr_fcfb0f38732bf5e4a979` | `3ed74acbb5607ee6…` | `recon_c12b157a1813208c` (644) | `ef1aed487f22…` |
+| Daytime | EXPLORATORY | `gpr_b23f8200972c0c7aacab` | `1348ce3490c6aa88…` | `recon_c12b157a1813208c` (644) | `ef1aed487f22…` |
+
+### 27.4 Blind annotation workflow
+
+- **Pack.** `annotation_packs/blind_match_a09ff1b0_job_d64aec91/`: 204 tasks (T001–T204, chronological, neutral) in
+  9 batches of 25; 77 MB; built in 220 s with one sequential decode.
+  - It reads only the source video, Stage 9 genuine boxes and the media clock. Excluded and verified absent: candidates,
+    similarity scores, proposals, canonical identities, review history and memory.
+  - Per task: the tracklet reference, the genuine interval (decoder-PTS seconds), 6 crops spread across the track
+    (so switches are visible), first and last full-frame context with only that box drawn, and a 60-frame
+    player-centred H.264 clip. All 204 clips decode.
+  - Evidence-ineligible tracklets are included.
+- **Annotation page.** A single offline page with:
+  - a reviewer-built player reference panel showing the reviewer's own labels only, filterable across batches;
+  - six states, confidence, condition tags and notes;
+  - browser autosave, and JSON export and import to save and resume.
+
+  A contaminated tracklet is labelled `CONTAMINATED_TRACKLET` without a player.
+- **Tools** (workspace): `ingest_annotations.py` (DRAFT only), `freeze_dataset.py` (coverage, uncertain and
+  contaminated counts, co-presence contradictions; explicit `--confirm`; PARTIAL noted), `evaluate_baseline.py`
+  (checks frozen predictions, then retrieval, grouping and attribution).
+- **Progress.** 0 of 204 Night Trial 4 tasks labelled.
+
+### 27.5 Evaluation status
+
+Candidate retrieval (R@1/5, P@1/5, MRR, coverage, gap buckets), grouping (pairwise TP/FP/FN, P/R/F1, false merges and
+splits, purity, coverage, sizes) and failure attribution are all **NOT_MEASURED** (no FROZEN dataset). The 8 Phase 7A
+relationships remain an exploratory diagnostic only (§26.6).
+
+### 27.6 Tests and data protection
+
+- **Tests.** `python -m pytest tests -q -p no:cacheprovider --ignore=tests/validation` → **602 passed** (594 + 8 new),
+  0 failed, 822 s. A first run was interrupted at about 99% without a result and was re-run in full. `git diff --check`
+  clean. The frontend was not re-run (no frontend change).
+- **Original data.** The 14,596 files of the three real matches and the 159 protected files are SHA-256 identical,
+  with no new files. The real store has no audit log and no ground-truth dataset. The Phase 7A workspace audit is
+  unchanged (8 records, `902d16e7…`).

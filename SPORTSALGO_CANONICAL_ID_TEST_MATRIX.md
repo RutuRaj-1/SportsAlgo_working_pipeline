@@ -468,6 +468,19 @@ fixture helper is used only for setup rows that a scenario does not exercise (le
 | `test_evaluation_is_not_measured_without_frozen_ground_truth` | `NOT_MEASURED` | Pass |
 | Real data (operational) | 3 matches × 2 profiles deterministic, CURRENT, 0 violations; assisted workspace run leaves identity state unchanged | Pass (audit §26.4–26.5) |
 
+### Phase 7C: Baseline evaluation correctness (`tests/test_grouping_baseline_evaluation.py`, 8)
+
+| Test | Pass condition | Result |
+|---|---|---|
+| `test_perfect_grouping` | P = R = F1 = 1, no merges or splits, purity 1, singleton counted as unresolved | Pass |
+| `test_fragmented_and_all_abstaining_predictions_have_undefined_precision` | precision and F1 undefined (`None`, 0/0); recall 0/4; 4 false splits | Pass |
+| `test_incorrect_merge_split_and_transitive_implied_pairs` | A-B-D chain implies A-D and B-D (2 false merges); split pairs counted | Pass |
+| `test_unknown_contaminated_and_unannotated_tracklets_are_excluded_not_wrong` | excluded tracklets and pairs counted, never scored as wrong | Pass |
+| `test_scoring_is_deterministic` | input order does not change the output | Pass |
+| `test_failure_attribution_uses_stored_reason_codes` | 9 missed pairs mapped to stored decisions and reconciliation exclusions; false link listed | Pass |
+| `test_unassisted_provenance_detects_assisted_runs` | assisted and reviewed-run provenance rejected as baseline | Pass |
+| `test_ingest_freeze_and_evaluate_without_touching_predictions` | invalid exports rejected; idempotent DRAFT ingestion; DRAFT never evaluated; FROZEN measured as UNASSISTED_BASELINE; deterministic; proposals, reviews and canonical untouched; frozen dataset not editable | Pass |
+
 ### Phase 7: Evaluation
 
 | ID | Type | Test | Pass condition |
