@@ -1,6 +1,6 @@
 # SportsAlgo Canonical Player Identity Backend: Status
 
-Last updated: 2026-12-16 (Phase 7C: partial pilot 3/204 frozen and evaluated → INSUFFICIENT_GROUND_TRUTH; more annotation required; holdout candidate rejected as duplicate footage). Branch `semiautomated-workflow`; Phase 0 baseline `07cb9ed`.
+Last updated: 2026-12-16 (Phase 7C: pilot revision 2, 26/204 labelled, frozen and evaluated → INSUFFICIENT_GROUND_TRUTH, 0 repeated players; more annotation required; holdout not available). Branch `semiautomated-workflow`; Phase 0 baseline `07cb9ed`.
 Update this file whenever a plan task lands: task ID, commit, tests run, and result.
 
 ## Current phase
@@ -15,6 +15,9 @@ complete.** **Phase 7A (first real persistent-ID video demonstration): COMPLETED
 
 **Phase 7C (blind ground truth and frozen grouping baselines): PARTIAL PILOT EVALUATED, ANNOTATION_REQUIRED**
 (audit §27.7–27.9).
+- **Revision 2.** `gt_500dee8d86a2`: 26/204 labelled, 7 players, none repeated. Retrieval and grouping are
+  INSUFFICIENT_GROUND_TRUTH; 0 false merges on 21 different-player pairs (5 non-trivial). An ingest idempotence defect
+  was fixed (§27.10).
 - **Pilot.** A 3/204-tracklet Night Trial 4 pilot (Ruturaj; exposure PHASE_7A_CANDIDATE_REVIEW) was imported,
   checked and frozen as `gt_c25dddf3e4f2` (PILOT, PARTIAL), then evaluated against the verified frozen baselines.
   Retrieval and grouping are INSUFFICIENT_GROUND_TRUTH (0 same-player pairs), so accuracy is NOT_MEASURED.
@@ -220,6 +223,7 @@ D2, D3, D6, D10 and the newly found D13. No canonical store, no new write paths 
 - `REAL_MATCH_REID_ACCURACY = NOT_MEASURED`.
 - Visibility masks: 1,450 of 1,450 evidence samples are `ALL_ZERO_UNAVAILABLE` (unmasked fallback, flagged).
 - Tests at Phase 0 baseline: Python 315 passed; frontend 15 passed; `tsc -b` exit 0.
+- Tests after Phase 7C revision 2 (ingest fix): Python 602 passed, 0 failed, 778 s; the existing ingest test was strengthened with a trailing-space note, and fails without the fix. Frozen predictions verified; `git diff --check` clean.
 - Tests after Phase 7C evaluation step: focused `tests/test_grouping_baseline_evaluation.py` + `tests/test_identity_grouping.py` → 26 passed; frozen-prediction checksums verified; `git diff --check` clean. No production source change since `2b0c2d5`, so the full suite (602 passed there) was not re-run.
 - Tests after Phase 7C: Python 602 passed (594 + 8 new), 0 failed, 822 s. A first full run was interrupted at about 99% with no result and was re-run. `git diff --check` clean. Frontend not re-run (no frontend change).
 - Tests after Phase 7B: Python 594 passed (576 + 18 new), 0 failed, 773 s; `git diff --check` clean. Frontend not re-run (no frontend change).
@@ -313,7 +317,7 @@ Disconnected research implementations to reuse: `exp_det_track/candidate_generat
 1. **Review issue RI1 (optional):** look at the start of trk_0786 (P3, R7). At f2637 its box lies on P1's player
    (audit §24.14, §25.6; clip in `review_issues/RI1_trk_0786_start/`). Decide whether a split or revoke is needed;
    nothing was changed automatically.
-2. **Phase 7C (blocking):** complete the Night Trial 4 pilot (3/204 done), preferably with an unexposed reviewer,
+2. **Phase 7C (blocking):** complete the Night Trial 4 pilot (26/204 done; label later appearances of GT_PLAYER_001–007), preferably with an unexposed reviewer,
    and label the Reference Night DEVELOPMENT pack
    (`phase7c_ground_truth\annotation_packs\blind_match_5e40ba80_job_e9f2f4b9\index.html`). Supply new, unseen footage
    for a HOLDOUT (Trial 3 turned out to be a duplicate).

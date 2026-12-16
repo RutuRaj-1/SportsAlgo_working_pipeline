@@ -2588,3 +2588,29 @@ insufficient.
 - Focused tests: `tests/test_grouping_baseline_evaluation.py` and `tests/test_identity_grouping.py` (see STATUS).
 - Frozen-prediction checksums were verified by the evaluation tool; `git diff --check` clean.
 - The full suite was not re-run: no production source changed since `2b0c2d5` (602 passed there).
+
+### 27.10 Expanded pilot: revision 2 (2026-12-16)
+
+- **Export.** `473274d8…` from Ruturaj (exposure `PHASE_7A_CANDIDATE_REVIEW`). It was imported into a **new revision**,
+  `gt_500dee8d86a2` (revision 2, parent `gt_c25dddf3e4f2`, which stays frozen and unchanged). Checked, then frozen as
+  PILOT, PARTIAL.
+- **Coverage.** 26 / 204 tracklets (3 earlier + 23 new; T001–T036 in order with 10 skipped): IDENTIFIED 7,
+  AMBIGUOUS 11, CONTAMINATED 4, INSUFFICIENT 3, UNKNOWN 1. 7 players, **0 with repeated appearances**: 0 same-player
+  pairs and 21 different-player pairs (16 of them genuinely co-present). No contradictions; no change to revision 1
+  labels.
+- **Outcome A: INSUFFICIENT_GROUND_TRUTH.**
+  - Retrieval: 0 evaluable queries.
+  - Grouping, both profiles: TP = FP = FN = 0; precision and recall undefined.
+  - Association coverage: 0/7 (conservative) and 2/7 (exploratory).
+  - 0 false merges among the 21 different-player pairs (5 non-trivial).
+  - 0 links through contaminated tracklets.
+  - Attribution: 0 pairs.
+  - Descriptively, 11 of the 26 labelled tracklets lack eligible appearance evidence.
+  - **Real-match Re-ID accuracy remains NOT_MEASURED.**
+- **Defect fixed.** `annotation_ingest` re-import was not idempotent for notes with surrounding whitespace (the
+  service stores them stripped). It wrote two no-op `TRACKLET_UPDATED` events into revision 2 before the freeze (labels
+  unchanged; recorded, not edited). The comparison now uses the stored, stripped form; the regression test fails
+  without the fix (2 applied instead of 0).
+- **Holdout.** Still NOT_AVAILABLE: Trial 3 is excluded as duplicate footage, and new footage is required.
+- **Next.** More annotation: continue batches 2–9 so that the 7 players' later appearances are labelled. No algorithm
+  experiment can be chosen from evidence yet.

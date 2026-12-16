@@ -129,7 +129,7 @@ def test_ingest_freeze_and_evaluate_without_touching_predictions(tmp_path, monke
                          {"task_id": "T002", "tracklet_id": "trk_0218", "label_status": "IDENTIFIED",
                           "gt_identity_key": "GT_PLAYER_001", "confidence": "MEDIUM"},
                          {"task_id": "T003", "tracklet_id": "trk_0250", "label_status": "CONTAMINATED_TRACKLET",
-                          "note": "two players", "confidence": "LOW"}]}
+                          "note": "two players ", "confidence": "LOW"}]}   # trailing space: stored stripped
     for bad in ({**export, "annotator_id": "[YOUR NAME]"},
                 {**export, "labels": [{**export["labels"][0], "task_id": "T009"}]},
                 {**export, "labels": [{**export["labels"][2], "gt_identity_key": "GT_PLAYER_002"}]},

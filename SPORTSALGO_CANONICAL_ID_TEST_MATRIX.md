@@ -479,7 +479,7 @@ fixture helper is used only for setup rows that a scenario does not exercise (le
 | `test_scoring_is_deterministic` | input order does not change the output | Pass |
 | `test_failure_attribution_uses_stored_reason_codes` | 9 missed pairs mapped to stored decisions and reconciliation exclusions; false link listed | Pass |
 | `test_unassisted_provenance_detects_assisted_runs` | assisted and reviewed-run provenance rejected as baseline | Pass |
-| `test_ingest_freeze_and_evaluate_without_touching_predictions` | invalid exports rejected; idempotent DRAFT ingestion; DRAFT never evaluated; FROZEN measured as UNASSISTED_BASELINE; deterministic; proposals, reviews and canonical untouched; frozen dataset not editable | Pass |
+| `test_ingest_freeze_and_evaluate_without_touching_predictions` | invalid exports rejected; idempotent DRAFT ingestion, including notes with trailing spaces (§27.10 regression); DRAFT never evaluated; FROZEN measured as UNASSISTED_BASELINE; deterministic; proposals, reviews and canonical untouched; frozen dataset not editable | Pass |
 
 ### Phase 7: Evaluation
 

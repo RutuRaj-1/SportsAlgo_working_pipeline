@@ -111,14 +111,15 @@ def ingest_export(store: LocalStorageService, data: Mapping[str, Any], task_map:
     applied, unchanged = 0, 0
     for label in sorted(export.labels, key=lambda l: l.tracklet_id):
         prev = current.get(label.tracklet_id)
+        note = label.note.strip()   # the service stores notes stripped; compare the stored form (idempotent re-import)
         if prev and prev.get("label_status") == label.label_status and prev.get("gt_identity_key") == label.gt_identity_key \
-                and prev.get("annotation_confidence") == label.confidence and prev.get("annotation_note", "") == label.note \
+                and prev.get("annotation_confidence") == label.confidence and (prev.get("annotation_note") or "") == note \
                 and sorted(prev.get("condition_tags") or []) == sorted(label.condition_tags):
             unchanged += 1
             continue
         service.annotate_tracklet(dataset_id, label.tracklet_id, annotator_id=export.annotator_id,
                                   label_status=label.label_status, gt_identity_key=label.gt_identity_key,
-                                  annotation_confidence=label.confidence, annotation_note=label.note,
+                                  annotation_confidence=label.confidence, annotation_note=note,
                                   condition_tags=label.condition_tags,
                                   change_reason=f"blind pack {export.pack_id} task {label.task_id}")
         applied += 1
