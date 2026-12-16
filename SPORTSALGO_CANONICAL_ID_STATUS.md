@@ -1,6 +1,6 @@
 # SportsAlgo Canonical Player Identity Backend: Status
 
-Last updated: 2026-12-16 (Phase 7A COMPLETED: human-reviewed persistent canonical IDs shown in a verified annotated video). Branch `semiautomated-workflow`; Phase 0 baseline `07cb9ed`.
+Last updated: 2026-12-16 (D21 FIXED: rendering no longer invalidates identity memory; Phase 7A COMPLETED). Branch `semiautomated-workflow`; Phase 0 baseline `07cb9ed`.
 Update this file whenever a plan task lands: task ID, commit, tests run, and result.
 
 ## Current phase
@@ -12,6 +12,24 @@ complete** (`57e81cb`); **Phase 3C complete** (`c5f5d5f`); **Phase 3D complete**
 **Phase 5 (canonical identity store) complete.** **Phase 6 (identity event APIs, event-first transactions, D4/D5/D8)
 complete.** **Phase 7A (first real persistent-ID video demonstration): COMPLETED** (preparation `9041adc`; completion audit
 §24.8–24.15).
+
+**D21 (render-induced identity memory invalidation): FIXED** (audit §25).
+- **Cause.** Identity memory and the evidence-generation fingerprint hashed `pipeline_manifest.json` raw. The
+  annotated-video route registers the MP4 there, so every render made memory STALE, which led to a new reconciliation
+  run, which made the video "outdated", and re-rendering repeated the cycle.
+- **Fix.** A versioned semantic fingerprint (`pipeline_manifest_identity_v1`) that excludes only the render's
+  `annotated_video` / `render_overlay` entries and is conservative for everything else.
+  - **Migration:** explicit, once, with reason `DEPENDENCY_SCHEMA_MIGRATION`.
+  - **Writes:** the render route now writes its metadata and the manifest atomically.
+  - **Provenance recorded per video:** canonical and memory revisions, overlay-map checksum, render config and output
+    checksum.
+- **Validated on the Phase 7A workspace with the real production route.**
+  - Migration: memory `4f499764…` (STALE) → `9a67264e…` (READY), semantically identical.
+  - Run `recon_344bd96e…`: the 507 candidates are identical in order and score.
+  - Two real renders and a restart: memory, run and canonical revision unchanged, and the video current.
+  - Both renders are byte-identical to the Phase 7A render.
+- **Open review issue RI1.** trk_0786 (P3) may begin on P1's player. A context clip is in the workspace
+  (`review_issues/RI1_trk_0786_start/`); no decision was changed.
 
 Phase 7A completion (audit §24.8–24.15):
 - **Decisions.** Reviewer Ruturaj answered R1–R8: 5 `SAME_PERSON`, 3 `DIFFERENT_PERSON`, 0 `UNCERTAIN`. All 8 were
@@ -26,8 +44,8 @@ Phase 7A completion (audit §24.8–24.15):
   0.8.2; yuv420p, faststart, source audio). It has 3,103 frames, verified frame by frame.
   - Labels were checked on rendered frames: 27/27 samples match, and the text was read by eye.
   - A renderer draw-order fix (identity labels painted last) made P2's first appearance readable: 0/368 → 368/368 frames.
-- **Open defect.** Rendering rewrites `pipeline_manifest.json`, which is a memory dependency, so each render marks memory
-  STALE (audit §24.13). The workspace was recovered to CONSISTENT through the supported recovery endpoint.
+- **Defect found → D21, fixed (audit §25).** Rendering rewrote `pipeline_manifest.json`, which was hashed raw as a
+  memory dependency.
 - **Local deliverables** (not in Git): `%USERPROFILE%\SportsAlgo_demos\phase7a_night_trial4\` contains
   `video\persistent_identity_demo.mp4`, `video\persistent_identity_highlight.mp4`, `demo_manifest.json`,
   `identity_summary.json`, `appearance_verification.csv`, `screenshots\` and `DEMO_RESULTS.md`.
@@ -167,6 +185,7 @@ D2, D3, D6, D10 and the newly found D13. No canonical store, no new write paths 
 - `REAL_MATCH_REID_ACCURACY = NOT_MEASURED`.
 - Visibility masks: 1,450 of 1,450 evidence samples are `ALL_ZERO_UNAVAILABLE` (unmasked fallback, flagged).
 - Tests at Phase 0 baseline: Python 315 passed; frontend 15 passed; `tsc -b` exit 0.
+- Tests after D21: Python 576 passed (568 + 8 new), 0 failed, run twice (827 s and 860 s). The first run printed 22 ffmpeg `moov atom not found` lines on stderr after the final summary (a fixture fake video opened at interpreter exit); the rerun printed none, and the D21 file alone and the 13 app-level files (89 passed) printed none. `git diff --check` clean. Frontend not re-run (no frontend change).
 - Tests after Phase 7A completion (renderer draw order): Python 568 passed (566 + 2 new), 0 failed, 759 s; `git diff --check` clean. Frontend not re-run (no frontend change since 26 passed / `tsc -b` exit 0 at `9041adc`).
 - Tests after Phase 7A (overlay snapshot): Python 566 passed (563 + 3 new), 0 failed; frontend 26 passed; `tsc -b` exit 0; `git diff --check` clean.
 - Tests after Phase 6: Python 563 passed (527 + 36 new: 28 API, 8 process-level crash recovery), 0 failed; frontend 26 passed (22 + 4 new); `tsc -b` exit 0; `git diff --check` clean. Negative controls: torn-log guard disabled → 2/2 torn tests fail; deterministic event IDs + idempotency scan disabled → 5/5 idempotency/acceptance tests fail.
@@ -243,6 +262,7 @@ Disconnected research implementations to reuse: `exp_det_track/candidate_generat
 | 5 | Canonical store and reconciliation | Done | T-5.1–T-5.9 + regressions (35 tests); audit §22 |
 | 6 | Review events and APIs | Done | 28 API + 8 process-level crash tests + 4 frontend; audit §23 |
 | 7A | Real-footage persistent-ID demonstration | Done (prep `9041adc`; completion: see git log) | overlay snapshot (3) + draw order (2) tests; 8 events committed; 4 identities; verified H.264 MP4; audit §24 |
+| D21 | Render metadata isolated from identity dependency fingerprints | Done (see git log) | 8 tests (incl. negative control); real-route workspace validation; audit §25 |
 | 7 | GT and evaluation integration | Not started (annotation can start now) | — |
 | 8 | End-to-end validation | Not started | — |
 | 9 | Frontend integration | Not started | — |
@@ -250,7 +270,8 @@ Disconnected research implementations to reuse: `exp_det_track/candidate_generat
 
 ## Human actions needed (cannot be automated)
 
-1. **Phase 7A follow-up (optional):** look at the start of trk_0786 (P3, R7). At f2637 its box lies on P1's player
-   (audit §24.14). Decide whether a split or revoke is needed; nothing was changed automatically.
+1. **Review issue RI1 (optional):** look at the start of trk_0786 (P3, R7). At f2637 its box lies on P1's player
+   (audit §24.14, §25.6; clip in `review_issues/RI1_trk_0786_start/`). Decide whether a split or revoke is needed;
+   nothing was changed automatically.
 2. Ground-truth annotation of `match_5e40ba80/job_e9f2f4b9` (Phase 7.2).
 3. Decide whether to remove the dead `src/identity.py` (D11).

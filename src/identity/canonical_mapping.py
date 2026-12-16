@@ -317,6 +317,7 @@ def _inspect_reconciliation_body(
         run_health=run_health or None,
         staleness_status=rec_status.get("staleness_status"),
         reconciliation_warnings=list(rec_status.get("warnings") or []),
+        memory_revision=rec_status.get("memory_revision"),   # D21: the memory revision the run was built from
     )
     if status_out["reconciliation_status"] == "ERROR":
         status_out["reconciliation_error"] = f"Unrecognised reconciliation run_health '{run_health}'."
@@ -1155,6 +1156,9 @@ def resolve_overlay_identity_map(
         "job_id": job_id,
         "source_video_sha256": idx_data.get("source_video_sha256") or (video_meta.sha256 if video_meta else None),
         "reconciliation_run_id": rec_summary.get("reconciliation_run_id"),
+        # D21 render provenance: the memory revision and health of the run the candidates came from.
+        "reconciliation_memory_revision": rec_summary.get("memory_revision"),
+        "reconciliation_run_health": rec_summary.get("run_health"),
         "identity_mapping_revision": rev_hash,
         "verified_tracklets_count": counts["VERIFIED"],
         "verified_players_count": len(verified_players),

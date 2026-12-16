@@ -43,6 +43,7 @@ from src.storage.fs_retry import read_bytes_with_retry
 from src.storage.process_lock import StorageLockTimeoutError, interprocess_lock
 from src.storage.schemas import JobEvent, JobManifest, JobStatus
 
+from .dependency_fingerprints import PIPELINE_MANIFEST, pipeline_manifest_identity_digest
 from .evidence_provenance import STAGE9, artifact_hash
 from .identity_lock import identity_lock_path
 from .roster_manager import RosterManager
@@ -216,7 +217,9 @@ def submission_fingerprint(store: LocalStorageService, match_id: str, source_job
         "match_id": match_id,
         "source_job_id": source_job_id,
         "source_job_completed_at": job.get("completed_at"),
-        "pipeline_manifest_sha256": artifact_hash(output / "pipeline_manifest.json"),
+        # D21: semantic fingerprint (contract name in the key), so registering a rendered video does not turn an
+        # identical request into a new execution; any other manifest change still does.
+        "pipeline_manifest_identity_digest": pipeline_manifest_identity_digest(output / PIPELINE_MANIFEST),
         "effective_config_sha256": artifact_hash(output / "effective_config.json"),
         "stage_9_size_bytes": (output / STAGE9).stat().st_size if (output / STAGE9).is_file() else None,
         **match_source_digest(store, match_id),

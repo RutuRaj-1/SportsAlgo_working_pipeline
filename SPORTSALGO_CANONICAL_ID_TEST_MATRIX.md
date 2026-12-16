@@ -432,6 +432,20 @@ fixture helper is used only for setup rows that a scenario does not exercise (le
 | `test_provisional_label_is_not_covered_by_a_later_unresolved_label` | a real render in which a PROVISIONAL pill overlapped by a later UNKNOWN pill keeps the identity colour (fails with the ordering disabled: distance 303 vs limit 30) | Pass |
 | Real-footage demonstration (operational check, not pytest) | evidence 354/354 exact; 8/8 reviewed events committed; 4 identities; P1 three appearances with a stable ID and number; restart ×2 identical; idempotent retry; H.264 MP4 3,103/3,103 frames, PSNR ≥ 41.65 dB vs the production render; 27/27 label samples; 0 duplicate-identity frames; 0 drawings in gaps | Pass (audit §24.8–24.14) |
 
+### D21: Render metadata isolated from identity dependency fingerprints (`tests/test_d21_render_dependency_isolation.py`, 8)
+
+| Test | Pass condition | Result |
+|---|---|---|
+| `test_rendering_does_not_invalidate_memory_reconciliation_or_video` | 2 renders + restart: same READY memory revision, same HEALTHY/CURRENT run, CONSISTENT, video not outdated, provenance recorded, snapshot UNCHANGED (A–D, K, L) | Pass |
+| `test_negative_control_raw_manifest_hash_reproduces_render_staleness` | old raw-hash fingerprint: one render → memory STALE, RECOVERY_REQUIRED, rebuild reason `SOURCE_INPUTS_CHANGED:jobs` | Pass |
+| `test_semantic_digest_contract` | formatting / render entries excluded; source, checkpoint, Stage 9 checksum, unknown fields, lookalike entries included; unparseable → `raw:` | Pass |
+| `test_genuine_inputs_still_invalidate_memory_and_generation_reuse` | source video, Re-ID checkpoint, source hash, Stage 9 checksum and bytes, evidence manifest → STALE / new generation fingerprint (E, F) | Pass |
+| `test_identity_event_outdates_rendered_video` | a link event → video outdated; a fresh render → current (G) | Pass |
+| `test_interrupted_render_leaves_identity_state_untouched` | render error → 500; manifest, memory, run, projections unchanged; no metadata or MP4 (H) | Pass |
+| `test_identity_change_during_render_cannot_produce_a_current_video` | event during render → video outdated, provenance = the rendered map (I) | Pass |
+| `test_legacy_dependency_schema_migrates_once_and_deterministically` | legacy projection STALE → one `DEPENDENCY_SCHEMA_MIGRATION` rebuild → UNCHANGED; identical copy → identical revision; candidates identical (J) | Pass |
+| Phase 7A workspace (operational, real production route) | migration, reconciliation refresh, 2 real renders + restart: memory, run and canonical unchanged, video current, renders byte-identical | Pass (audit §25.5) |
+
 ### Phase 7: Evaluation
 
 | ID | Type | Test | Pass condition |

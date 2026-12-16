@@ -12,6 +12,7 @@ Core product principle:
 from __future__ import annotations
 
 import datetime
+import hashlib
 import json
 import os
 import logging
@@ -1034,6 +1035,12 @@ def process_match(match_id: str, payload: ProcessMatchRequest):
         raise _handle_storage_error(exc)
 
 
+_RENDER_PROVENANCE_KEYS = (
+    "provenance_schema", "canonical_revision", "reconciliation_memory_revision", "reconciliation_run_health",
+    "overlay_map_sha256", "render_config", "output_sha256", "output_bytes", "dependency_schema",
+)
+
+
 def _build_annotated_video_info(
     match_id: str,
     job_id: Optional[str],
@@ -1072,6 +1079,7 @@ def _build_annotated_video_info(
 
     current_rev = None
     current_rec_run = None
+    current_source_video = None
     current_verified_trks = 0
     current_verified_plrs = 0
     try:
@@ -1080,6 +1088,7 @@ def _build_annotated_video_info(
         cur = resolve_overlay_identity_map(match_id, job_id, store=get_local_store())
         current_rev = cur.get("identity_mapping_revision")
         current_rec_run = cur.get("reconciliation_run_id")
+        current_source_video = cur.get("source_video_sha256")
         current_verified_trks = int(cur.get("verified_tracklets_count") or 0)
         current_verified_plrs = int(cur.get("verified_players_count") or 0)
     except Exception:
@@ -1105,6 +1114,14 @@ def _build_annotated_video_info(
                 outdated_reason = (
                     f"Reconciliation run updated ({overlay_meta.get('reconciliation_run_id')} -> {current_rec_run})."
                 )
+            # D21: the recorded render provenance must still describe the file and the source it was made from.
+            elif overlay_meta.get("output_bytes") is not None and int(overlay_meta["output_bytes"]) != size_bytes:
+                is_outdated = True
+                outdated_reason = "annotated_overlay.mp4 changed after it was rendered (size differs from its provenance)."
+            elif (current_source_video and overlay_meta.get("source_video_sha256")
+                  and overlay_meta["source_video_sha256"] != current_source_video):
+                is_outdated = True
+                outdated_reason = "Source video changed since the overlay was rendered."
 
     return {
         "available": exists,
@@ -1127,6 +1144,9 @@ def _build_annotated_video_info(
         "current_verified_players_count": current_verified_plrs,
         "is_outdated": is_outdated,
         "outdated_reason": outdated_reason,
+        # D21 render provenance (absent for videos rendered before D21).
+        "render_provenance": {key: overlay_meta.get(key) for key in _RENDER_PROVENANCE_KEYS if key in overlay_meta}
+        or None,
     }
 
 
@@ -1158,6 +1178,8 @@ def generate_job_annotated_video(
 ):
     from src.exp_det_track.render_overlay import render as render_annotated_overlay
     from src.identity import resolve_overlay_identity_map
+    from src.identity.dependency_fingerprints import PIPELINE_MANIFEST_DEPENDENCY_KEY
+    from src.pipeline.image_artifacts import atomic_write
     from src.pipeline.model_registry import compute_sha256
     from src.storage.local_store import _utc_now
 
@@ -1206,6 +1228,10 @@ def generate_job_annotated_video(
                 scale=req.scale,
                 identity_overlay=overlay_identity,
             )
+            # D21: the metadata describes the exact inputs used (the overlay map computed *before* rendering), so a
+            # canonical or reconciliation change committed during the render makes the video read as outdated.
+            snapshot = overlay_identity.get("memory_snapshot") or {}
+            projection = overlay_identity.get("canonical_projection") or {}
             meta_payload = {
                 "schema_version": "1.0.0",
                 "match_id": match_id,
@@ -1216,11 +1242,19 @@ def generate_job_annotated_video(
                 "verified_tracklets_count": overlay_identity.get("verified_tracklets_count", 0),
                 "verified_players_count": overlay_identity.get("verified_players_count", 0),
                 "generated_at": _utc_now(),
+                "provenance_schema": "annotated_overlay_provenance_v1",
+                "canonical_revision": snapshot.get("overlay_canonical_revision") or projection.get("projection_revision"),
+                "reconciliation_memory_revision": overlay_identity.get("reconciliation_memory_revision"),
+                "reconciliation_run_health": overlay_identity.get("reconciliation_run_health"),
+                "overlay_map_sha256": hashlib.sha256(
+                    json.dumps(overlay_identity, sort_keys=True, default=str).encode("utf-8")).hexdigest(),
+                "render_config": {"renderer": "src.exp_det_track.render_overlay", "codec": "mp4v",
+                                  "scale": req.scale, "label_draw_order": "identity_last_v1"},
+                "output_sha256": compute_sha256(overlay_path),
+                "output_bytes": int(overlay_path.stat().st_size),
+                "dependency_schema": PIPELINE_MANIFEST_DEPENDENCY_KEY,
             }
-            (out_dir / "annotated_overlay_meta.json").write_text(
-                json.dumps(meta_payload, indent=2),
-                encoding="utf-8",
-            )
+            atomic_write(out_dir / "annotated_overlay_meta.json", json.dumps(meta_payload, indent=2).encode("utf-8"))
         except Exception as exc:
             logger.exception("Failed rendering annotated overlay video for %s/%s", match_id, job_id)
             raise HTTPException(
@@ -1251,7 +1285,8 @@ def generate_job_annotated_video(
                     }
                 )
                 manifest_data["artifacts"] = arts
-                manifest_path.write_text(json.dumps(manifest_data, indent=2), encoding="utf-8")
+                # Atomic: identity code fingerprints this file (D21 semantic digest) and must never read a torn copy.
+                atomic_write(manifest_path, json.dumps(manifest_data, indent=2).encode("utf-8"))
             except Exception as exc:
                 logger.warning("Failed updating pipeline_manifest.json with annotated_overlay.mp4: %s", exc)
 

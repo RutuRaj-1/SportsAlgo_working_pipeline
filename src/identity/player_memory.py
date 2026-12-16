@@ -21,6 +21,8 @@ from src.storage.local_store import _utc_now
 
 from .evidence_access import output_directory
 from .evidence_contracts import EVIDENCE_MANIFEST
+from .dependency_fingerprints import (LEGACY_PIPELINE_MANIFEST_DEPENDENCY_KEY, PIPELINE_MANIFEST,
+                                      PIPELINE_MANIFEST_DEPENDENCY_KEY, pipeline_manifest_identity_digest)
 from .evidence_provenance import artifact_hash
 from .human_review import PLAYER_ASSIGNING_ACTIONS
 from .identity_lock import identity_write_section
@@ -65,6 +67,13 @@ def _digest(value):
 
 def _read(path):
     return json.loads(path.read_bytes())
+
+
+def _uses_legacy_dependency_schema(inputs):
+    """True when a published projection recorded a job's pipeline manifest as a raw byte hash (pre-D21)."""
+    return any(isinstance(entry, dict) and LEGACY_PIPELINE_MANIFEST_DEPENDENCY_KEY in entry
+               and PIPELINE_MANIFEST_DEPENDENCY_KEY not in entry
+               for entry in ((inputs or {}).get("jobs") or {}).values())
 
 
 def _decision_projection(events):
@@ -162,9 +171,12 @@ class PlayerIdentityMemory:
                 output = output_directory(self.store, self.match_id, job["job_id"])
                 jobs[job["job_id"]] = {
                     name: artifact_hash(confined_artifact(output, name))
-                    for name in (EVIDENCE_MANIFEST, REFERENCE_INDEX, "pipeline_manifest.json", "effective_config.json",
-                                 MEDIA_TIMESTAMPS)
+                    for name in (EVIDENCE_MANIFEST, REFERENCE_INDEX, "effective_config.json", MEDIA_TIMESTAMPS)
                 }
+                # D21: the pipeline manifest enters through its versioned semantic fingerprint, so registering a
+                # rendered video (operational output) does not invalidate memory; every other change still does.
+                jobs[job["job_id"]][PIPELINE_MANIFEST_DEPENDENCY_KEY] = pipeline_manifest_identity_digest(
+                    confined_artifact(output, PIPELINE_MANIFEST))
         video = self.store.get_match_video_abs_path(self.match_id)
         audit = self.store.safe_resolve(self.relative.parent / "reviews" / "audit_history.jsonl")
         revision = {
@@ -348,6 +360,8 @@ class PlayerIdentityMemory:
             # Outside the revision digest (operational / provenance). event_log_bytes is only trusted together
             # with the checksummed inputs["review"], which must equal sha256 of that log prefix.
             "event_log_bytes": log_bytes,
+            # D21 provenance (the contract name is also part of the inputs key, which is inside the revision).
+            "dependency_schema": {PIPELINE_MANIFEST: PIPELINE_MANIFEST_DEPENDENCY_KEY},
         }
         manifest["decision_state_revision"] = decision_state_revision(manifest)
         refresh["new_decision_state_revision"] = manifest["decision_state_revision"]
@@ -406,6 +420,11 @@ class PlayerIdentityMemory:
         effective_policy = self._effective_policy(previous, ctx["jid"], policy)
         if effective_policy.model_dump() != previous["policy"]:
             return self._rebuild(job_id, policy, reason="POLICY_CHANGED", start=start)
+        if _uses_legacy_dependency_schema(previous["inputs"]):
+            # D21: a pre-D21 projection recorded the raw pipeline-manifest hash. It is never reinterpreted as the
+            # semantic fingerprint; it is rebuilt once, explicitly, and later renders no longer invalidate it.
+            return self._rebuild(job_id, policy, reason="DEPENDENCY_SCHEMA_MIGRATION:" + PIPELINE_MANIFEST_DEPENDENCY_KEY,
+                                 start=start)
         changed = sorted(key for key in inputs if previous["inputs"].get(key) != inputs[key])
         if [key for key in changed if key != "review"]:
             return self._rebuild(job_id, policy, reason="SOURCE_INPUTS_CHANGED:" + ",".join(changed), start=start)

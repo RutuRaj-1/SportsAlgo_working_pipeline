@@ -2116,3 +2116,148 @@ exit 0). After all workspace activity these were re-checked and are unchanged:
 - the size/mtime of all 14,596 files of the three real matches (no new files).
 
 The real store still has no audit log.
+
+## 25. D21 (2026-12-16): render metadata isolated from identity dependency fingerprints — FIXED
+
+### 25.1 Root cause (traced)
+
+- **(A) What a render changes.** `POST /annotated-video` removes any `annotated_video` / `render_overlay` artifact
+  entry from `outputs/<job>/pipeline_manifest.json`, appends a new one (the MP4's `sha256` and `size_bytes`) and
+  rewrites the file. No other field changes. CV jobs that render during the pipeline register the same entry
+  through `evaluator.extra_artifact_rel_paths`.
+- **(B) Which of that is identity-relevant.** None of it. The registered MP4 is an output. Identity code consumes the
+  manifest's source provenance: source video, detector and Re-ID checkpoint, the Stage 1–9 and 2b checksums
+  (`evidence_provenance` cross-checks Stage 9 and 2b against their entries), lineage, configuration and the context
+  manifest.
+- **(C) Why the memory revision changed.** `PlayerIdentityMemory._state()` put the raw SHA-256 of the whole file into
+  `inputs["jobs"][job]`. `inputs` is part of `memory_revision`, and `_load_verified` and `_refresh` compare it, so any
+  render produced STALE and then a full rebuild with reason `SOURCE_INPUTS_CHANGED:jobs`.
+- **(D) Why reconciliation and the video followed.**
+  1. A stale memory makes the run `DEGRADED_MEMORY_NOT_READY`.
+  2. Recovery creates a new memory revision, so the run becomes `STALE_MEMORY_REVISION`.
+  3. A new run gets a new run ID, and `identity_mapping_revision` hashes that run ID.
+  4. The video is therefore flagged outdated, and re-rendering rewrites the manifest again.
+- **(E) Other operational writes with the same effect.**
+  - `generation_jobs.submission_fingerprint` hashed the raw manifest, so after any render an identical evidence
+    request became a new execution instead of reusing the completed job.
+  - No other writer modifies the manifest after the CV job (`evaluator` writes it once; the API only reads it).
+  - The route also rewrote the file non-atomically; that is fixed in this task.
+
+### 25.2 Semantic dependency contract `pipeline_manifest_identity_v1` (`src/identity/dependency_fingerprints.py`)
+
+- **Digest.** SHA-256 of the whole parsed manifest in canonical JSON (sorted keys, compact separators), with every
+  top-level field and every artifact entry included.
+- **The only exclusion.** Artifact entries whose `(artifact_type, stage)` is `("annotated_video", "render_overlay")`,
+  i.e. exactly what the render writers add.
+- **Conservative by default.** Unknown fields and unknown entries stay in the digest. A manifest whose shape is not
+  understood (not an object with an `artifacts` list, or invalid JSON) is fingerprinted by its raw bytes (`raw:`
+  prefix). A missing manifest is `None`.
+- **Versioned key.** The contract name is part of the key: `inputs["jobs"][job]["pipeline_manifest.json#pipeline_manifest_identity_v1"]`.
+  A pre-D21 raw hash (key `pipeline_manifest.json`) is therefore never read as a semantic fingerprint.
+- **Generation fingerprint.** It uses `pipeline_manifest_identity_digest` under a new provenance key, so an identical
+  request after a render reuses the completed job.
+- **Unchanged.** Every other input: video, review log, roster, references, the evidence manifest, the reference index,
+  `effective_config.json`, media timestamps and all gallery dependency files. Reconciliation algorithm 2.4.0 and every
+  score and ranking are unchanged.
+
+### 25.3 Migration and render provenance
+
+- **Migration.** When `_refresh` finds the legacy key in a published projection, it rebuilds once with the explicit
+  reason `DEPENDENCY_SCHEMA_MIGRATION:pipeline_manifest.json#pipeline_manifest_identity_v1`. Until then
+  `_load_verified` reports the old projection as STALE, never READY. The rebuild is deterministic: an identical copy
+  migrates to the identical revision.
+  - Startup recovery does not migrate on its own (it repairs only memory that lags the audit). Use
+    `POST /identity/recovery rebuild_projections` or any memory refresh.
+  - The memory manifest records `dependency_schema` as provenance.
+  - Existing reconciliation runs stay readable, and old runs read as stale until a refresh.
+- **Render provenance.** `annotated_overlay_meta.json` adds `provenance_schema=annotated_overlay_provenance_v1`,
+  `canonical_revision`, `reconciliation_memory_revision`, `reconciliation_run_health`, `overlay_map_sha256` (of the
+  map actually rendered), `render_config`, `output_sha256`, `output_bytes` and `dependency_schema`. The metadata and the
+  manifest are written atomically.
+- **Freshness.** The check also flags a size mismatch with the recorded output and a changed source-video hash. The job
+  manifest API returns this as the additive `render_provenance`. The overlay map adds `reconciliation_memory_revision`
+  and `reconciliation_run_health`.
+- **Historical videos.** A video rendered before D21 keeps its old mapping revision. Once the memory is migrated and
+  reconciliation refreshed, it reads as outdated until a fresh render; it is never marked current by rewriting fields.
+
+### 25.4 Tests (`tests/test_d21_render_dependency_isolation.py`, 8)
+
+All 8 pass:
+- two consecutive renders and a restart: identical READY memory revision, the same HEALTHY/CURRENT run, CONSISTENT
+  projections, the video not outdated, provenance recorded, and the Phase 7A snapshot `UNCHANGED` (A–D, K, L);
+- a negative control: with the raw-hash fingerprint, one render makes memory STALE and projections RECOVERY_REQUIRED,
+  reproducing the defect;
+- the digest contract: formatting-only and render-entry changes are equal; source, checkpoint, Stage 9 checksum,
+  unknown fields and lookalike entries differ; unparseable input gives `raw:` (F);
+- genuine inputs still invalidate memory and the generation fingerprint: source video bytes, `reid_sha256`, the
+  source-video hash, the Stage 9 checksum in the manifest, Stage 9 bytes and the evidence manifest (E, F);
+- an identity event outdates the rendered video, and re-rendering restores it (G);
+- an interrupted render returns 500 and leaves no metadata, no MP4, an unchanged manifest, the same memory and run, and
+  CONSISTENT projections (H);
+- an identity event committed during a render leaves the video outdated, with provenance equal to what was rendered (I);
+- a legacy projection is STALE, migrates once with the explicit reason, and then reports `UNCHANGED`. An identical copy
+  migrates to the identical revision, the migration does not recur after a render, and candidates are semantically
+  identical (J).
+
+The renderer is replaced by a tiny real MP4 writer in these tests; the real render path was exercised in §25.5.
+
+### 25.5 Operational validation (Phase 7A workspace, real production route)
+
+- **Preserved first.** The Phase 7A production MP4, its metadata, `pipeline_manifest.json`, the memory directory,
+  `identity_summary.json` and `demo_manifest.json` were copied to `reports/d21_pre_migration/`. The H.264 demo is
+  untouched.
+
+| Step | Projection | Memory | Run | Video |
+|---|---|---|---|---|
+| Before migration (D21 code) | RECOVERY_REQUIRED | STALE `4f499764…` (legacy key) | `recon_5a0b0c5b…` DEGRADED_MEMORY_NOT_READY | outdated (Phase 7A video) |
+| Recovery `rebuild_projections` (4.8 s) | CONSISTENT | READY `9a67264e…`, `DEPENDENCY_SCHEMA_MIGRATION`, canonical UNCHANGED | — | — |
+| Reconciliation refresh (15 s job) | CONSISTENT | READY `9a67264e…` | `recon_344bd96e…` HEALTHY/CURRENT, 507 candidates | outdated (run changed) |
+| Real render 1 (330.9 s; manifest raw hash `c5aa…`→`19b9…`) | CONSISTENT | READY `9a67264e…` (unchanged) | `recon_344bd96e…` (unchanged) | **current** |
+| Backend restart | CONSISTENT | READY `9a67264e…` | unchanged | current |
+| Real render 2 (284.1 s) | CONSISTENT | READY `9a67264e…` | unchanged | current |
+
+- **Semantic equivalence.**
+  - The migrated memory manifest differs from the old one only in the renamed key and its value, the timestamps and
+    the rebuild timing. The gallery blob, gallery dependencies, policy, collections and decision-state revision are
+    identical.
+  - The 507 candidates of the new run equal the previous run's in order, scores and ranks (only `candidate_id`,
+    `reconciliation_run_id` and `created_at`, which derive from the run, differ).
+  - Both real renders are byte-identical to the Phase 7A production render (`2bbf6fbc…`), so the H.264 demo
+    (transcoded from it) is unchanged and current.
+- **Unchanged throughout.** P1–P4 IDs, numbers and members, the 8 audit records (sha `902d16e7…`), the 3 cannot-links,
+  canonical revision `7d42ede4…` and the Stage 9 track IDs. Render 2 rewrote the manifest to identical bytes (same
+  entry), so render 1 is the step that demonstrates a changed manifest without invalidation.
+
+- **Regression.** `python -m pytest tests -q -p no:cacheprovider --ignore=tests/validation` → **576 passed** (568 + 8 new),
+  0 failed, run twice (827 s and 860 s).
+  - The first run printed 22 ffmpeg `moov atom not found` stderr lines after the final summary: a fake fixture video
+    opened by code still running at interpreter exit. The rerun printed none; so did the D21 file alone and the 13
+    app-level test files (89 passed). Treated as intermittent exit-time noise, not a failure.
+  - The frontend was not re-run (no frontend change).
+- **Original data.** The 2,077 Night Trial 4 files and 159 protected files (including the Swin6 checkpoint) are
+  SHA-256 identical. The 14,596 files of the three real matches have unchanged size and mtime, with no new files. There
+  is no audit log in the real store.
+
+### 25.6 Open review issue RI1 (unchanged decision)
+
+trk_0786 (P3, R7) may begin on P1's player (§24.14). A sequentially decoded context clip (frames 2577–2757), four stills
+and `issue.json` are in the workspace under `review_issues/RI1_trk_0786_start/`. The status is OPEN and not confirmed
+contamination. No decision was revoked and no segmentation was attempted.
+
+### 25.7 Entry points for automatic grouping proposals (next task, shadow mode)
+
+- **Input.** The persisted candidate graph of the current HEALTHY run (`ShadowReconciliationService`,
+  `candidates.jsonl` with genuine gaps and similarity) plus `canonical_store` (current memberships, active cannot-links,
+  genuine-frame co-presence).
+- **Graph.** `src/exp_det_track/identity_reconciliation.py`:
+  - `TrackletReconciliationGraph` (nodes, candidate edges, cannot-link constraints);
+  - `ComponentConflictValidator.validate_merge` (already used by `canonical_store`);
+  - `BipartiteAssignmentSolver.solve_assignment` (one-to-one assignment per time boundary).
+
+  These are re-exported by `postprocess/identity_reconciliation.py`.
+- **Cues** (research, not production yet): `candidate_generator.CandidateGenerator`, `build_tracklet_summary` and
+  `estimate_tracklet_velocity` (motion); `multi_cue_fusion.MultiCueFeatureExtractor` and `compute_bbox_iou` (spatial).
+- **Output contract.** A new background job (CPU lane, like `reconciliation_jobs`) writes versioned proposal artifacts
+  under `matches/<m>/identity_proposals/` and never appends to the audit log. A proposal becomes authoritative only
+  through a human `link_tracklets` event via `POST /identity/events`. The proposals are evaluated on a blind, frozen
+  ground-truth set (Phase 7), not on the Phase 7A decisions.

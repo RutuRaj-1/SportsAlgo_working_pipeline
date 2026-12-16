@@ -498,9 +498,9 @@ roster; a confirm action on a cannot-link pair stays disabled.
 
 ---
 
-## Next task (Phase 7A COMPLETED; next: automated identity grouping proposals with independent evaluation)
+## Next task (D21 FIXED; next: automated identity grouping proposals in shadow mode with independent evaluation)
 
-**Phase 6 — DONE (§23).** **Phase 7A — DONE (§24).**
+**Phase 6 — DONE (§23).** **Phase 7A — DONE (§24).** **D21 — FIXED (§25).**
 
 - **Phase 7A result.**
   - Reviewer Ruturaj's 8 decisions were committed through `POST /identity/events` in the isolated workspace.
@@ -508,12 +508,17 @@ roster; a confirm action on a cannot-link pair stays disabled.
   - Restart persistence and idempotent retry were verified.
   - The full video was rendered through the production route, encoded to H.264 and verified frame by frame (3,103
     frames), and the labels were inspected on rendered frames.
-- **Open defect from 7A (§24.13).** `POST /annotated-video` rewrites `pipeline_manifest.json`, which is a dependency of
-  identity memory and evidence generation, so every render makes memory STALE and the video then looks outdated. Fix
-  before operators render routinely: keep render bookkeeping out of identity fingerprints, with a planned one-time
-  memory invalidation.
-- **Recommended next task.** Automated identity grouping *proposals* (never auto-confirmed), with independent
-  evaluation on a blind, frozen ground-truth dataset (Phase 7). The 7A decisions are candidate-assisted review, not
+- **D21 (fixed, §25).** Render bookkeeping is excluded from identity fingerprints (`pipeline_manifest_identity_v1`).
+  Each existing memory migrates once (`DEPENDENCY_SCHEMA_MIGRATION`), after which renders leave memory,
+  reconciliation and video freshness current.
+- **Recommended next task.** A shadow-mode automatic grouping *proposal* service (never auto-confirmed, never
+  writing audit events). Entry points are listed in §25.7:
+  - a CPU background job reading the current HEALTHY run's candidate graph and `canonical_store` constraints;
+  - `TrackletReconciliationGraph`, `ComponentConflictValidator` and `BipartiteAssignmentSolver`;
+  - versioned artifacts under `matches/<m>/identity_proposals/`;
+  - acceptance only through human `link_tracklets` events.
+
+  Evaluate on a blind, frozen ground-truth dataset (Phase 7). The 7A decisions are candidate-assisted review, not
   ground truth, and must not be used as an evaluation set.
 - **Later.** The canonical revision retention policy (§23.11), multi-cue ranking (Phase 4B, needs ground truth) and
   Phase 10.
