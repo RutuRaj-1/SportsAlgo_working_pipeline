@@ -2261,3 +2261,178 @@ contamination. No decision was revoked and no segmentation was attempted.
   under `matches/<m>/identity_proposals/` and never appends to the audit log. A proposal becomes authoritative only
   through a human `link_tracklets` event via `POST /identity/events`. The proposals are evaluated on a blind, frozen
   ground-truth set (Phase 7), not on the Phase 7A decisions.
+
+## 26. Phase 7B (2026-12-16): shadow-mode automatic identity group proposals
+
+### 26.1 Architecture
+
+- **A separate layer.** Grouping proposals sit between candidates and canonical identities:
+  source tracklet → reconciliation candidate → **group proposal** → canonical identity → roster player.
+  - A proposal has its own ID (`pg_` + digest of mode and members), a run label (`G001`…) and a run ID
+    (`gpr_` + digest of the run's semantic dependencies).
+  - It never uses the canonical allocation ledger or display numbers.
+  - It never writes the audit log, `decisions.json`, canonical projections, memory or galleries.
+  - It becomes authoritative only through a human `link_tracklets` event (`POST /identity/events`); there is no
+    acceptance endpoint.
+- **Code.**
+  - `src/identity/grouping.py`: the pure engine `propose_groups` and `GroupingProposalService` (persistence,
+    freshness, read-only views).
+  - `src/identity/grouping_jobs.py`: the `ipg_` background job type, using the same job store, worker, ownership lock
+    and recovery as `igj_`/`irj_`, on the CPU lane.
+  - `src/identity/grouping_evaluation.py`: the evaluation contract.
+  - Changes in existing code: three lines each in `generation_jobs.py` and `generation_worker.py` to register the job
+    type, plus 5 API routes.
+- **Reused.**
+  - `BipartiteAssignmentSolver`: Hungarian assignment with dummy nodes, so no node is forced to link.
+  - `ComponentConflictValidator`: transitive cannot-links.
+  - `canonical_store.load_job_observations`: Stage 9 genuine frames, full extents and the media clock.
+  - `CanonicalIdentityStore.current()`: assisted seeds and active cannot-links.
+  - `ShadowReconciliationService._load_run_bundle`: checksum-verified candidates.
+  - The existing ground-truth service, for evaluation.
+- **Not reused.** `TrackletReconciliationGraph` uses integer IDs and its own speed and cannot-link review policy; job-
+  scoped `TrackletRef` nodes are handled directly. `candidate_generator` and `multi_cue_fusion` (motion and spatial
+  cues) are left for the multi-cue phase.
+
+### 26.2 Algorithm `constrained_chain_assignment` 1.0.0 (parameters `UNCALIBRATED_HEURISTIC`)
+
+1. **Units.** Every Stage 9 tracklet is a node, including evidence-ineligible ones, which are counted for coverage.
+   In ASSISTED mode each authoritative identity is one fixed unit.
+2. **Edges.**
+   - Candidates are normalised from (later query, earlier target) to chronological earlier → later, and duplicate
+     representations collapse into one relationship.
+   - Recorded per edge: similarity, rank, genuine and full-extent gaps, evidence availability, feature space,
+     visibility status, unmasked fallback, reconciliation ambiguity flag, sample and prototype counts, and human
+     constraint.
+   - Explicit filters: ineligible evidence (similarity stays null and is never invented), cross-job, not
+     chronologically separable (genuine co-presence), insertion into an authoritative identity's interior,
+     AMBIGUOUS authoritative identity, human cannot-link, minimum valid samples.
+   - Edges below `min_similarity` are recorded but not assignable.
+3. **Assignment.** One predecessor and one successor per unit, maximising total similarity, with unmatched nodes
+   allowed.
+4. **Abstention.** `ABSTAINED_LOW_MARGIN` when any filter-passing competitor of either endpoint is within `min_margin`;
+   this includes negative margins, where the global assignment chose against a stronger rival. The conservative
+   profile also abstains on the reconciliation's own ambiguity flag.
+5. **Global validation, before each merge, over the whole component.** Checked: transitive cannot-link, genuine
+   co-presence of any two members, two authoritative identities, conflicting roster bindings. Edges are taken in a
+   fixed order (similarity descending, then ID); a failure is `REJECTED_COMPONENT_CONFLICT`, and human decisions are
+   never discarded to make room.
+6. **Output.**
+   - Groups of two or more members, with members in chronological order and a role for each (`MACHINE_PROPOSED` or
+     `AUTHORITATIVE_MEMBER`), genuine gaps, supporting, competing and human-established relationships, review issues,
+     reliability dependencies (unmasked appearance, visibility unavailable, no contextual cues), and status
+     `PROPOSED` or `REVIEW_REQUIRED`. The latter applies on small margin, reconciliation ambiguity, limited
+     observations or a review issue.
+   - Every relationship's decision is recorded, and every unresolved tracklet with its reason.
+   - A run whose dependencies changed reads `STALE`, and its groups read `effective_status=STALE`.
+- **Profiles,** chosen a priori and not tuned on any reviewed decision:
+  - CONSERVATIVE: `min_similarity` 0.80, `min_margin` 0.04 (the reconciliation's own ambiguity margin), abstains on
+    the ambiguity flag.
+  - EXPLORATORY: 0.70, 0.02, ambiguity flagged instead of abstaining.
+  - Neither is calibrated, and neither forces a number of identities.
+
+### 26.3 Modes, persistence, jobs and API
+
+- **Modes.**
+  - **UNASSISTED** reads only Stage 9, the evidence-derived candidates and the media clock. It needs a review-free
+    run: decision-state revision `8e3cbc3e…` (the empty decision projection), and no candidate reviewed or blocked by
+    a cannot-link. This is checked at submission and again in the worker. It never reads the audit log, canonical
+    store or review issues (test K).
+  - **ASSISTED** needs the job's current HEALTHY run. Canonical identities are fixed seeds and active cannot-links are
+    hard constraints. It reads operator review issues from `matches/<m>/identity_review_issues.json` and records the
+    respected identities in `authoritative_context`.
+- **Persistence.** Runs live in `matches/<m>/identity_proposals/runs/gpr_…/` (`proposals.json` and `manifest.json`).
+  - The content checksum excludes timings; the run ID is the digest of its semantic dependencies.
+  - Dependencies: algorithm, configuration fingerprint, mode, job, reconciliation run and manifest hash, Stage 9, the
+    evidence manifest, media timestamps and the source video. ASSISTED adds the canonical revision, event-log hash,
+    roster hash, review-issues hash and the current run and its health.
+  - Inputs are revalidated after computing and again under the publication lock, so there is no stale publication.
+  - Runs are idempotent and earlier runs are kept.
+- **Jobs.** `ipg_`, CPU lane. Duplicates are deduplicated; an identical completed job is reused while its run is
+  CURRENT; a failed job resumes on resubmission; startup recovery is unchanged.
+- **API.**
+  - `POST /api/matches/{m}/jobs/{j}/identity/grouping-proposals` (`mode`, `profile`, `configuration`,
+    `reconciliation_run_id`, `sync` for development only).
+  - Job polling uses the existing `GET /identity/jobs/{id}`.
+  - Read-only GETs: `/jobs/{j}/identity/grouping-proposals/runs`,
+    `/identity/grouping-proposals/runs/{run}`, `/runs/{run}/groups` and `/runs/{run}/groups/{group}`.
+
+### 26.4 Unassisted results on scratch copies (D21-migrated memory, fresh review-free RETROSPECTIVE runs)
+
+The candidate counts match the baselines (2,371 / 644 / 507) and reconciliation is 2.4.0. Every run is deterministic
+(the recomputation is identical) and CURRENT.
+
+| Match | Profile | Tracklets / eligible | Selected edges | Groups (sizes) | Associated | Unresolved (abstained / ineligible / other) | Abstained rels | Conflicts rejected | Invalid co-present / cannot-link | Time | Storage |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| Reference Night | CONSERVATIVE | 513 / 489 | 9 | 9 (9×2) | 18 | 495 (440 / 24 / 31) | 382 | 0 | 0 / 0 | 3.9 s | 2.34 MB |
+| Reference Night | EXPLORATORY | 513 / 489 | 29 | 23 (19×2, 3×3, 1×5) | 52 | 461 (427 / 24 / 10) | 394 | 0 | 0 / 0 | 2.9 s | 2.46 MB |
+| Daytime | CONSERVATIVE | 444 / 151 | 8 | 7 (6×2, 1×3) | 15 | 429 (115 / 293 / 21) | 83 | 0 | 0 / 0 | 1.4 s | 0.68 MB |
+| Daytime | EXPLORATORY | 444 / 151 | 16 | 14 (12×2, 2×3) | 30 | 414 (118 / 293 / 3) | 90 | 0 | 0 / 0 | 1.1 s | 0.74 MB |
+| Night Trial 4 | CONSERVATIVE | 204 / 120 | 7 | 5 (3×2, 2×3) | 12 | 192 (92 / 84 / 16) | 64 | 0 | 0 / 0 | 1.0 s | 0.52 MB |
+| Night Trial 4 | EXPLORATORY | 204 / 120 | 12 | 9 (6×2, 3×3) | 21 | 183 (98 / 84 / 1) | 80 | 0 | 0 / 0 | 0.6 s | 0.57 MB |
+
+- **Selected genuine gaps (medians).** Night 2.3 s (conservative) and 5.2 s (exploratory); Daytime 13.0 s and 15.2 s;
+  Night Trial 4 1.1 s and 2.3 s. The maximum is ≤ 29.9 s, inside the 30 s retrieval window, so no long-gap discovery
+  is claimed.
+- **Conflict rejections.** None occurred: chain assignment over candidates that reconciliation had already filtered for
+  overlap leaves no conflicting component. The validator is still exercised by the controlled tests and their negative
+  controls.
+- **Coverage.** Most tracklets stay unresolved by abstention; this is intended conservative behaviour, not a failure
+  measure. Fewer groups is not an accuracy improvement.
+- **Pre-step cost.** The D21 migration took 26 / 10 / 7 s and the reconciliation refresh 23 / 12 / 7 s.
+
+### 26.5 Assisted demonstration (Phase 7A workspace, real API and background worker subprocesses)
+
+| Run | Result |
+|---|---|
+| ASSISTED CONSERVATIVE `gpr_1348c678…` | 4 machine groups (10 tracklets); P1–P4 not extended; 0 violations; job wall 11.3 s |
+| ASSISTED EXPLORATORY `gpr_a1c3eb3b…` | 9 groups; G003 = `EXTENDS_AUTHORITATIVE_IDENTITY` P1 + machine-proposed trk_0004 (REVIEW_REQUIRED, small margin); P1 unchanged |
+| UNASSISTED on the current (reviewed) run | refused: `UNASSISTED_REQUIRES_REVIEW_FREE_RUN` (now at submission time) |
+| UNASSISTED on the original review-free run `recon_481f6a29…` | the same groups as the scratch Night Trial 4 runs (5 / 9) |
+| Duplicate submission | 200 `REUSED_COMPLETED` |
+
+- **Identity state before and after, unchanged.** 8 audit records (`902d16e7…`), canonical `7d42ede4…`, memory
+  `9a67264e…`, run `recon_344bd96e…` HEALTHY/CURRENT, P1–P4 members and supporting events, 3 cannot-links, and the
+  video not outdated.
+- **RI1.** Recorded as an OPEN, unconfirmed operator review issue. Assisted runs carry it in `authoritative_context`
+  for P3/trk_0786.
+
+### 26.6 Exploratory diagnostic vs the eight Phase 7A decisions (not accuracy; candidate-assisted, not a holdout)
+
+- **Unassisted CONSERVATIVE.** Recovered 1 of 5 SAME_PERSON pairs (R1, similarity 0.913, margin 0.108) and missed 4:
+  - R2 below 0.80 (0.799);
+  - R5 and R8 abstained (a stronger rival existed);
+  - R7 not selected by the assignment.
+
+  0 of 3 DIFFERENT_PERSON pairs were contradicted.
+- **Unassisted EXPLORATORY.** Recovered 1 of 5 (R2, as the chain trk_0004 → trk_0178 → trk_0438) and missed R1, R5,
+  R7 and R8; 0 of 3 contradicted.
+- These eight relationships were not used to choose any parameter.
+
+### 26.7 Review pack and evaluation readiness
+
+- **Review pack.** `%USERPROFILE%\SportsAlgo_demos\phase7a_night_trial4\proposal_review_pack\index.html` (1.5 MB,
+  outside Git). It covers the unassisted conservative and exploratory runs and the assisted exploratory run, with
+  contact sheets of 159 SHA-verified evidence crops, gaps, supporting and competing relationships, flags and the
+  diagnostic table. It makes no decisions.
+- **Evaluation contract.** `grouping_evaluation.pairwise_grouping_metrics` and `evaluate_proposal_run`:
+  - Reported: pairwise precision, recall and F1 with numerators and denominators, false-merge and false-split pairs,
+    group purity, association and unresolved coverage, and true pairs by gap bucket.
+  - Abstention counts as a split; only `IDENTIFIED` ground-truth labels are evaluable, and the rest are reported as
+    excluded.
+  - There is no FROZEN dataset for any match, so the result is `NOT_MEASURED`.
+  - A blind annotation pack was not built; the existing blind annotation service (queue and blind tracklet detail)
+    is the route.
+- **Limitations.**
+  - Appearance only: Swin6 unmasked fallback with `ALL_ZERO_UNAVAILABLE` visibility, no motion, team or jersey cues.
+  - Abstention dominates coverage.
+  - Insertion into an authoritative identity's interior gap is not supported in assisted mode.
+  - Single-job scope.
+  - RI1 is open.
+
+### 26.8 Regression results and data protection
+
+- **Tests.** `python -m pytest tests -q -p no:cacheprovider --ignore=tests/validation` → **594 passed** (576 + 18 new),
+  0 failed, 773 s. `git diff --check` clean. The frontend was not re-run (no frontend change).
+- **Original data.** After all experiments, the 14,596 files of the three real matches and the 159 protected files
+  (including the Swin6 checkpoint) are SHA-256 identical, with no new files. The real store has no audit log and no
+  `identity_proposals/`.

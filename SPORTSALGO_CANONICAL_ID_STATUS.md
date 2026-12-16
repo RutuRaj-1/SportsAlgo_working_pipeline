@@ -1,6 +1,6 @@
 # SportsAlgo Canonical Player Identity Backend: Status
 
-Last updated: 2026-12-16 (D21 FIXED: rendering no longer invalidates identity memory; Phase 7A COMPLETED). Branch `semiautomated-workflow`; Phase 0 baseline `07cb9ed`.
+Last updated: 2026-12-16 (Phase 7B COMPLETED: shadow-mode automatic identity group proposals; D21 fixed; Phase 7A completed). Branch `semiautomated-workflow`; Phase 0 baseline `07cb9ed`.
 Update this file whenever a plan task lands: task ID, commit, tests run, and result.
 
 ## Current phase
@@ -12,6 +12,23 @@ complete** (`57e81cb`); **Phase 3C complete** (`c5f5d5f`); **Phase 3D complete**
 **Phase 5 (canonical identity store) complete.** **Phase 6 (identity event APIs, event-first transactions, D4/D5/D8)
 complete.** **Phase 7A (first real persistent-ID video demonstration): COMPLETED** (preparation `9041adc`; completion audit
 §24.8–24.15).
+
+**Phase 7B (shadow-mode automatic identity group proposals): COMPLETED** (audit §26).
+- **Engine and jobs.** The `constrained_chain_assignment` 1.0.0 engine (`src/identity/grouping.py`; parameters
+  UNCALIBRATED_HEURISTIC) runs as `ipg_` background jobs on the CPU lane and is served by 5 API routes. Proposals live
+  in `identity_proposals/` and never write review history, canonical identities, memory or galleries.
+- **Modes.** UNASSISTED needs a review-free reconciliation run. ASSISTED keeps canonical identities fixed and carries
+  review issues.
+- **Results.** Unassisted CONSERVATIVE on scratch copies:
+  - Reference Night: 9 groups (18 of 513 tracklets);
+  - Daytime: 7 groups (15 of 444);
+  - Night Trial 4: 5 groups (12 of 204).
+
+  All runs had 0 co-presence and 0 cannot-link violations and were deterministic. Most tracklets stay unresolved
+  through abstention.
+- **Workspace.** The assisted demonstration left all identity state unchanged; the review pack is in
+  `proposal_review_pack/`.
+- **Accuracy.** NOT_MEASURED: there is no FROZEN ground truth.
 
 **D21 (render-induced identity memory invalidation): FIXED** (audit §25).
 - **Cause.** Identity memory and the evidence-generation fingerprint hashed `pipeline_manifest.json` raw. The
@@ -185,6 +202,7 @@ D2, D3, D6, D10 and the newly found D13. No canonical store, no new write paths 
 - `REAL_MATCH_REID_ACCURACY = NOT_MEASURED`.
 - Visibility masks: 1,450 of 1,450 evidence samples are `ALL_ZERO_UNAVAILABLE` (unmasked fallback, flagged).
 - Tests at Phase 0 baseline: Python 315 passed; frontend 15 passed; `tsc -b` exit 0.
+- Tests after Phase 7B: Python 594 passed (576 + 18 new), 0 failed, 773 s; `git diff --check` clean. Frontend not re-run (no frontend change).
 - Tests after D21: Python 576 passed (568 + 8 new), 0 failed, run twice (827 s and 860 s). The first run printed 22 ffmpeg `moov atom not found` lines on stderr after the final summary (a fixture fake video opened at interpreter exit); the rerun printed none, and the D21 file alone and the 13 app-level files (89 passed) printed none. `git diff --check` clean. Frontend not re-run (no frontend change).
 - Tests after Phase 7A completion (renderer draw order): Python 568 passed (566 + 2 new), 0 failed, 759 s; `git diff --check` clean. Frontend not re-run (no frontend change since 26 passed / `tsc -b` exit 0 at `9041adc`).
 - Tests after Phase 7A (overlay snapshot): Python 566 passed (563 + 3 new), 0 failed; frontend 26 passed; `tsc -b` exit 0; `git diff --check` clean.
@@ -263,6 +281,7 @@ Disconnected research implementations to reuse: `exp_det_track/candidate_generat
 | 6 | Review events and APIs | Done | 28 API + 8 process-level crash tests + 4 frontend; audit §23 |
 | 7A | Real-footage persistent-ID demonstration | Done (prep `9041adc`; completion: see git log) | overlay snapshot (3) + draw order (2) tests; 8 events committed; 4 identities; verified H.264 MP4; audit §24 |
 | D21 | Render metadata isolated from identity dependency fingerprints | Done (see git log) | 8 tests (incl. negative control); real-route workspace validation; audit §25 |
+| 7B | Shadow-mode automatic group proposals | Done (see git log) | 18 tests (incl. validator + assignment negative controls); 3-match experiments; assisted demo; audit §26 |
 | 7 | GT and evaluation integration | Not started (annotation can start now) | — |
 | 8 | End-to-end validation | Not started | — |
 | 9 | Frontend integration | Not started | — |
@@ -273,5 +292,8 @@ Disconnected research implementations to reuse: `exp_det_track/candidate_generat
 1. **Review issue RI1 (optional):** look at the start of trk_0786 (P3, R7). At f2637 its box lies on P1's player
    (audit §24.14, §25.6; clip in `review_issues/RI1_trk_0786_start/`). Decide whether a split or revoke is needed;
    nothing was changed automatically.
-2. Ground-truth annotation of `match_5e40ba80/job_e9f2f4b9` (Phase 7.2).
-3. Decide whether to remove the dead `src/identity.py` (D11).
+2. Ground-truth annotation of `match_5e40ba80/job_e9f2f4b9` (Phase 7.2) and of Night Trial 4: blind and FROZEN, so
+   that grouping proposals can be evaluated (`grouping_evaluation.evaluate_proposal_run`).
+3. Optional: inspect `proposal_review_pack/index.html` in the Phase 7A workspace (machine proposals; accept only via
+   identity events).
+4. Decide whether to remove the dead `src/identity.py` (D11).

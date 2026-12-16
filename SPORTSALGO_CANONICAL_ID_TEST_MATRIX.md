@@ -446,6 +446,28 @@ fixture helper is used only for setup rows that a scenario does not exercise (le
 | `test_legacy_dependency_schema_migrates_once_and_deterministically` | legacy projection STALE → one `DEPENDENCY_SCHEMA_MIGRATION` rebuild → UNCHANGED; identical copy → identical revision; candidates identical (J) | Pass |
 | Phase 7A workspace (operational, real production route) | migration, reconciliation refresh, 2 real renders + restart: memory, run and canonical unchanged, video current, renders byte-identical | Pass (audit §25.5) |
 
+### Phase 7B: Automatic group proposals (`tests/test_identity_grouping.py`, 18)
+
+| Test | Pass condition | Result |
+|---|---|---|
+| `test_a_three_separated_appearances_form_one_group` | A→B→C forms one group with gaps 10.0 / 13.333 s (A) | Pass |
+| `test_b_transitive_cannot_link_prevents_invalid_group` + `..._negative_control_without_component_validation` | A–C cannot-link rejects B–C (`TRANSITIVE_CANNOT_LINK`); with the validator disabled the A–B–C group violates it (B) | Pass |
+| `test_c_simultaneous_genuine_observations_prevent_grouping` | genuinely co-present → not grouped; synthetic-only overlap allowed (C) | Pass |
+| `test_d_competing_successors_resolved_deterministically` + `..._negative_control_without_one_to_one_assignment` | the stronger successor wins, ties are deterministic under shuffling; without one-to-one assignment a node gets two successors (D) | Pass |
+| `test_e_unmatched_tracklet_remains_unresolved` | `NO_CANDIDATE_RELATIONSHIP` (E) | Pass |
+| `test_f_low_margin_or_flagged_relationship_abstains` | margin < 0.04 → `ABSTAINED_LOW_MARGIN`; flagged → conservative abstains, exploratory REVIEW_REQUIRED (F) | Pass |
+| `test_g_ineligible_tracklets_get_no_fabricated_scores` | similarity null, `INELIGIBLE_EVIDENCE`, counted in coverage (G) | Pass |
+| `test_h_i_identical_and_reordered_inputs_give_identical_content` | identical and shuffled inputs → identical content (H, I) | Pass |
+| `test_assisted_respects_authoritative_identities_and_marks_new_members` | fixed seeds, `MACHINE_PROPOSED` role, `HUMAN_ESTABLISHED`, `WOULD_MERGE_AUTHORITATIVE_IDENTITIES`, review issue → REVIEW_REQUIRED | Pass |
+| `test_store_generation_is_deterministic_non_authoritative_and_read_only` | same run ID and reuse; recomputation identical; audit, canonical, memory and gallery files unchanged; Stage parquet hashes unchanged; reads write nothing (H, N, P, Q, R) | Pass |
+| `test_j_authoritative_change_stales_assisted_run_k_unassisted_never_reads_humans` | an event stales the assisted run (canonical revision); unassisted never reads human inputs, stays CURRENT, and refuses a reviewed run in the service and at submission (J, K) | Pass |
+| `test_o_source_change_during_computation_prevents_publication` | Stage 9 changed mid-compute → refused, nothing published (O) | Pass |
+| `test_l_duplicate_submissions_m_interrupted_job_recovers` | duplicate → DEDUPLICATED, one `ipg_` job; worker failure → FAILED, no run; resubmit → RESUMED → COMPLETED; then REUSED_COMPLETED (L, M) | Pass |
+| `test_api_contract_and_read_only_gets` | POST (sync) and 4 GETs; 404 on a missing run; 422 on an invalid mode; GETs write nothing | Pass |
+| `test_pairwise_metrics_include_abstention_and_report_denominators` | hand-computed P = 1/2, R = 1/4, purity 3/4; abstention counts as split | Pass |
+| `test_evaluation_is_not_measured_without_frozen_ground_truth` | `NOT_MEASURED` | Pass |
+| Real data (operational) | 3 matches × 2 profiles deterministic, CURRENT, 0 violations; assisted workspace run leaves identity state unchanged | Pass (audit §26.4–26.5) |
+
 ### Phase 7: Evaluation
 
 | ID | Type | Test | Pass condition |

@@ -498,29 +498,23 @@ roster; a confirm action on a cannot-link pair stays disabled.
 
 ---
 
-## Next task (D21 FIXED; next: automated identity grouping proposals in shadow mode with independent evaluation)
+## Next task (Phase 7B COMPLETED; next: independent ground truth, then multi-cue grouping)
 
-**Phase 6 — DONE (§23).** **Phase 7A — DONE (§24).** **D21 — FIXED (§25).**
+**Phase 7A — DONE (§24).** **D21 — FIXED (§25).** **Phase 7B — DONE (§26).**
 
-- **Phase 7A result.**
-  - Reviewer Ruturaj's 8 decisions were committed through `POST /identity/events` in the isolated workspace.
-  - Four PROVISIONAL identities were established; P1 spans three appearances with gaps of 27.7 s and 18.7 s.
-  - Restart persistence and idempotent retry were verified.
-  - The full video was rendered through the production route, encoded to H.264 and verified frame by frame (3,103
-    frames), and the labels were inspected on rendered frames.
-- **D21 (fixed, §25).** Render bookkeeping is excluded from identity fingerprints (`pipeline_manifest_identity_v1`).
-  Each existing memory migrates once (`DEPENDENCY_SCHEMA_MIGRATION`), after which renders leave memory,
-  reconciliation and video freshness current.
-- **Recommended next task.** A shadow-mode automatic grouping *proposal* service (never auto-confirmed, never
-  writing audit events). Entry points are listed in §25.7:
-  - a CPU background job reading the current HEALTHY run's candidate graph and `canonical_store` constraints;
-  - `TrackletReconciliationGraph`, `ComponentConflictValidator` and `BipartiteAssignmentSolver`;
-  - versioned artifacts under `matches/<m>/identity_proposals/`;
-  - acceptance only through human `link_tracklets` events.
-
-  Evaluate on a blind, frozen ground-truth dataset (Phase 7). The 7A decisions are candidate-assisted review, not
-  ground truth, and must not be used as an evaluation set.
-- **Later.** The canonical revision retention policy (§23.11), multi-cue ranking (Phase 4B, needs ground truth) and
-  Phase 10.
+- **Phase 7B result.**
+  - Shadow-mode grouping proposals (`grouping.py`, `ipg_` jobs, 5 API routes) in UNASSISTED and ASSISTED modes.
+  - Deterministic and conflict-free on all three real matches.
+  - Machine proposals never become authoritative except through human `link_tracklets` events.
+- **Recommended next task (1): independent evaluation.**
+  1. Create blind, FROZEN ground-truth datasets for Night Trial 4 and the Reference Night with the existing annotation
+     service. Annotators must not see proposals; use a HOLDOUT split.
+  2. Run `grouping_evaluation.evaluate_proposal_run` on the CONSERVATIVE and EXPLORATORY unassisted runs, reporting
+     pairwise precision, recall and F1, false merges and splits, purity, coverage and gap buckets.
+  3. Do not tune on the HOLDOUT.
+- **Recommended next task (2): multi-cue improvements (Phase 4B).** Only after (1) gives a baseline: motion and spatial
+  continuity (`candidate_generator`, `multi_cue_fusion`), team and jersey cues, interior-gap insertion for assisted
+  mode, and tracklet segmentation for contamination (RI1). Compare against the 7B baseline on the same frozen data.
+- **Later.** The canonical revision retention policy (§23.11) and Phase 10.
 
 **Performance follow-up (Phase 10).** `PlayerIdentityMemory._load` re-verifies about 2,900 dependency files on every candidate page (90 s for the night overlay map).

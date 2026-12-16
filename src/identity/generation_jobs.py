@@ -89,16 +89,17 @@ def jobs_root(store: LocalStorageService, match_id: str) -> Path:
 
 
 # Operation prefixes: one record format, store, dispatcher, worker and recovery for every identity operation.
-JOB_PREFIXES = {"igj_": JOB_TYPE, "irj_": "reconciliation"}
+JOB_PREFIXES = {"igj_": JOB_TYPE, "irj_": "reconciliation", "ipg_": "grouping_proposals"}
 # Dispatcher lanes: GPU-capable generation and CPU-only reconciliation each run one worker at a time, so a
 # generation waiting for the GPU slot never blocks reconciliation, and neither lane can fan out.
-LANES = {"igj_": "gpu", "irj_": "cpu"}
+LANES = {"igj_": "gpu", "irj_": "cpu", "ipg_": "cpu"}   # Phase 7B grouping proposals: CPU lane, no GPU slot
 
 
 def job_prefix(job_id: str) -> str:
     prefix = job_id[:4]
     if prefix not in JOB_PREFIXES:
-        raise StorageValidationError("Identity job IDs start with 'igj_' (generation) or 'irj_' (reconciliation).")
+        raise StorageValidationError("Identity job IDs start with 'igj_' (generation), 'irj_' (reconciliation) or "
+                                     "'ipg_' (grouping proposals).")
     return prefix
 
 
@@ -276,7 +277,9 @@ def job_status(store: LocalStorageService, match_id: str, job_id: str, *, event_
     reconciliation = job.job_type == "reconciliation"
     return {
         "identity_job_id": job.job_id,
-        **({"reconciliation_job_id": job.job_id} if reconciliation else {"identity_generation_job_id": job.job_id}),
+        **({"reconciliation_job_id": job.job_id} if reconciliation
+           else {"grouping_job_id": job.job_id} if job.job_type == "grouping_proposals"
+           else {"identity_generation_job_id": job.job_id}),
         "match_id": match_id,
         "source_job_id": job.configuration.get("source_job_id"),
         "job_type": job.job_type,

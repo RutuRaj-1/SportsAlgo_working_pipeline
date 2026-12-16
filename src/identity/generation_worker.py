@@ -127,6 +127,11 @@ def _execute(store: LocalStorageService, match_id: str, job_id: str) -> int:
 
         report = ProgressReporter(store, match_id, job_id, execution["attempt"], RECONCILIATION_STAGES)
         return execute_reconciliation(store, match_id, job_id, job, execution, report)
+    if job.job_type == "grouping_proposals":   # Phase 7B (CPU lane)
+        from .grouping_jobs import GROUPING_STAGES, execute_grouping
+
+        report = ProgressReporter(store, match_id, job_id, execution["attempt"], GROUPING_STAGES)
+        return execute_grouping(store, match_id, job_id, job, execution, report)
     report = ProgressReporter(store, match_id, job_id, execution["attempt"])
 
     config = gj.IdentityGenerationConfig.model_validate(job.configuration["request"])

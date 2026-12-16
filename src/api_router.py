@@ -2331,6 +2331,93 @@ def run_job_shadow_reconciliation(
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+class GroupingProposalRequest(BaseModel):
+    mode: str = "UNASSISTED"
+    profile: str = "CONSERVATIVE"
+    configuration: Optional[Dict[str, Any]] = None
+    reconciliation_run_id: Optional[str] = None
+    sync: bool = False
+
+
+@router.post("/matches/{match_id}/jobs/{job_id}/identity/grouping-proposals")
+def submit_grouping_proposals(match_id: str, job_id: str, payload: Optional[GroupingProposalRequest] = None):
+    """Phase 7B: submit a shadow-mode automatic grouping proposal job (``ipg_``, CPU lane).
+
+    202 with ``grouping_job_id`` / ``status_url`` (poll ``GET /identity/jobs/{id}``); 200 when an identical completed
+    job's run is still CURRENT. Proposals are machine suggestions only: nothing here writes review history, canonical
+    identities, memory or galleries. ``sync: true`` (development/tests only) computes and publishes in the request.
+    """
+    from src.identity import generation_jobs, grouping_jobs
+    from src.identity.grouping import GroupingConfig, GroupingProposalService
+
+    req = payload or GroupingProposalRequest()
+    try:
+        job_req = grouping_jobs.GroupingJobRequest(
+            mode=req.mode, profile=req.profile, reconciliation_run_id=req.reconciliation_run_id,
+            configuration=GroupingConfig(**req.configuration) if req.configuration else None)
+    except (ValidationError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    store = get_local_store()
+    try:
+        if not req.sync:
+            code, body = grouping_jobs.submit(store, match_id, job_id, job_req,
+                                              enqueue=generation_jobs.get_identity_generation_runner().enqueue)
+            return JSONResponse(status_code=code, content=body)
+        _require_sync_identity_allowed()
+        result = GroupingProposalService(match_id, store=store).generate(
+            job_id, mode=job_req.mode, config=job_req.config(), reconciliation_run_id=job_req.reconciliation_run_id)
+        return {"ok": True, **result}
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/identity/grouping-proposals/runs")
+def list_grouping_proposal_runs(match_id: str, job_id: str):
+    """Read-only: every persisted proposal run of the job with integrity and freshness (CURRENT / STALE)."""
+    from src.identity.grouping import GroupingProposalService
+
+    try:
+        return {"match_id": match_id, "job_id": job_id,
+                "runs": GroupingProposalService(match_id, store=get_local_store()).list_runs(job_id)}
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/identity/grouping-proposals/runs/{proposal_run_id}")
+def get_grouping_proposal_run(match_id: str, proposal_run_id: str):
+    """Read-only: run provenance, configuration, summary, unresolved-tracklet counts and freshness."""
+    from src.identity.grouping import GroupingProposalService
+
+    try:
+        return GroupingProposalService(match_id, store=get_local_store()).get_run(proposal_run_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/identity/grouping-proposals/runs/{proposal_run_id}/groups")
+def list_grouping_proposal_groups(match_id: str, proposal_run_id: str, status: Optional[str] = Query(None),
+                                  limit: int = Query(200, ge=1, le=2000), offset: int = Query(0, ge=0)):
+    """Read-only: proposed groups (machine suggestions; ``effective_status`` is STALE when the run is stale)."""
+    from src.identity.grouping import GroupingProposalService
+
+    try:
+        return GroupingProposalService(match_id, store=get_local_store()).list_groups(
+            proposal_run_id, status=status, limit=limit, offset=offset)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/identity/grouping-proposals/runs/{proposal_run_id}/groups/{group_id}")
+def get_grouping_proposal_group(match_id: str, proposal_run_id: str, group_id: str):
+    """Read-only: one group with ordered members, gaps, supporting and competing relationships and warnings."""
+    from src.identity.grouping import GroupingProposalService
+
+    try:
+        return GroupingProposalService(match_id, store=get_local_store()).get_group(proposal_run_id, group_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
 @router.get("/matches/{match_id}/jobs/{job_id}/identity/reconciliation/status")
 def get_job_reconciliation_status(
     match_id: str,
