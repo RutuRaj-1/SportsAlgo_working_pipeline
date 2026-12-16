@@ -502,10 +502,11 @@ roster; a confirm action on a cannot-link pair stays disabled.
 
 **Phase 7B — DONE (§26).** **Phase 7C — ANNOTATION_REQUIRED (§27).**
 
-1. **Human (blocking).** Label the blind Night Trial 4 pilot, then import (`ingest_annotations.py`), check and freeze
-   (`freeze_dataset.py`) and evaluate (`evaluate_baseline.py`).
-2. **After the pilot.** If usable, build and label the Reference Night DEVELOPMENT pack (21 batches). Decide on the
-   `match_88443e23` HOLDOUT candidate.
+1. **Human (blocking).** The workflow has been exercised end to end on a 3/204 partial pilot (frozen
+   `gt_c25dddf3e4f2`, INSUFFICIENT_GROUND_TRUTH). Complete Night Trial 4: continue in the pack, import with
+   `--dataset-id` on a new revision (`POST …/new-revision`), check, freeze, evaluate.
+2. **Development.** Label the built Reference Night DEVELOPMENT pack (513 tasks, 21 batches). **Holdout:** obtain new,
+   unseen footage; `match_88443e23` was rejected as a re-encoded copy of the DEVELOPMENT video (§27.8).
 3. **Then Phase 4B (multi-cue), only with a measured baseline.** Target the dominant failure stage from §27
    attribution:
    - `CORRECT_CANDIDATE_NOT_RETRIEVED` / `RANKED_TOO_LOW` → retrieval and ranking cues;

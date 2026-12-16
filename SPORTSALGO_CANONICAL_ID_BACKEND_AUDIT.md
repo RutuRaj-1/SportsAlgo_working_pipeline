@@ -2479,7 +2479,7 @@ ready. No human ground-truth label exists yet, so retrieval, grouping and failur
 | `match_5e40ba80` Reference Night | DEVELOPMENT | `2a2ae97bd010…` | Pack is built after the pilot proves usable (21 batches of 25) |
 | `match_9eacf882` Daytime | DIAGNOSTIC | `ef1aed487f22…` | Readiness only (18 batches); annotation deferred |
 | `match_5a8abb57` | EXCLUDED | `2a2ae97bd010…` | **Duplicate footage** of the DEVELOPMENT video; never a holdout |
-| `match_88443e23` Night Trial 3 | HOLDOUT_CANDIDATE | `53208b7f47d7…` | Distinct footage, unused by any experiment; sealed (no grouping run, outputs not inspected) pending user confirmation |
+| `match_88443e23` Night Trial 3 | ~~HOLDOUT_CANDIDATE~~ **EXCLUDED** (§27.8) | `53208b7f47d7…` | Corrected: a re-encoded copy of the DEVELOPMENT footage (Stage 9 byte-identical, frames identical); the earlier "distinct footage" claim relied on file hashes only |
 
 No holdout exists yet; none is claimed.
 
@@ -2539,3 +2539,52 @@ relationships remain an exploratory diagnostic only (§26.6).
 - **Original data.** The 14,596 files of the three real matches and the 159 protected files are SHA-256 identical,
   with no new files. The real store has no audit log and no ground-truth dataset. The Phase 7A workspace audit is
   unchanged (8 records, `902d16e7…`).
+
+### 27.7 Partial pilot evaluation (2026-12-16)
+
+- **Annotation received.** Export `c65cd87d…` from reviewer **Ruturaj**, who declared prior exposure
+  `PHASE_7A_CANDIDATE_REVIEW`. It labels **3 of 204** Night Trial 4 tracklets: T001–T003, the first tasks of batch 1,
+  chosen by the reviewer and not a representative sample.
+  - trk_0004 = GT_PLAYER_001, trk_0005 = GT_PLAYER_002, trk_0001 = CONTAMINATED_TRACKLET.
+  - 2 players, 0 players with more than one identified appearance.
+  - Validation passed: pack, match, job, video and Stage 9 hashes; no duplicates and no contradictions.
+- **Dataset.** Imported as DRAFT `gt_c25dddf3e4f2`; the re-import was idempotent (0 applied, 3 unchanged). The
+  pre-freeze checks passed, and it was frozen as **PILOT revision 1, PARTIAL**. The freeze event is recorded as an
+  evaluation operator acting on user instruction; the annotations keep Ruturaj as author.
+- **Baselines.** All 27 frozen files verified; the full configuration fingerprints (`fdd8e567bf9f11cd…095aed`,
+  `573501be6ac30f21…eaac6dc`) equal the stored runs and the current code; nothing was regenerated or tuned.
+- **Results.**
+  - **Candidate retrieval: INSUFFICIENT_GROUND_TRUTH** (0 evaluable queries).
+  - **Grouping, both profiles: INSUFFICIENT_GROUND_TRUTH.** 2 evaluable tracklets and 1 evaluable different-player
+    pair; TP = FP = FN = 0; precision, recall and F1 undefined (0/0); association coverage 0/2 (conservative) and 1/2
+    (exploratory).
+  - **Failure attribution:** 0 pairs.
+  - **Exclusions:** 202 tracklets (1 contaminated, 201 unannotated) and 20,705 pairs.
+  - **Real-match Re-ID accuracy remains NOT_MEASURED.**
+- **Contamination.** The contaminated trk_0001 was left unresolved by both runs (no link passes through it). trk_0786
+  (RI1) was not annotated, so RI1 stays OPEN; the Phase 7A identities and R7 are unchanged.
+- **Reference Night DEVELOPMENT pack.** Built after the pilot workflow was exercised: 513 tasks in 21 batches, 182 MB,
+  blindness scan clean, all 513 clips decode.
+- **No code change.** Production code is unchanged in this step. Focused tests were re-run (§27.9).
+
+### 27.8 Holdout verification: Night Trial 3 rejected (duplicate footage)
+
+`match_88443e23/job_66c2fc24` has a different file hash (`53208b7f…`, 307.5 s, original filename
+`Video_Jersey_Day.mp4`), but:
+
+- its **Stage 9 output is byte-identical** to the DEVELOPMENT job `match_5e40ba80/job_e9f2f4b9` (91,302 rows,
+  513 tracks; the Phase 0 audit already listed 513 tracklets for both);
+- **302 of 302** frames sampled at 1 s are perceptual-hash identical to the DEVELOPMENT video at **zero frame
+  offset**;
+- identity evidence and memory had been generated for it historically.
+
+It is a re-encoded copy of the development footage and is **EXCLUDED**. The Night Trial 2 footage now has three
+copies: `5e40ba80`, `5a8abb57` and `88443e23`. **The holdout is NOT_AVAILABLE.** New, unseen footage is needed,
+verified by file hash, frame-level perceptual hashing and a Stage 9 comparison. File hashes alone were shown to be
+insufficient.
+
+### 27.9 Checks for this step
+
+- Focused tests: `tests/test_grouping_baseline_evaluation.py` and `tests/test_identity_grouping.py` (see STATUS).
+- Frozen-prediction checksums were verified by the evaluation tool; `git diff --check` clean.
+- The full suite was not re-run: no production source changed since `2b0c2d5` (602 passed there).
