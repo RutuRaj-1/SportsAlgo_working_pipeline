@@ -148,6 +148,17 @@ def identity_box_color(id_info: Optional[Dict[str, Any]], identity_active: bool,
     return _track_color(track_id)
 
 
+_IDENTITY_DRAW_RANK = {"VERIFIED": 2, "PROVISIONAL": 2, "AMBIGUOUS": 2, "CANDIDATE": 1}
+
+
+def identity_draw_order(rows: List[Any], identity_tracks: Dict[str, Any]) -> List[Any]:
+    """Draw order for one frame (Phase 7A): unresolved boxes first, display-only candidates next, canonical identities
+    (VERIFIED / PROVISIONAL / AMBIGUOUS) last, so a later unresolved label pill can never cover a persistent identity
+    label. Stable within a rank (Stage 9 row order); only the painting order changes, never a box, label or colour."""
+    return sorted(rows, key=lambda r: _IDENTITY_DRAW_RANK.get(
+        (identity_tracks.get(str(int(r.track_id))) or {}).get("status"), 0))
+
+
 def identity_label_lines(id_info: Optional[Dict[str, Any]], track_id: int, conf: float, source: str,
                          cause_suffix: str = "") -> Tuple[str, str]:
     """(identity line, info line) for an identity-mapped box. The Stage 9 track ID is always shown."""
@@ -631,7 +642,10 @@ def render(
                 n_tracks    = len(rows)
                 n_synthetic = int(rows["is_synthetic"].sum())
 
-                for row in rows.itertuples(index=False):
+                row_iter = list(rows.itertuples(index=False))
+                if identity_active:
+                    row_iter = identity_draw_order(row_iter, identity_tracks)
+                for row in row_iter:
                     tid    = int(row.track_id)
                     id_info = identity_tracks.get(str(tid))
                     color = identity_box_color(id_info, identity_active, tid)

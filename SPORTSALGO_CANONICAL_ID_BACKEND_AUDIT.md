@@ -1847,11 +1847,15 @@ On the real night match a decision-only refresh measured 1.1 s (Task 2.4).
   - torn-log guard disabled → 2/2 torn-log tests fail;
   - deterministic event IDs + idempotency scan disabled → 5/5 idempotency / concurrency / acceptance tests fail.
 
-## 24. Phase 7A (2026-12-16): first real persistent-ID demonstration — REVIEW_REQUIRED (no human decisions yet)
+## 24. Phase 7A (2026-12-16): first real persistent-ID demonstration — COMPLETED
 
-Status: **REVIEW_REQUIRED.** The demonstration workspace, the evidence verification, the review pack and the overlay-map
-optimisation are done. No identity event has been submitted, because no reviewer decisions exist yet. No annotated
-demonstration MP4 with persistent IDs exists yet, and none is claimed.
+Status: **COMPLETED.** §24.1–24.7 record the preparation (commit `9041adc`). §24.8–24.15 record the completion:
+- the reviewer's decisions were submitted through the production event API in the isolated workspace;
+- four PROVISIONAL canonical identities were established, including one three-appearance identity (P1);
+- restart persistence and idempotent retry were verified;
+- the full 103 s video was rendered through the production overlay route, encoded to H.264 and checked frame by frame.
+
+This was a candidate-assisted human review, not ground truth: real-match Re-ID accuracy stays `NOT_MEASURED`.
 
 ### 24.1 Dataset and workspace
 
@@ -1929,9 +1933,10 @@ slows the run: 121 s before / 10.9 s after under tracing). The earlier "90 s" fi
 
 The OpenCV build in the venv writes only `mp4v` (MPEG-4 Part 2). `avc1`/`H264` fail to open, and there is no `ffmpeg`,
 `imageio-ffmpeg` or PyAV. Review clips (and the final render, unless an H.264 encoder is installed with approval) play
-in VLC and the Windows players but usually not in browsers.
+in VLC and the Windows players but usually not in browsers. Resolved at completion: `imageio-ffmpeg` 0.8.2 was installed
+with the user's approval (§24.12).
 
-### 24.6 Remaining steps (after real decisions are supplied)
+### 24.6 Completion steps (planned at preparation; carried out in §24.8–24.13)
 
 1. Submit `SAME_PERSON` → `link_tracklets` and `DIFFERENT_PERSON` → `cannot_link_tracklets` through
    `POST /identity/events` in the workspace. Each event has `job_id`, a fresh idempotency key, the supplied reviewer
@@ -1947,3 +1952,167 @@ in VLC and the Windows players but usually not in browsers.
 `npm test` 26 passed; `npx tsc -b --noEmit` exit 0; `git diff --check` exit 0. The original Night Trial 4 files (2,077
 SHA-256), the 159 protected files including model checkpoints, and the size/mtime of all 14,596 files of the three real
 matches are unchanged.
+
+### 24.8 Human review decisions and event submission (completion, 2026-12-16)
+
+- **Decisions received.** Reviewer **Ruturaj** answered the review pack:
+  - R1, R2, R5, R7, R8 → `SAME_PERSON`;
+  - R3, R4, R6 → `DIFFERENT_PERSON`;
+  - none `UNCERTAIN`.
+
+  They were submitted exactly as given. The pack's R3 warning (a different-looking crop in each tracklet) is kept in
+  the event notes; the negative decision does not assert that either tracklet is pure.
+- **Pre-check.** No event was written by the pre-check. The five links form four components, and every pair inside a
+  component has 0 frames of full-extent overlap and 0 genuine co-present frames. No cannot-link pair falls inside a
+  component. All 14 co-present pairs in the pack fall between different components.
+- **Backend.** A real Uvicorn backend (one worker) ran with `SPORTSALGO_DATA_ROOT` set to the workspace store; it listed
+  only `match_a09ff1b0`. The workspace script `tools/submit_reviews.py` sent every event through
+  `POST /api/matches/{match_id}/identity/events`. Each request carried:
+  - `job_id` and full `{tracklet_id, job_id}` references;
+  - a deterministic idempotency key `phase7a-n4-<ref>-<type>-<later>-<earlier>`;
+  - `expected_canonical_revision`, the candidate ID and the reconciliation run.
+
+  The three cannot-links were sent first, then the links in the order R2, R1, R5, R7, R8.
+
+| Ref | Event | Event ID | HTTP | Commit | Canonical rev after | Projection | Latency |
+|---|---|---|---|---|---|---|---|
+| R3 | cannot_link trk_0835 / trk_0593 | `ide_4940d701cd4ad983d0227511` | 201 | COMMITTED | `45504545e0fa…` | CONSISTENT | 0.98 s |
+| R4 | cannot_link trk_0593 / trk_0253 | `ide_d5e93914612c74a5d5b02444` | 201 | COMMITTED | `718ba5389df7…` | CONSISTENT | 0.72 s |
+| R6 | cannot_link trk_0286 / trk_0051 | `ide_c3e058c4bbe2b44697063a23` | 201 | COMMITTED | `cb53ebe32107…` | CONSISTENT | 0.70 s |
+| R2 | link trk_0438 / trk_0178 | `ide_3feff26c2e3bb37ab22e8b65` | 201 | COMMITTED | `3b35445e4f7a…` | CONSISTENT | 0.74 s |
+| R1 | link trk_0765 / trk_0438 | `ide_8397d7ef6033a4c3cff36c52` | 201 | COMMITTED | `a18c697bb576…` | CONSISTENT | 0.70 s |
+| R5 | link trk_0430 / trk_0286 | `ide_5b22498c8d5b83280f80f006` | 201 | COMMITTED | `ba7ad670bad9…` | CONSISTENT | 0.70 s |
+| R7 | link trk_0786 / trk_0448 | `ide_590cf0a108cf3ea7318f944d` | 201 | COMMITTED | `9f2437ed7355…` | CONSISTENT | 0.71 s |
+| R8 | link trk_0466 / trk_0317 | `ide_0a76cd10301d809145ac0bcf` | 201 | COMMITTED | `7d42ede4fe05…` | CONSISTENT | 0.75 s |
+
+- **Outcome.** 8/8 committed; 0 refused; 0 new conflicts or warnings.
+- **Per-event timings.**
+  - Validate and commit: 0.018–0.025 s (first event 0.29 s).
+  - Projections: decisions about 0.02 s, canonical 0.02–0.03 s, memory refresh 0.58–0.62 s.
+  - End-to-end HTTP latency: 0.70–0.98 s.
+- **Final state.**
+  - Audit: 8 records (15,666 bytes), sha `902d16e7…`, INTACT.
+  - Canonical revision `7d42ede4fe05…`.
+  - Three active cannot-links.
+
+### 24.9 Canonical identities
+
+| Identity | ID | State | Members (chronological) | Genuine gaps (decoder-PTS clock) | Events |
+|---|---|---|---|---|---|
+| P1 (unverified) | `cid_d34b55276d17a4d1bbc1d9d1` | PROVISIONAL | trk_0178 (11.600–27.367 s), trk_0438 (55.033–66.733 s), trk_0765 (85.467–102.667 s) | 27.667 s (f821→f1651), 18.733 s (f2002→f2564) | R2 (allocating), R1 |
+| P2 (unverified) | `cid_d145492197d67d01bf00652a` | PROVISIONAL | trk_0286, trk_0430 | 15.933 s (f819→f1297) | R5 |
+| P3 (unverified) | `cid_c7d6cf93d563ddd5763051a8` | PROVISIONAL | trk_0448, trk_0786 | 18.067 s | R7 |
+| P4 (unverified) | `cid_107f19d2bfd60f87ae3a3880` | PROVISIONAL | trk_0317, trk_0466 | 16.366 s | R8 |
+
+- **Counts.** 4 identities, 9 associated tracklets, 195 unresolved, 0 AMBIGUOUS, 0 conflicts, 0 projection issues.
+  All four identities are PROVISIONAL with the roster empty.
+- **Growth of P1, recorded through the read APIs after each step.**
+  - After R2: trk_0178 and trk_0438 are both `P1 (unverified)` / `cid_d34b…`, and trk_0765 is still `#765 unresolved`.
+  - After R1: all three share the same ID and number. Adding the third tracklet did not change either value (D17
+    allocation by event).
+- **Gaps.** The `segment_gaps` returned by the API equal the review-pack values.
+- **Cannot-link tracklets.** trk_0593, trk_0835, trk_0253 and trk_0051 stay UNKNOWN. Their display-only candidate hints
+  never point at a cannot-link partner.
+
+### 24.10 Restart, idempotency and reconciliation
+
+- **Restart.** After a real backend restart, the identities, IDs, numbers, members, supporting events, canonical
+  revision, memory revision and audit SHA-256 were all identical, and projection status was CONSISTENT. They were
+  identical again after a second restart, which was needed to load the renderer change.
+- **Idempotent retry.** R2 was sent again with its original key and payload: HTTP 200 `ALREADY_COMMITTED`,
+  `idempotent_replay: true`, the same event ID. The audit still had 8 records with an unchanged SHA.
+- **Reconciliation.** After the events the run was `STALE_MEMORY_REVISION`, so it was refreshed through the
+  background job `irj_1718cdfa52d0ab268c92` (RETROSPECTIVE, about 10 s wall from queued to completed). The new run
+  `recon_4dbb2fe269bc3699` was HEALTHY / CURRENT, shadow mode on, `NOT_CALIBRATED`, 507 candidates. The earlier runs
+  were preserved.
+
+### 24.11 Renderer fix: canonical identity labels painted last (`render_overlay.identity_draw_order`)
+
+- **Problem.** The first production render showed every identity box with the correct colour. Label legibility was
+  measured over every genuine frame of every member, by sampling the label pill colour against the identity colour.
+  - P2's first appearance (trk_0286, near the top of the frame) was covered on **368 of 368 frames**.
+  - Other members were readable on 43–100% of frames.
+- **Cause.** Labels were painted in Stage 9 row order, and pills clamp to the frame top, so a later unresolved or
+  candidate label covered the persistent identity label.
+- **Fix.** Within a frame, paint unresolved boxes first, then candidates, then VERIFIED / PROVISIONAL / AMBIGUOUS. The
+  sort is stable within a rank. Only the painting order changes: boxes, label text, colours, frame count and timing are
+  unchanged.
+- **After the fix.**
+  - P2 trk_0286 is readable on 368/368 frames.
+  - 7 of the 9 members are readable on 100% of their genuine frames. trk_0438 is readable on 92.3% and trk_0765 on
+    94.2%; those frames are covered only by another identity's label.
+- **Tests.** `tests/test_overlay_identity_draw_order.py` adds 2 tests: ordering and stability, and a real render in
+  which a PROVISIONAL label overlapped by a later UNKNOWN label keeps its colour. With the ordering disabled, the render
+  test fails (colour distance 303 against a limit of 30).
+
+### 24.12 Annotated video, H.264 and verification
+
+- **Production render.** `POST /api/matches/{m}/jobs/{j}/annotated-video` with `force=true` took 263.5 s wall and
+  produced `mp4v`, 305 MB, tagged `recon_4dbb2fe269bc3699` with mapping revision `0f11772fab6e0f30`. The overlay map
+  takes 0.18–0.38 s, and its snapshot is CONSISTENT at canonical revision `7d42ede4…`.
+- **H.264.** `imageio-ffmpeg` 0.8.2 (bundled ffmpeg 9.0.2, libx264) was installed into the venv with the user's approval;
+  no other package was installed. The production MP4 was transcoded in 42.9 s with these settings:
+  - libx264 High, crf 18, preset medium;
+  - `yuv420p`, `+faststart` (`moov` at byte 36), `fps_mode passthrough`;
+  - the source AAC stereo track stream-copied.
+
+  The result is 227.9 MB, 1920×1066, 30 fps, 103.43 s. The first attempt used `-shortest` and lost one frame (3,102);
+  it was re-encoded without that flag.
+- **Verification** (`tools/verify_render.py`, a sequential decode of the H.264 file, the production mp4v and the source
+  together):
+  - **Frames:** 3,103 / 3,103 / 3,103. Against the production mp4v, PSNR is at least 41.65 dB on every frame (mean
+    45.99 dB).
+  - **Source alignment:** 311 frames were sampled. In none did source frame i−1 or i+1 match the rendered frame i better
+    than source frame i by more than 0.5 dB (mean margin +0.70 dB). Many consecutive frames are nearly identical, so
+    this check cannot separate neighbours much.
+  - **No duplicate identities:** no frame has one identity on two genuine boxes.
+  - **No drawing in gaps:** no member row falls inside a disappearance gap, so no identity is drawn while absent.
+- **Rendered labels.** At each member's first, middle and last genuine frame (27 samples), the label colour matched the
+  identity in 27/27. The labels were also read by eye on the contact sheets:
+  - P1 shows "P1 | UNVERIFIED" over #178, then #438 with "REAPPEAR +27.7s", then #765 with "REAPPEAR +18.7s";
+  - P2, P3 and P4 are labelled the same way.
+- **Highlight.** `persistent_identity_highlight.mp4`: 20.63 s (619 frames, H.264, no audio). It contains P1's exits and
+  re-entries (3 s of context each) and title cards stating the time skipped in each gap.
+
+### 24.13 Defect found: rendering marks identity memory stale (not fixed in 7A)
+
+- **The cycle.**
+  1. `POST /annotated-video` rewrites `outputs/<job>/pipeline_manifest.json` to register the MP4.
+  2. `PlayerIdentityMemory._state` hashes that file, so every render makes memory STALE (`SOURCE_INPUTS_CHANGED:jobs`).
+  3. The memory refresh produces a new memory revision, which needs a new reconciliation run.
+  4. The new run changes `identity_mapping_revision`, so the video is flagged outdated.
+  5. Re-rendering starts the cycle again.
+
+  `generation_jobs` also fingerprints `pipeline_manifest.json`, so evidence-checkpoint reuse is probably affected as
+  well. This was not checked.
+- **Handling in the workspace.**
+  - Memory was rebuilt through the supported `POST /identity/recovery rebuild_projections` (4.97 s, FULL_REBUILD; the
+    audit was not appended and canonical was UNCHANGED).
+  - Reconciliation was refreshed again (`recon_5a0b0c5b454ee783`, HEALTHY).
+  - The final projection status is CONSISTENT. The rendered video's overlay map is identical to the current map in all
+    204 per-track entries, but the API reports it as outdated because the mapping-revision tag includes the run ID.
+- **Recommended fix (separate task).** Keep render bookkeeping out of identity dependencies: either record the annotated
+  video outside `pipeline_manifest.json`, or exclude it from the memory and generation fingerprints. Either change
+  invalidates existing memories once, so plan the migration explicitly.
+
+### 24.14 Observations (no decision changed)
+
+- **trk_0786 (P3, R7).** At its first genuine frame (f2637) the small trk_0786 box lies on P1's player (trk_0765's box).
+  From about f2700 it follows a different player. Over 38 frames between f2637 and f2816, more than 50% of the trk_0786
+  box lies inside the trk_0765 box. Tracklet purity at the start of trk_0786 is not established; the reviewer's decision
+  is preserved.
+- **Colour.** P1 and P4 identity colours are both cyan, close to the CANDIDATE box colour, so colour alone is not a
+  reliable cue; the label text distinguishes them.
+- **Manual review effort:** `NOT_MEASURED`. **Real-match Re-ID accuracy:** `NOT_MEASURED`. Five SAME_PERSON decisions out
+  of 8 shortlisted candidates is not an accuracy figure.
+
+### 24.15 Completion regression results
+
+`python -m pytest tests -q -p no:cacheprovider --ignore=tests/validation` → **568 passed** (566 + 2 new), 0 failed, 759 s.
+`git diff --check` exit 0. The frontend was not re-run: no frontend file changed since `9041adc` (26 passed, `tsc -b`
+exit 0). After all workspace activity these were re-checked and are unchanged:
+- the original Night Trial 4 files (2,077 SHA-256, no new files);
+- the 159 protected files, including the Swin6 checkpoint (SHA-256);
+- the size/mtime of all 14,596 files of the three real matches (no new files).
+
+The real store still has no audit log.

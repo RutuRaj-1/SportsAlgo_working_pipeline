@@ -1,6 +1,6 @@
 # SportsAlgo Canonical Player Identity Backend: Status
 
-Last updated: 2026-12-16 (Phase 7A REVIEW_REQUIRED: demonstration prepared, waiting for real reviewer decisions). Branch `semiautomated-workflow`; Phase 0 baseline `07cb9ed`.
+Last updated: 2026-12-16 (Phase 7A COMPLETED: human-reviewed persistent canonical IDs shown in a verified annotated video). Branch `semiautomated-workflow`; Phase 0 baseline `07cb9ed`.
 Update this file whenever a plan task lands: task ID, commit, tests run, and result.
 
 ## Current phase
@@ -10,10 +10,29 @@ Update this file whenever a plan task lands: task ID, commit, tests run, and res
 complete** (`57e81cb`); **Phase 3C complete** (`c5f5d5f`); **Phase 3D complete** (3.2 backlog + 3.4 design).
 **Phase 3 complete.** **Phase 4A (visibility diagnostic) complete.** **Phase 4.1 (D19) complete.** **Phase 4.2 (D20) complete.**
 **Phase 5 (canonical identity store) complete.** **Phase 6 (identity event APIs, event-first transactions, D4/D5/D8)
-complete.** **Phase 7A (first real persistent-ID video demonstration): REVIEW_REQUIRED** — prepared and waiting for real
-reviewer decisions; no identity event has been submitted and no persistent-ID MP4 exists yet.
+complete.** **Phase 7A (first real persistent-ID video demonstration): COMPLETED** (preparation `9041adc`; completion audit
+§24.8–24.15).
 
-Phase 7A so far (audit §24):
+Phase 7A completion (audit §24.8–24.15):
+- **Decisions.** Reviewer Ruturaj answered R1–R8: 5 `SAME_PERSON`, 3 `DIFFERENT_PERSON`, 0 `UNCERTAIN`. All 8 were
+  committed through `POST /identity/events` in the workspace (0 refused, 0 conflicts).
+- **Identities.** Four PROVISIONAL canonical identities, P1–P4, with 9 tracklets; 195 remain unresolved; three active
+  cannot-links.
+  - **P1** `cid_d34b55276d17a4d1bbc1d9d1` = trk_0178 → trk_0438 → trk_0765, with genuine gaps of 27.667 s and 18.733 s.
+  - P1's ID and number were unchanged when the third tracklet was added.
+- **Persistence.** Restart persistence was verified twice. An idempotent retry returned `ALREADY_COMMITTED` and the
+  audit stayed at 8 records. Reconciliation was refreshed through the background job, and earlier runs were kept.
+- **Video.** The full 103.43 s video was rendered through the production route and transcoded to H.264 (`imageio-ffmpeg`
+  0.8.2; yuv420p, faststart, source audio). It has 3,103 frames, verified frame by frame.
+  - Labels were checked on rendered frames: 27/27 samples match, and the text was read by eye.
+  - A renderer draw-order fix (identity labels painted last) made P2's first appearance readable: 0/368 → 368/368 frames.
+- **Open defect.** Rendering rewrites `pipeline_manifest.json`, which is a memory dependency, so each render marks memory
+  STALE (audit §24.13). The workspace was recovered to CONSISTENT through the supported recovery endpoint.
+- **Local deliverables** (not in Git): `%USERPROFILE%\SportsAlgo_demos\phase7a_night_trial4\` contains
+  `video\persistent_identity_demo.mp4`, `video\persistent_identity_highlight.mp4`, `demo_manifest.json`,
+  `identity_summary.json`, `appearance_verification.csv`, `screenshots\` and `DEMO_RESULTS.md`.
+
+Phase 7A preparation (audit §24.1–24.7):
 - **Workspace.** `%USERPROFILE%\SportsAlgo_demos\phase7a_night_trial4` (outside Git and OneDrive), holding a copy of
   Night Trial 4 `match_a09ff1b0/job_d64aec91`: 204 tracklets, 507 candidates, run `recon_481f6a29feb85df6` HEALTHY.
 - **Evidence.** 354/354 crops verified byte-exact against sequential decode, with bbox / det_idx / Stage 2b / media clock
@@ -22,8 +41,8 @@ Phase 7A so far (audit §24):
   Night Trial 4 3.1 s → 1.5 s, identical content.
 - **Review pack.** 8 shortlisted relationships (6 with 15–20 s gaps; three possible chains) with crops, context frames
   and clips.
-- **Blocking human action.** A named reviewer must answer R1–R8 (`review_pack/index.html`).
-- **Encoding.** Only the `mp4v` codec is available (no H.264 encoder in the environment).
+- **Human checkpoint.** A named reviewer answered R1–R8 (`review_pack/index.html`); see the completion notes above.
+- **Encoding.** OpenCV writes only `mp4v`; H.264 now comes from `imageio-ffmpeg` (installed with approval).
 
 Phase 6 delivered: `src/identity/identity_transactions.py` and the production identity APIs.
 - **Event-first commit.** The authoritative audit append + fsync is the commit point. Projections follow in a fixed order
@@ -148,6 +167,7 @@ D2, D3, D6, D10 and the newly found D13. No canonical store, no new write paths 
 - `REAL_MATCH_REID_ACCURACY = NOT_MEASURED`.
 - Visibility masks: 1,450 of 1,450 evidence samples are `ALL_ZERO_UNAVAILABLE` (unmasked fallback, flagged).
 - Tests at Phase 0 baseline: Python 315 passed; frontend 15 passed; `tsc -b` exit 0.
+- Tests after Phase 7A completion (renderer draw order): Python 568 passed (566 + 2 new), 0 failed, 759 s; `git diff --check` clean. Frontend not re-run (no frontend change since 26 passed / `tsc -b` exit 0 at `9041adc`).
 - Tests after Phase 7A (overlay snapshot): Python 566 passed (563 + 3 new), 0 failed; frontend 26 passed; `tsc -b` exit 0; `git diff --check` clean.
 - Tests after Phase 6: Python 563 passed (527 + 36 new: 28 API, 8 process-level crash recovery), 0 failed; frontend 26 passed (22 + 4 new); `tsc -b` exit 0; `git diff --check` clean. Negative controls: torn-log guard disabled → 2/2 torn tests fail; deterministic event IDs + idempotency scan disabled → 5/5 idempotency/acceptance tests fail.
 - Tests after Phase 5: Python 527 passed (492 + 35 new; 1 expectation updated in `test_memory_refresh.py` for the gallery gate), 0 failed; frontend 22 passed; `tsc -b` exit 0; `git diff --check` clean.
@@ -222,7 +242,7 @@ Disconnected research implementations to reuse: `exp_det_track/candidate_generat
 | 4 | Candidate generation and ranking | 4A, 4.1 (D19), 4.2 (D20) done; 4B deferred (needs GT) | audit §19–§21 |
 | 5 | Canonical store and reconciliation | Done | T-5.1–T-5.9 + regressions (35 tests); audit §22 |
 | 6 | Review events and APIs | Done | 28 API + 8 process-level crash tests + 4 frontend; audit §23 |
-| 7A | Real-footage persistent-ID demonstration | REVIEW_REQUIRED (prepared; waiting for reviewer decisions) | overlay snapshot (3 tests), evidence 354/354 exact, review pack; audit §24 |
+| 7A | Real-footage persistent-ID demonstration | Done (prep `9041adc`; completion: see git log) | overlay snapshot (3) + draw order (2) tests; 8 events committed; 4 identities; verified H.264 MP4; audit §24 |
 | 7 | GT and evaluation integration | Not started (annotation can start now) | — |
 | 8 | End-to-end validation | Not started | — |
 | 9 | Frontend integration | Not started | — |
@@ -230,8 +250,7 @@ Disconnected research implementations to reuse: `exp_det_track/candidate_generat
 
 ## Human actions needed (cannot be automated)
 
-1. **Phase 7A:** review R1–R8 in `%USERPROFILE%\SportsAlgo_demos\phase7a_night_trial4\review_pack\index.html` and send
-   SAME_PERSON / DIFFERENT_PERSON / UNCERTAIN per row plus the reviewer name (`REVIEW_INSTRUCTIONS.md`). Optionally approve
-   installing an H.264 encoder (for example `imageio-ffmpeg`) for a browser-playable MP4.
+1. **Phase 7A follow-up (optional):** look at the start of trk_0786 (P3, R7). At f2637 its box lies on P1's player
+   (audit §24.14). Decide whether a split or revoke is needed; nothing was changed automatically.
 2. Ground-truth annotation of `match_5e40ba80/job_e9f2f4b9` (Phase 7.2).
 3. Decide whether to remove the dead `src/identity.py` (D11).

@@ -498,25 +498,24 @@ roster; a confirm action on a cannot-link pair stays disabled.
 
 ---
 
-## Next task (Phase 7A in progress: REVIEW_REQUIRED — waiting for real reviewer decisions)
+## Next task (Phase 7A COMPLETED; next: automated identity grouping proposals with independent evaluation)
 
-**Phase 6 — DONE (§23).** **Phase 7A — REVIEW_REQUIRED (§24).**
+**Phase 6 — DONE (§23).** **Phase 7A — DONE (§24).**
 
-- **Done in 7A.**
-  - A persistent demonstration workspace (`%USERPROFILE%\SportsAlgo_demos\phase7a_night_trial4`, not in Git) holding a
-    copy of Night Trial 4.
-  - Evidence verified exact (354/354 crops).
-  - Overlay-map verification reduced to one memory snapshot per mapping (night 36.6 s → 6.2 s, identical content).
-  - An 8-relationship review pack (gaps 13.5–29.4 s, three possible chains).
-- **Blocked on a human.** A named reviewer must answer SAME_PERSON / DIFFERENT_PERSON / UNCERTAIN for R1–R8
-  (`review_pack/index.html`, `REVIEW_INSTRUCTIONS.md`). No decision is ever inferred from similarity.
-- **Then (same task):**
-  1. Submit the decisions through `POST /identity/events` in the workspace.
-  2. Verify the identities, the genuine gaps, a restart and CONSISTENT projections.
-  3. Refresh reconciliation if stale.
-  4. Render and verify the full 103 s annotated MP4 (`mp4v` unless an approved H.264 encoder is installed).
-  5. Commit `feat: validate persistent canonical player identities in annotated video`.
-- **Later.** The canonical revision retention policy (§23.11), Phase 7 blind ground truth (kept separate from this
-  candidate-assisted review), and Phase 10.
+- **Phase 7A result.**
+  - Reviewer Ruturaj's 8 decisions were committed through `POST /identity/events` in the isolated workspace.
+  - Four PROVISIONAL identities were established; P1 spans three appearances with gaps of 27.7 s and 18.7 s.
+  - Restart persistence and idempotent retry were verified.
+  - The full video was rendered through the production route, encoded to H.264 and verified frame by frame (3,103
+    frames), and the labels were inspected on rendered frames.
+- **Open defect from 7A (§24.13).** `POST /annotated-video` rewrites `pipeline_manifest.json`, which is a dependency of
+  identity memory and evidence generation, so every render makes memory STALE and the video then looks outdated. Fix
+  before operators render routinely: keep render bookkeeping out of identity fingerprints, with a planned one-time
+  memory invalidation.
+- **Recommended next task.** Automated identity grouping *proposals* (never auto-confirmed), with independent
+  evaluation on a blind, frozen ground-truth dataset (Phase 7). The 7A decisions are candidate-assisted review, not
+  ground truth, and must not be used as an evaluation set.
+- **Later.** The canonical revision retention policy (§23.11), multi-cue ranking (Phase 4B, needs ground truth) and
+  Phase 10.
 
 **Performance follow-up (Phase 10).** `PlayerIdentityMemory._load` re-verifies about 2,900 dependency files on every candidate page (90 s for the night overlay map).
