@@ -23,6 +23,7 @@ from src.storage.schemas import JobManifest, JobStatus
 
 from . import generation_jobs as gj
 from .grouping import GroupingConfig, GroupingProposalService
+from .multicue import CueWeights, HistoricalRetrievalConfig
 from .identity_lock import identity_lock_path
 
 JOB_TYPE = "grouping_proposals"
@@ -41,13 +42,23 @@ class GroupingJobRequest(BaseModel):
     profile: Literal["CONSERVATIVE", "EXPLORATORY", "CUSTOM"] = "CONSERVATIVE"
     configuration: Optional[GroupingConfig] = None     # required for CUSTOM, ignored otherwise
     reconciliation_run_id: Optional[str] = Field(None, max_length=128)
+    # Phase 8A (additive, explicit opt-in; defaults reproduce the appearance-only baseline exactly)
+    cue_profile: Literal["LEGACY_APPEARANCE_ONLY", "MULTICUE_EXPERIMENTAL_V1"] = "LEGACY_APPEARANCE_ONLY"
+    cue_weights: Optional[CueWeights] = None
+    historical_retrieval: Optional[HistoricalRetrievalConfig] = None
 
     def config(self) -> GroupingConfig:
         if self.profile == "CUSTOM":
             if self.configuration is None:
                 raise StorageValidationError("profile CUSTOM requires a configuration.")
-            return self.configuration.model_copy(update={"profile": "CUSTOM"})
-        return GroupingConfig.for_profile(self.profile)
+            base = self.configuration.model_copy(update={"profile": "CUSTOM"})
+        else:
+            base = GroupingConfig.for_profile(self.profile)
+        historical = bool(self.historical_retrieval and self.historical_retrieval.enabled)
+        if self.cue_profile == "LEGACY_APPEARANCE_ONLY" and not historical:
+            return base
+        return base.with_multicue(historical=historical, cue_profile=self.cue_profile, weights=self.cue_weights,
+                                  historical_config=self.historical_retrieval if historical else None)
 
 
 def _validate(store: LocalStorageService, match_id: str, source: str) -> None:
@@ -62,7 +73,7 @@ def _fingerprint(store, match_id, source, request: GroupingJobRequest, run_id: s
     from .evidence_provenance import artifact_hash
 
     payload = {"schema_version": SCHEMA_VERSION, "operation": JOB_TYPE, "match_id": match_id, "source_job_id": source,
-               "mode": request.mode, "config": request.config().model_dump(mode="json"),
+               "mode": request.mode, "config": request.config().semantic_dump(),
                "reconciliation_run_id": run_id,
                # ASSISTED proposals depend on review history; UNASSISTED ones never read it.
                "review_log_sha256": artifact_hash(audit) if request.mode == "ASSISTED" else None}
@@ -154,7 +165,7 @@ def _create(store, match_id, job_id, source, request: GroupingJobRequest, key: s
         job_id=job_id, match_id=match_id, created_at=now, updated_at=now, started_at=None, job_type=JOB_TYPE,
         pipeline_id=JOB_TYPE, pipeline_name="Shadow identity grouping proposals",
         configuration={"source_job_id": source, "request": request.model_dump(mode="json"),
-                       "grouping_config": request.config().model_dump(mode="json"),
+                       "grouping_config": request.config().semantic_dump(),
                        "reconciliation_run_id": run_id, "submission_fingerprint": key,
                        "operation": JOB_TYPE, "schema_version": SCHEMA_VERSION},
         input_assets={"source_cv_job_id": source}, status=JobStatus.QUEUED, progress_pct=0,

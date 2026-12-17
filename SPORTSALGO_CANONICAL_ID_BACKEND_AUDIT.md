@@ -2614,3 +2614,162 @@ insufficient.
 - **Holdout.** Still NOT_AVAILABLE: Trial 3 is excluded as duplicate footage, and new footage is required.
 - **Next.** More annotation: continue batches 2–9 so that the 7 players' later appearances are labelled. No algorithm
   experiment can be chosen from evidence yet.
+
+## 28. Phase 8A (2026-12-17): reliability-aware multi-cue relationships and bounded historical retrieval
+
+Implementation phase (product sequence changed by the user: functional backend first, accuracy later). Every parameter
+is `UNCALIBRATED_HEURISTIC`, nothing is a probability, and **real-match Re-ID accuracy stays NOT_MEASURED**. The
+frozen Phase 7B baselines and ground-truth revisions are untouched.
+
+### 28.1 Architecture and reuse
+
+- **`src/identity/multicue.py`: the relationship feature contract `relationship_features_v1`.** Per relationship
+  (earlier → later TrackletRefs) there is one block per cue: appearance, temporal, spatial_continuity,
+  motion_direction, boundary_reentry, scale_consistency, camera_motion, team, jersey. Each block carries `available`,
+  `score` ∈ [−1, 1] (soft; `None` when unavailable, never invented), `reliability`, `flags` and `missing_reason`. The
+  module also provides end-of-track summaries, tracklet quality diagnostics, `fuse` and `historical_candidates`.
+- **Reused, not forked.**
+  - `compare_tracklet_evidence` (the production similarity contract with the flagged unmasked fallback).
+  - `load_evidence` + `load_tracklet_evidence` (verified Stage 2b sample features).
+  - `load_job_observations` (genuine Stage 9 frames and the media clock).
+  - `masked_cosine_with_unmasked_fallback`; the Phase 7B engine, assignment solver and `ComponentConflictValidator`.
+  - The `ipg_` CPU job and `GroupingProposalService` persistence.
+- **Not available, so explicitly missing.**
+  - Camera motion, homography and pitch calibration: none exists in any pipeline output. Every image-position cue is
+    `CAMERA_DEPENDENT`, low reliability, soft only, and never a hard rejection or pixel-speed threshold.
+  - Per-tracklet team and jersey labels: those cues report `NO_TRUSTED_TRACKLET_TEAM_LABELS` /
+    `NO_JERSEY_NUMBER_RECOGNITION`.
+  - The research `multi_cue_fusion` and `candidate_generator` modules use their own integer-ID data structures; their
+    ideas (end positions, velocity, IoU) were re-expressed on production observations instead.
+- **Reconciliation 2.4.0 is unchanged.** Multi-cue ranking and historical retrieval are a layer applied by grouping on
+  top of an explicitly selected reconciliation run, so old runs are never reinterpreted. The request contracts were
+  extended on the grouping side (see 28.4).
+
+### 28.2 Cues
+
+- **Appearance (the base, never weighted away).** The candidate's median-of-best similarity, best exemplar, median
+  pair, medoid, sample and prototype counts, reliability level (HIGH / MEDIUM / LOW from the counts), unmasked and
+  visibility flags, and the reconciliation ambiguity flag. In the multi-cue profile an **appearance floor**
+  (`min_similarity` − 0.05) keeps other cues from substituting for appearance.
+- **Temporal.** Genuine gap, full-extent gap and both durations on the media clock. A soft prior that slightly
+  favours short gaps; it is not a window.
+- **Motion and spatial** (genuine observations within 1 s of the exit or entry):
+  - feet position, a robust velocity (median of per-step velocities over media seconds), box height and frame
+    boundary proximity;
+  - spatial continuity: implied speed in box heights per second, against a 4 h/s scale;
+  - direction: the cosine between exit velocity and displacement, only for gaps of 10 s or less;
+  - boundary re-entry: same side +1, opposite −0.5;
+  - scale consistency.
+
+  Reliability decays with the gap (0.5 / 0.25 / 0.1).
+- **Fusion.** `ranking_score = appearance + Σ w·r·s` over available non-appearance cues (weights: temporal 0.02,
+  spatial 0.04, direction 0.02, boundary 0.02, scale 0.02; team and jersey 0). It is explainable per term, and with no
+  active term it **is** the appearance similarity, exactly.
+
+### 28.3 Tracklet quality and historical retrieval
+
+- **Tracklet quality** (non-destructive).
+  - Flags: `LOW_OBSERVATION_COUNT`, `POOR_VISUAL_EVIDENCE`, `ABRUPT_SCALE_CHANGE`, `MOTION_DISCONTINUITY` (more than
+    1.5 box heights within two frames), `INCONSISTENT_APPEARANCE_SAMPLES` (minimum intra-tracklet cosine below 0.5),
+    and `HUMAN_REVIEW_ISSUE` (ASSISTED review issues).
+  - Status: `REVIEW_REQUIRED` when any of the switch-like flags fires; otherwise `LIMITED` or `OK`.
+  - It never declares an identity switch and never segments a track.
+  - It propagates as `TRACKLET_QUALITY_WARNING` (group REVIEW_REQUIRED) without changing membership.
+  - **RI1 (trk_0786) is not flagged** (271 observations, minimum intra-tracklet cosine 0.899); it stays an open
+    human-review issue.
+- **Historical retrieval** (`HistoricalRetrievalConfig`, off by default).
+  - **Independent of the rolling 30 s cache.** It covers genuine gaps above 30 s up to a horizon (default 300 s),
+    within one job and one feature space; a mixed or unexpected Swin6 checkpoint disables it with
+    `FEATURE_SPACE_INCOMPATIBLE`.
+  - **No future evidence.** Targets always end before the query starts. CAUSAL mode additionally restricts queries and
+    query samples to `as_of_timestamp` and requires it.
+  - **Bounds.** At most 60 targets per query (nearest first), top 3 at or above 0.80 similarity, existing recent pairs
+    skipped, and an ambiguity flag for close top-two results.
+  - **Tagged and validated like any other edge.** Candidates are `retrieval_path=HISTORICAL` and go through the same
+    filters, assignment, margins and whole-component validation; groups using them are flagged
+    `HISTORICAL_LONG_GAP_LINK`.
+
+### 28.4 Integration, APIs and persistence
+
+- **`GroupingConfig` (additive).** New fields `cue_profile` (`LEGACY_APPEARANCE_ONLY` default |
+  `MULTICUE_EXPERIMENTAL_V1`), `cue_weights`, `historical`, `spatial_scales` and `min_appearance_similarity`.
+  - `semantic_dump()` omits them at their defaults, so the legacy fingerprints (`fdd8e567…`, `573501be…`) and run IDs
+    are unchanged.
+  - `with_multicue()` is the explicit opt-in.
+- **Extended runs** add `stage_2b_sha256` and the multi-cue versions to their dependencies, so a changed embedding
+  file stales them.
+  - Their content adds `multicue` (cue availability, camera, team and jersey reasons, historical statistics, quality
+    counts) and per-tracklet `tracklet_quality`.
+  - Each relationship gains `features`, `ranking_score` and `retrieval_path`.
+  - Timings are kept out of the content.
+- **Request contract.** `POST …/identity/grouping-proposals` accepts `cue_profile`, `cue_weights` and
+  `historical_retrieval`, through the same `ipg_` job.
+- **New read-only GETs.**
+  - `/identity/grouping-proposals/runs/{run}/relationships` (filter by tracklet, decision or path).
+  - `/jobs/{j}/identity/tracklet-quality`.
+
+### 28.5 Legacy equivalence
+
+- **Unit level.** Zero extra weights reproduce the decisions, margins and groups exactly, and LEGACY runs carry no
+  Phase 8A keys.
+- **Real data.** Recomputing all 6 frozen Phase 7B baselines with the new code gives identical run IDs and identical
+  groups, relationships, decisions and summaries.
+  - The only content difference is two `null` keys (`authoritative_context`, `review_issues_considered`). They were
+    added late in Phase 7B, after those runs were frozen, so the difference predates Phase 8A.
+  - The frozen files themselves are unchanged and still match their checksums.
+
+### 28.6 Operational comparison (unassisted, Phase 7B scratch copies, CONSERVATIVE / EXPLORATORY)
+
+| Match | Variant | Relationships (historical) | Selected (historical) | Groups | Associated | Unresolved | Largest | Selected gap median / max (s) | Compute | Peak RSS | Run size |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| Night Trial 4 | legacy | 507 | 7 / 12 | 5 / 9 | 12 / 21 | 192 / 183 | 3 / 3 | 1.1 / 18.7 · 2.3 / 27.7 | 0.1 s | 565 MB | 0.5 MB |
+| Night Trial 4 | multi-cue | 507 | 5 / 10 | 4 / 7 | 9 / 17 | 195 / 187 | 3 / 3 | 1.8 / 18.7 · 1.7 / 27.7 | 2–3 s | 750 MB | 1.8 MB |
+| Night Trial 4 | multi-cue + historical | 678 (171) | 1 / 6 (0 / 1) | 1 / 6 | 2 / 12 | 202 / 192 | 2 / 2 | 18.7 · 2.4 / 56.5 | 3 s | 754 MB | 2.4 MB |
+| Daytime | legacy | 644 | 8 / 16 | 7 / 14 | 15 / 30 | 429 / 414 | 3 / 3 | 13.0 / 21.2 · 15.2 / 29.0 | 0.2–1.1 s | 583 MB | 0.7 MB |
+| Daytime | multi-cue | 644 | 6 / 15 | 5 / 12 | 11 / 27 | 433 / 417 | 3 / 4 | 5.8 / 20.7 · 5.6 / 20.7 | 19 s | 747 MB | 2.4 MB |
+| Daytime | multi-cue + historical | 785 (141) | 6 / 14 (1 / 1) | 6 / 12 | 12 / 26 | 432 / 418 | 2 / 4 | 10.5 / 50.0 · 6.8 / 46.5 | 17–29 s | 753 MB | 2.9 MB |
+| Reference Night | legacy | 2,371 | 9 / 29 | 9 / 23 | 18 / 52 | 495 / 461 | 2 / 5 | 2.3 / 29.9 · 5.2 / 29.9 | 0.8 s | 678 MB | 2.4 MB |
+| Reference Night | multi-cue | 2,371 | 11 / 36 | 11 / 30 | 22 / 66 | 491 / 447 | 2 / 4 | 2.3 / 29.9 · 4.8 / 29.9 | 8–10 s | 1,097 MB | 8.4 MB |
+| Reference Night | multi-cue + historical | 3,399 (1,028) | 9 / 35 (2 / 5) | 9 / 33 | 18 / 68 | 495 / 445 | 2 / 3 | 5.2 / 68.1 · 5.2 / 68.1 | 19–22 s | 1,106 MB | 12.0 MB |
+
+- **Constant across all 18 runs.** 0 active cannot-link violations, 0 invalid co-present memberships, deterministic
+  recomputation, all CURRENT.
+- **Historical retrieval cost.** 2,943 / 3,090 / 23,700 bounded comparisons (3 / 15 / 381 queries capped).
+- **Historical links selected.** Gaps of 33–68 s, appearance 0.84–0.95, for example Reference Night
+  trk_1068 → trk_1375 at 68.1 s.
+- **Adding historical competitors can reduce coverage.** On Night Trial 4 conservative, groups went from 4 to 1,
+  because the extra competing relationships reduced margins and the engine abstained. This is the intended
+  conservative behaviour, not a quality signal.
+- **Cue availability** (Reference Night multi-cue): appearance, temporal, spatial and scale 2,371/2,371; direction 967;
+  boundary 611; camera, team and jersey 0.
+- **Tracklet quality, REVIEW_REQUIRED:** 21 / 204 (Night Trial 4), 37 / 444 (Daytime), 136 / 513 (Reference Night).
+- **No accuracy claim.** Coverage differences are not accuracy differences; real-match Re-ID accuracy stays
+  NOT_MEASURED until the frozen ground truth has same-player pairs.
+
+### 28.7 Limitations and readiness for 8B
+
+- **Limitations.**
+  - Image-plane cues without camera motion are weak, soft evidence.
+  - No team or jersey sources exist.
+  - Historical retrieval is appearance-only, single-job and capped by the horizon.
+  - Assisted mode still cannot insert into an authoritative identity's interior gap.
+  - Multi-cue compute is about 10–30× the legacy cost (still below 30 s per match).
+  - Weights and scales are untuned guesses.
+- **Readiness for 8B.**
+  - The profiles are selectable through the existing job and API; explanations and quality diagnostics are exposed
+    through read-only GETs.
+  - The frontend has not changed yet.
+  - The automated backend orchestration in 8B can chain: evidence job → reconciliation job → grouping job
+    (legacy / multi-cue / historical) → review.
+
+### 28.8 Tests and data protection
+
+- **Tests.** `python -m pytest tests -q -p no:cacheprovider --ignore=tests/validation` → **613 passed, 2 skipped**,
+  0 failed (575 s). A second run with `-rs` (546 s) identified the skips: the live GPU end-to-end tests need
+  `Video Testing (Yolo Versions)/Video_Testing_Day.mp4` and `…/Models/YOLO26m/yolo26m.pt`. That untracked folder is
+  no longer in the worktree (it was present, and both tests passed, in earlier runs), and it was not touched by this
+  work. Focused runs: `tests/test_multicue.py` 13 passed; with the grouping and evaluation tests, 39 passed.
+- **Data.** The 14,596 original match files and 159 protected files are SHA-256 identical; the 27 frozen Phase 7B
+  prediction files match `SHA256SUMS`; the ground-truth revisions `gt_c25dddf3e4f2` (rev 1) and `gt_500dee8d86a2`
+  (rev 2) are FROZEN and VERIFIED; the Phase 7A audit is unchanged (8 records); the real store has no audit log.
+  Experiments ran on the Phase 7B scratch copies only (results in `%USERPROFILE%\SportsAlgo_demos\phase8a_reports`).

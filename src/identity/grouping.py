@@ -44,9 +44,10 @@ from src.storage.local_store import (StorageConflictError, StorageNotFoundError,
 from src.storage.process_lock import interprocess_lock
 
 from .evidence_contracts import EVIDENCE_MANIFEST
-from .evidence_provenance import STAGE9, artifact_hash
+from .evidence_provenance import STAGE2B, STAGE9, artifact_hash
 from .identity_lock import identity_lock_path
 from .media_clock import MEDIA_TIMESTAMPS
+from .multicue import CueWeights, HistoricalRetrievalConfig, SpatialScales
 from .rolling_memory import json_bytes
 
 GROUPING_ALGORITHM = "constrained_chain_assignment"
@@ -71,6 +72,14 @@ class GroupingConfig(BaseModel):
     abstain_on_reconciliation_ambiguity: bool = True
     min_valid_samples: int = Field(1, ge=1)
     parameter_status: Literal["UNCALIBRATED_HEURISTIC"] = PARAMETER_STATUS
+    # Phase 8A (additive; at their defaults these are omitted from the semantic dump, so LEGACY fingerprints and run
+    # IDs are unchanged). MULTICUE ranks by the reliability-weighted multi-cue score; historical adds bounded
+    # long-gap candidates; min_appearance_similarity keeps appearance mandatory when other cues add evidence.
+    cue_profile: Literal["LEGACY_APPEARANCE_ONLY", "MULTICUE_EXPERIMENTAL_V1"] = "LEGACY_APPEARANCE_ONLY"
+    cue_weights: Optional[CueWeights] = None
+    historical: Optional[HistoricalRetrievalConfig] = None
+    spatial_scales: Optional[SpatialScales] = None
+    min_appearance_similarity: Optional[float] = Field(None, ge=0.0, le=1.0)
 
     @classmethod
     def for_profile(cls, profile: str) -> "GroupingConfig":
@@ -83,8 +92,32 @@ class GroupingConfig(BaseModel):
                        abstain_on_reconciliation_ambiguity=False)
         raise StorageValidationError("profile must be CONSERVATIVE or EXPLORATORY (or pass a CUSTOM configuration).")
 
+    @property
+    def extended(self) -> bool:
+        """True when any Phase 8A capability is active (multi-cue ranking or historical retrieval)."""
+        return self.cue_profile != "LEGACY_APPEARANCE_ONLY" or bool(self.historical and self.historical.enabled)
+
+    def semantic_dump(self) -> Dict[str, Any]:
+        data = self.model_dump(mode="json")
+        for key, default in (("cue_profile", "LEGACY_APPEARANCE_ONLY"), ("cue_weights", None), ("historical", None),
+                             ("spatial_scales", None), ("min_appearance_similarity", None)):
+            if data.get(key) == default:
+                data.pop(key, None)
+        return data
+
+    def with_multicue(self, *, historical: bool = False, cue_profile: str = "MULTICUE_EXPERIMENTAL_V1",
+                      weights: Optional[CueWeights] = None,
+                      historical_config: Optional[HistoricalRetrievalConfig] = None) -> "GroupingConfig":
+        """The experimental variant of a profile (explicit opt-in; never the default)."""
+        multicue = cue_profile == "MULTICUE_EXPERIMENTAL_V1"
+        return self.model_copy(update={
+            "cue_profile": cue_profile, "cue_weights": (weights or CueWeights()) if multicue else None,
+            "spatial_scales": SpatialScales() if multicue else None,
+            "min_appearance_similarity": (self.min_similarity - 0.05) if multicue else None,
+            "historical": (historical_config or HistoricalRetrievalConfig(enabled=True)) if historical else None})
+
     def fingerprint(self) -> str:
-        return hashlib.sha256(json_bytes(self.model_dump(mode="json"))).hexdigest()
+        return hashlib.sha256(json_bytes(self.semantic_dump())).hexdigest()
 
 
 def node_key(job_id: str, tracklet_id: str) -> str:
@@ -130,6 +163,11 @@ class EdgeData:
     pair_decision_state: Optional[str] = None
     eligible: bool = True
     warnings: List[str] = field(default_factory=list)
+    # Phase 8A (extended runs only)
+    score: Optional[float] = None                 # multi-cue ranking score; None = rank by appearance similarity
+    retrieval_path: str = "RECENT"                # RECENT (reconciliation run) | HISTORICAL (bounded long-gap path)
+    features: Optional[Dict[str, Any]] = None     # relationship_features_v1 + fusion breakdown
+    appearance_detail: Optional[Dict[str, Any]] = None   # extra appearance diagnostics (extended runs only)
 
 
 @dataclass
@@ -170,9 +208,15 @@ def _round(value: Optional[float], digits: int = 6) -> Optional[float]:
     return None if value is None else round(float(value), digits)
 
 
+def _ranking(rec: Dict[str, Any]) -> Optional[float]:
+    """Score used to compare competitors: the multi-cue ranking score in extended runs, else appearance."""
+    return rec["ranking_score"] if "ranking_score" in rec else rec["appearance_similarity"]
+
+
 def propose_groups(nodes: Dict[str, NodeData], edges: Iterable[EdgeData], *, config: GroupingConfig,
                    mode: str = "UNASSISTED", cannot_links: Iterable[Tuple[str, str]] = (),
-                   seeds: Sequence[Seed] = (), node_warnings: Optional[Dict[str, List[Dict[str, Any]]]] = None
+                   seeds: Sequence[Seed] = (), node_warnings: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+                   extended: bool = False, tracklet_quality: Optional[Dict[str, Dict[str, Any]]] = None
                    ) -> Dict[str, Any]:
     """Deterministic constrained grouping. Input order never matters (everything is sorted first)."""
     if mode not in MODES:
@@ -234,6 +278,10 @@ def propose_groups(nodes: Dict[str, NodeData], edges: Iterable[EdgeData], *, con
             else None,
             "decision": decision, "reasons": reasons, "margin": None, "competitors": [], **extra,
         }
+        if extended:   # Phase 8A explainability (absent from LEGACY runs, which stay byte-identical)
+            rec["retrieval_path"] = edge.retrieval_path
+            rec["ranking_score"] = _round(edge.score if edge.score is not None else edge.similarity, 4)
+            rec["features"] = edge.features
         relationships[rid] = rec
         return rec
 
@@ -271,12 +319,15 @@ def propose_groups(nodes: Dict[str, NodeData], edges: Iterable[EdgeData], *, con
             reasons.append("HUMAN_CANNOT_LINK")
         if edge.valid_sample_count is not None and edge.valid_sample_count < config.min_valid_samples:
             reasons.append("INSUFFICIENT_VALID_SAMPLES")
+        if (config.min_appearance_similarity is not None and edge.similarity is not None
+                and edge.similarity < config.min_appearance_similarity):
+            reasons.append("APPEARANCE_BELOW_FLOOR")   # other cues may never substitute for appearance
         if reasons:
             record(earlier, later, edge, "FILTERED", sorted(set(reasons)))
             continue
         rec = record(earlier, later, edge, "CANDIDATE", [])
         rec["_units"] = (ue, ul)
-        rec["_sim"] = float(edge.similarity)
+        rec["_sim"] = float(edge.score if edge.score is not None else edge.similarity)
         key = (ue, ul)
         best = unit_edges.get(key)
         stronger = best is None or rec["_sim"] > best["_sim"] or (
@@ -314,11 +365,13 @@ def propose_groups(nodes: Dict[str, NodeData], edges: Iterable[EdgeData], *, con
         ue, ul = key
         rivals = {r["relationship_id"]: r for r in competitors_out.get(ue, []) + competitors_in.get(ul, [])
                   if r["relationship_id"] != rec["relationship_id"]}
-        rival_list = sorted(rivals.values(), key=lambda r: (-(r["appearance_similarity"] or 0), r["relationship_id"]))
+        rival_list = sorted(rivals.values(), key=lambda r: (-(_ranking(r) or 0), r["relationship_id"]))
         rec["competitors"] = [{"relationship_id": r["relationship_id"], "earlier": r["earlier"], "later": r["later"],
-                               "appearance_similarity": r["appearance_similarity"], "decision": r["decision"]}
+                               "appearance_similarity": r["appearance_similarity"], "decision": r["decision"],
+                               **({"ranking_score": r["ranking_score"], "retrieval_path": r["retrieval_path"]}
+                                  if extended else {})}
                               for r in rival_list]
-        best_rival = max((r["appearance_similarity"] for r in rival_list), default=None)
+        best_rival = max((_ranking(r) for r in rival_list), default=None)
         rec["margin"] = None if best_rival is None else _round(rec["_sim"] - best_rival, 4)
         if best_rival is not None and rec["_sim"] - best_rival < config.min_margin:
             rec["decision"], rec["reasons"] = "ABSTAINED_LOW_MARGIN", [
@@ -413,6 +466,12 @@ def propose_groups(nodes: Dict[str, NodeData], edges: Iterable[EdgeData], *, con
         warnings = [w for m in members for w in node_warnings.get(m, [])]
         if warnings:
             flags.add("TRACKLET_REVIEW_ISSUE")
+        quality_members = sorted(m.split("/", 1)[1] for m in members
+                                 if (tracklet_quality or {}).get(m, {}).get("status") == "REVIEW_REQUIRED")
+        if extended and quality_members:
+            flags.add("TRACKLET_QUALITY_WARNING")
+        if extended and any(r.get("retrieval_path") == "HISTORICAL" for r in group_edges):
+            flags.add("HISTORICAL_LONG_GAP_LINK")
         reliability = sorted({"UNMASKED_APPEARANCE_SIMILARITY" if any(r["used_unmasked_fallback"] for r in group_edges)
                               else "MASKED_APPEARANCE_SIMILARITY",
                               "VISIBILITY_UNAVAILABLE" if any(r["visibility_mask_status"] == "ALL_ZERO_UNAVAILABLE"
@@ -451,6 +510,9 @@ def propose_groups(nodes: Dict[str, NodeData], edges: Iterable[EdgeData], *, con
             "competing_relationships": sorted({c["relationship_id"]: c for r in group_edges for c in r["competitors"]}
                                               .values(), key=lambda c: c["relationship_id"]),
             "review_issues": warnings,
+            **({"retrieval_paths": sorted({r.get("retrieval_path", "RECENT") for r in group_edges}),
+                "historical_links": sum(1 for r in group_edges if r.get("retrieval_path") == "HISTORICAL"),
+                "tracklet_quality_review_required": quality_members} if extended else {}),
         })
         grouped |= member_set
     groups.sort(key=lambda g: (g["members"][0]["first_genuine_frame"] or 0, g["proposal_group_id"]))
@@ -512,8 +574,24 @@ def propose_groups(nodes: Dict[str, NodeData], edges: Iterable[EdgeData], *, con
         "selected_genuine_gap_seconds": _distribution(selected_gaps),
         "invalid_co_present_group_memberships": _invalid_copresence(groups, nodes),
         "active_cannot_link_violations": _cannot_link_violations(groups, hard_pairs),
+        **(_extended_summary(rel_rows, groups) if extended else {}),
     }
     return {"groups": groups, "relationships": rel_rows, "unresolved": unresolved, "summary": summary}
+
+
+def _extended_summary(rel_rows: List[Dict[str, Any]], groups: List[Dict[str, Any]]) -> Dict[str, Any]:
+    paths: Dict[str, Dict[str, int]] = {}
+    availability: Dict[str, int] = {}
+    for r in rel_rows:
+        row = paths.setdefault(r.get("retrieval_path", "RECENT"), {"relationships": 0, "selected": 0})
+        row["relationships"] += 1
+        row["selected"] += int(r["decision"] == "SELECTED")
+        for name, cue in ((r.get("features") or {}).get("cues") or {}).items():
+            availability[name] = availability.get(name, 0) + int(cue["available"])
+    return {"relationships_by_retrieval_path": dict(sorted(paths.items())),
+            "cue_available_relationships": dict(sorted(availability.items())),
+            "groups_with_historical_links": sum(1 for g in groups if g.get("historical_links")),
+            "groups_with_tracklet_quality_warnings": sum(1 for g in groups if g.get("tracklet_quality_review_required"))}
 
 
 def _public(rec: Dict[str, Any]) -> Dict[str, Any]:
@@ -616,7 +694,9 @@ def _load_inputs(store: LocalStorageService, match_id: str, job_id: str, mode: s
             used_unmasked_fallback=bool(c.get("used_unmasked_fallback")),
             visibility_mask_status=c.get("visibility_mask_status"), cannot_link_blocked=bool(c.get("cannot_link_blocked")),
             pair_decision_state=c.get("pair_decision_state"), eligible=bool(c.get("eligible", True)),
-            warnings=list(c.get("warnings") or [])))
+            warnings=list(c.get("warnings") or []),
+            appearance_detail={k: c.get(k) for k in ("best_exemplar_similarity", "median_pair_similarity",
+                                                     "medoid_similarity", "comparison_method")}))
     provenance = {
         "observation_status": obs.status, "has_synthetic_flag": obs.has_synthetic_flag,
         "media_clock": obs.clock_provenance,
@@ -665,6 +745,159 @@ def _current_run(store: LocalStorageService, match_id: str, job_id: str) -> Dict
 
 
 # ---------------------------------------------------------------------------------------------------------------
+# Phase 8A: multi-cue features, tracklet quality and historical retrieval (extended runs only; read-only)
+# ---------------------------------------------------------------------------------------------------------------
+def _track_observations(store: LocalStorageService, match_id: str, job_id: str):
+    import pandas as pd
+
+    from .canonical_store import load_job_observations
+    from .multicue import TrackObservations
+
+    obs = load_job_observations(store, match_id, job_id)
+    out = store.get_job_output_dir(match_id, job_id)
+    df = pd.read_parquet(out / STAGE9, columns=["frame_id", "track_id", "x1", "y1", "x2", "y2", "is_synthetic"])
+    df = df[~df["is_synthetic"].astype(bool)].sort_values(["track_id", "frame_id"])
+    tracks = {}
+    for tid, grp in df.groupby("track_id", sort=True):
+        frames = grp["frame_id"].to_numpy(dtype=np.int64)
+        seconds = np.asarray([obs.clock.seconds(int(f)) for f in frames], dtype=float) if obs.clock is not None \
+            else frames.astype(float) / 30.0
+        tracks[f"trk_{int(tid):04d}"] = TrackObservations(frames, seconds, grp[["x1", "y1", "x2", "y2"]].to_numpy(float))
+    meta = store.get_video_metadata(match_id)
+    frame_size = (int(getattr(meta, "width", 0) or 0), int(getattr(meta, "height", 0) or 0)) if meta else (0, 0)
+    clock_verified = (obs.clock_provenance or {}).get("status") == "DECODER_PTS_VERIFIED"
+    return obs, tracks, frame_size, clock_verified
+
+
+def _evidence_samples(store: LocalStorageService, match_id: str, job_id: str) -> Tuple[Dict[str, list], Optional[str]]:
+    from .evidence_access import load_evidence, output_directory
+    from .memory_sources import load_tracklet_evidence
+
+    evidence, stale = load_evidence(store, match_id, job_id, "samples")
+    if evidence is None:
+        return {}, "EVIDENCE_NOT_INITIALIZED"
+    if stale:
+        return {}, "EVIDENCE_STALE"
+    loaded, _ = load_tracklet_evidence(output_directory(store, match_id, job_id), evidence,
+                                       {t.tracklet_id for t in evidence.tracklets}, {})
+    samples: Dict[str, list] = {}
+    for item, feat in loaded:
+        if feat is not None:
+            samples.setdefault(item["tracklet_id"], []).append((item, feat))
+    for rows in samples.values():
+        rows.sort(key=lambda r: (r[0].get("timestamp_seconds", 0.0), r[0].get("sample_id", "")))
+    return samples, None
+
+
+def compute_tracklet_quality(store: LocalStorageService, match_id: str, job_id: str,
+                             human_issues: Optional[Dict[str, List[Dict[str, Any]]]] = None) -> Dict[str, Any]:
+    """Read-only, non-destructive tracklet quality diagnostics for every Stage 9 tracklet of a job."""
+    from .multicue import tracklet_quality
+
+    obs, tracks, _, _ = _track_observations(store, match_id, job_id)
+    samples, evidence_problem = _evidence_samples(store, match_id, job_id)
+    eligible = set(samples)
+    out = {}
+    for tid in sorted(obs.tracklets):
+        if tid not in tracks:
+            continue
+        out[tid] = tracklet_quality(tracks[tid], [f for _, f in samples.get(tid, [])], tid in eligible,
+                                    human_issues=(human_issues or {}).get(node_key(job_id, tid), []))
+    return {"tracklets": out, "evidence_problem": evidence_problem}
+
+
+def _extended_inputs(store: LocalStorageService, match_id: str, job_id: str, nodes: Dict[str, NodeData],
+                     edges: List[EdgeData], rec_manifest: Dict[str, Any], config: GroupingConfig,
+                     human_issues: Dict[str, List[Dict[str, Any]]]):
+    from .multicue import (CAMERA_UNAVAILABLE_REASON, HISTORICAL_RETRIEVAL_VERSION, MULTICUE_ALGORITHM_VERSION,
+                           RELATIONSHIP_FEATURES_SCHEMA, SpatialScales, end_summary, fuse, historical_candidates,
+                           relationship_features, tracklet_quality)
+
+    started = time.perf_counter()
+    obs, tracks, frame_size, clock_verified = _track_observations(store, match_id, job_id)
+    samples, evidence_problem = _evidence_samples(store, match_id, job_id)
+    scales = config.spatial_scales or SpatialScales()
+    quality = {key: tracklet_quality(tracks[n.tracklet_id], [f for _, f in samples.get(n.tracklet_id, [])],
+                                     n.evidence_eligible, human_issues=human_issues.get(key, []))
+               for key, n in nodes.items() if n.tracklet_id in tracks}
+    hist_stats = {"enabled": False, "disabled_reason": "DISABLED_BY_CONFIGURATION"}
+    edges = list(edges)
+    if config.historical and config.historical.enabled:
+        spans = {n.tracklet_id: (n.first_genuine_seconds, n.last_genuine_seconds) for n in nodes.values()
+                 if n.evidence_eligible and n.first_genuine_seconds is not None and n.tracklet_id in samples}
+        existing = {(e.a.split("/", 1)[1], e.b.split("/", 1)[1]) for e in edges}
+        hist = historical_candidates(samples, spans, config.historical, existing_pairs=existing,
+                                     expected_checkpoint=rec_manifest.get("swin6_checkpoint_sha256"))
+        hist_stats = hist["stats"]
+        for c in hist["candidates"]:
+            edges.append(EdgeData(
+                a=node_key(job_id, c["source_tracklet_id"]), b=node_key(job_id, c["target_tracklet_id"]),
+                similarity=c["appearance_similarity"], rank=c["candidate_rank"], candidate_id=c["candidate_id"],
+                ambiguity_flag=bool(c["ambiguity_flag"]), genuine_gap_seconds=c["genuine_temporal_gap_seconds"],
+                valid_sample_count=c["valid_sample_count"], prototype_count=c["prototype_count"],
+                used_unmasked_fallback=bool(c["used_unmasked_fallback"]),
+                visibility_mask_status=c["visibility_mask_status"], retrieval_path="HISTORICAL",
+                appearance_detail={k: c.get(k) for k in ("best_exemplar_similarity", "median_pair_similarity",
+                                                         "medoid_similarity", "comparison_method")}))
+    ends: Dict[Tuple[str, str], Dict[str, Any]] = {}
+
+    def end(tid: str, which: str) -> Dict[str, Any]:
+        if (tid, which) not in ends:
+            ends[(tid, which)] = end_summary(tracks[tid], which, frame_size, scales) if tid in tracks else \
+                {"available": False, "missing_reason": "NO_GENUINE_OBSERVATIONS"}
+        return ends[(tid, which)]
+
+    def describe(n: NodeData) -> Dict[str, Any]:
+        clock = obs.clock
+        return {"tracklet_id": n.tracklet_id, "first_genuine_seconds": n.first_genuine_seconds,
+                "last_genuine_seconds": n.last_genuine_seconds,
+                "first_frame_seconds": clock.seconds(n.first_frame) if clock is not None else None,
+                "last_frame_seconds": clock.seconds(n.last_frame) if clock is not None else None}
+
+    quality_by_tid = {k.split("/", 1)[1]: v for k, v in quality.items()}
+    multicue = config.cue_profile == "MULTICUE_EXPERIMENTAL_V1"
+    for e in edges:
+        if e.a not in nodes or e.b not in nodes or e.similarity is None:
+            continue
+        na, nb = nodes[e.a], nodes[e.b]
+        if na.first_genuine_seconds is None or nb.first_genuine_seconds is None:
+            continue
+        early, late = (na, nb) if (na.first_genuine_frame, na.key) <= (nb.first_genuine_frame, nb.key) else (nb, na)
+        appearance = {"appearance_similarity": e.similarity, "valid_sample_count": e.valid_sample_count,
+                      "prototype_count": e.prototype_count, "used_unmasked_fallback": e.used_unmasked_fallback,
+                      "visibility_mask_status": e.visibility_mask_status, "ambiguity_flag": e.ambiguity_flag,
+                      **(e.appearance_detail or {})}
+        feats = relationship_features(appearance=appearance, earlier=describe(early), later=describe(late),
+                                      tail=end(early.tracklet_id, "tail"), head=end(late.tracklet_id, "head"),
+                                      clock_verified=clock_verified, retrieval_path=e.retrieval_path, scales=scales,
+                                      quality=quality_by_tid)
+        if multicue:
+            fusion = fuse(feats, config.cue_weights)
+            feats["fusion"] = fusion
+            e.score = fusion["ranking_score"]
+        else:
+            feats["fusion"] = None
+        e.features = feats
+    statuses: Dict[str, int] = {}
+    for q in quality.values():
+        statuses[q["status"]] = statuses.get(q["status"], 0) + 1
+    block = {"schema": RELATIONSHIP_FEATURES_SCHEMA, "algorithm_version": MULTICUE_ALGORITHM_VERSION,
+             "historical_version": HISTORICAL_RETRIEVAL_VERSION, "cue_profile": config.cue_profile,
+             "parameter_status": "UNCALIBRATED_HEURISTIC", "calibration_status": "NOT_CALIBRATED",
+             "clock_verified": clock_verified, "frame_size": list(frame_size),
+             "camera_motion": {"available": False, "reason": CAMERA_UNAVAILABLE_REASON},
+             "team": {"available": False, "reason": "NO_TRUSTED_TRACKLET_TEAM_LABELS"},
+             "jersey": {"available": False, "reason": "NO_JERSEY_NUMBER_RECOGNITION"},
+             "evidence_problem": evidence_problem,
+             "evidence_tracklets_with_features": len(samples), "historical": hist_stats,
+             "tracklet_quality_status_counts": dict(sorted(statuses.items())),
+             "tracklet_quality_review_required": sorted(k.split("/", 1)[1] for k, q in quality.items()
+                                                        if q["status"] == "REVIEW_REQUIRED"),
+             "feature_seconds": round(time.perf_counter() - started, 3)}
+    return edges, quality, block
+
+
+# ---------------------------------------------------------------------------------------------------------------
 # Persistent proposal store
 # ---------------------------------------------------------------------------------------------------------------
 class GroupingProposalService:
@@ -686,7 +919,7 @@ class GroupingProposalService:
         deps: Dict[str, Any] = {
             "schema_version": SCHEMA_VERSION, "algorithm": GROUPING_ALGORITHM,
             "algorithm_version": GROUPING_ALGORITHM_VERSION, "match_id": self.match_id, "job_id": job_id,
-            "mode": mode, "config": config.model_dump(mode="json"), "config_fingerprint": config.fingerprint(),
+            "mode": mode, "config": config.semantic_dump(), "config_fingerprint": config.fingerprint(),
             "reconciliation_run_id": run_id,
             "reconciliation_manifest_sha256": artifact_hash(run_dir / "manifest.json"),
             "stage_9_sha256": artifact_hash(out / STAGE9),
@@ -694,6 +927,12 @@ class GroupingProposalService:
             "media_timestamps_sha256": artifact_hash(out / MEDIA_TIMESTAMPS),
             "source_video_sha256": _job_source_video(self.store, self.match_id, job_id),
         }
+        if config.extended:   # Phase 8A: features read Stage 2b embeddings and versioned multi-cue semantics
+            from .multicue import HISTORICAL_RETRIEVAL_VERSION, MULTICUE_ALGORITHM_VERSION, RELATIONSHIP_FEATURES_SCHEMA
+
+            deps["stage_2b_sha256"] = artifact_hash(out / STAGE2B)
+            deps["multicue"] = {"schema": RELATIONSHIP_FEATURES_SCHEMA, "algorithm_version": MULTICUE_ALGORITHM_VERSION,
+                                "historical_version": HISTORICAL_RETRIEVAL_VERSION}
         if mode == "ASSISTED":
             _, _, canonical = _assisted_inputs(self.store, self.match_id, job_id)
             deps.update(canonical)
@@ -739,8 +978,13 @@ class GroupingProposalService:
         if mode == "ASSISTED":
             seeds, cannot, _ = _assisted_inputs(self.store, self.match_id, job_id)
             warnings, _ = _review_issues(self.store, self.match_id)
+        quality, multicue_block = None, None
+        if config.extended:
+            edges, quality, multicue_block = _extended_inputs(self.store, self.match_id, job_id, nodes, edges,
+                                                              rec_manifest, config, warnings)
+            multicue_block.pop("feature_seconds", None)   # timings never enter semantic content
         result = propose_groups(nodes, edges, config=config, mode=mode, cannot_links=cannot, seeds=seeds,
-                                node_warnings=warnings)
+                                node_warnings=warnings, extended=config.extended, tracklet_quality=quality)
         compute_seconds = time.perf_counter() - started
         after = self.dependencies(job_id, mode, config, run_id)
         if after != before:
@@ -751,7 +995,7 @@ class GroupingProposalService:
         content = {
             "schema_version": SCHEMA_VERSION, "proposal_run_id": run_id_out, "match_id": self.match_id,
             "job_id": job_id, "mode": mode, "algorithm": GROUPING_ALGORITHM,
-            "algorithm_version": GROUPING_ALGORITHM_VERSION, "config": config.model_dump(mode="json"),
+            "algorithm_version": GROUPING_ALGORITHM_VERSION, "config": config.semantic_dump(),
             "parameter_status": PARAMETER_STATUS, "calibration_status": "NOT_CALIBRATED", "shadow_mode": True,
             "authoritative": False, "auto_confirm_enabled": False,
             "dependencies": before,
@@ -760,6 +1004,8 @@ class GroupingProposalService:
                 "decision_state_revision", "evidence_manifest_sha256", "max_short_window_seconds", "ambiguity_margin",
                 "swin6_checkpoint_sha256")},
             "source_provenance": provenance,
+            **({"multicue": multicue_block,
+                "tracklet_quality": {k.split("/", 1)[1]: v for k, v in sorted(quality.items())}} if config.extended else {}),
             # ASSISTED: the authoritative identities that were respected (never modified) and open review issues
             # on their members, so a known warning stays visible even when no machine member is proposed.
             "authoritative_context": [
@@ -908,6 +1154,22 @@ class GroupingProposalService:
                             "effective_status": "STALE" if stale else g["status"],
                             "tracklet_ids": [m["tracklet_id"] for m in g["members"]]} for g in page],
                 "unresolved_tracklets": len(loaded["content"]["unresolved"])}
+
+    def list_relationships(self, run_id: str, *, tracklet_id: Optional[str] = None, decision: Optional[str] = None,
+                           retrieval_path: Optional[str] = None, limit: int = 200, offset: int = 0) -> Dict[str, Any]:
+        """Read-only explainability: every considered relationship with its decision, reasons, competitors and (in
+        extended runs) cue breakdown, fusion terms and retrieval path."""
+        loaded = self.load_run(run_id)
+        rows = loaded["content"]["relationships"]
+        if tracklet_id:
+            rows = [r for r in rows if r["earlier"].endswith("/" + tracklet_id) or r["later"].endswith("/" + tracklet_id)]
+        if decision:
+            rows = [r for r in rows if r["decision"] == decision]
+        if retrieval_path:
+            rows = [r for r in rows if r.get("retrieval_path", "RECENT") == retrieval_path]
+        return {"proposal_run_id": run_id, "freshness": self.freshness(run_id, loaded["manifest"]),
+                "extended": "multicue" in loaded["content"], "total": len(rows), "limit": limit, "offset": offset,
+                "relationships": rows[offset: offset + limit]}
 
     def get_group(self, run_id: str, group_id: str) -> Dict[str, Any]:
         loaded = self.load_run(run_id)

@@ -1,6 +1,6 @@
 # SportsAlgo Canonical Player Identity Backend: Status
 
-Last updated: 2026-12-16 (Phase 7C: pilot revision 2, 26/204 labelled, frozen and evaluated → INSUFFICIENT_GROUND_TRUTH, 0 repeated players; more annotation required; holdout not available). Branch `semiautomated-workflow`; Phase 0 baseline `07cb9ed`.
+Last updated: 2026-12-17 (Phase 8A COMPLETED: reliability-aware multi-cue relationships, tracklet quality diagnostics and bounded historical retrieval; experimental, opt-in; accuracy NOT_MEASURED). Branch `semiautomated-workflow`; Phase 0 baseline `07cb9ed`.
 Update this file whenever a plan task lands: task ID, commit, tests run, and result.
 
 ## Current phase
@@ -12,6 +12,19 @@ complete** (`57e81cb`); **Phase 3C complete** (`c5f5d5f`); **Phase 3D complete**
 **Phase 5 (canonical identity store) complete.** **Phase 6 (identity event APIs, event-first transactions, D4/D5/D8)
 complete.** **Phase 7A (first real persistent-ID video demonstration): COMPLETED** (preparation `9041adc`; completion audit
 §24.8–24.15).
+
+**Phase 8A (multi-cue Re-ID intelligence and extended identity retrieval): COMPLETED** (audit §28).
+- **New.** `src/identity/multicue.py` with the `relationship_features_v1` contract: appearance, temporal,
+  spatial/motion, boundary, scale, camera, team and jersey cues, each with availability, reliability and missing
+  reasons. It adds non-destructive tracklet quality diagnostics and bounded historical retrieval (> 30 s, ≤ 300 s,
+  capped, causal-safe).
+- **Opt-in.** The `MULTICUE_EXPERIMENTAL_V1` profile is opt-in through the existing grouping job and API, with two new
+  read-only GETs (relationships, tracklet quality).
+- **Legacy unchanged.** The appearance-only profile keeps its frozen fingerprints, run IDs and decisions (verified by
+  recomputing all 6 frozen baselines).
+- **Real data.** On three matches: 0 violations, deterministic; historical links selected at 33–68 s gaps.
+- **No camera, team or jersey data exists**, so those cues are explicitly unavailable.
+- **Accuracy:** NOT_MEASURED.
 
 **Phase 7C (blind ground truth and frozen grouping baselines): PARTIAL PILOT EVALUATED, ANNOTATION_REQUIRED**
 (audit §27.7–27.9).
@@ -223,6 +236,7 @@ D2, D3, D6, D10 and the newly found D13. No canonical store, no new write paths 
 - `REAL_MATCH_REID_ACCURACY = NOT_MEASURED`.
 - Visibility masks: 1,450 of 1,450 evidence samples are `ALL_ZERO_UNAVAILABLE` (unmasked fallback, flagged).
 - Tests at Phase 0 baseline: Python 315 passed; frontend 15 passed; `tsc -b` exit 0.
+- Tests after Phase 8A: Python **613 passed, 2 skipped**, 0 failed (575 s; confirmed in a second full run with `-rs`, 546 s). The 2 skips are the live GPU end-to-end tests (`TestLiveGpuIdentityE2E`, `TestLiveGpuPipelineE2E`), whose inputs `Video Testing (Yolo Versions)/Video_Testing_Day.mp4` and `…/YOLO26m/yolo26m.pt` are no longer present in the worktree. That untracked folder existed in earlier runs (both tests passed there) and was not touched by this work. Frontend unchanged (not re-run). `git diff --check` clean.
 - Tests after Phase 7C revision 2 (ingest fix): Python 602 passed, 0 failed, 778 s; the existing ingest test was strengthened with a trailing-space note, and fails without the fix. Frozen predictions verified; `git diff --check` clean.
 - Tests after Phase 7C evaluation step: focused `tests/test_grouping_baseline_evaluation.py` + `tests/test_identity_grouping.py` → 26 passed; frozen-prediction checksums verified; `git diff --check` clean. No production source change since `2b0c2d5`, so the full suite (602 passed there) was not re-run.
 - Tests after Phase 7C: Python 602 passed (594 + 8 new), 0 failed, 822 s. A first full run was interrupted at about 99% with no result and was re-run. `git diff --check` clean. Frontend not re-run (no frontend change).
@@ -307,6 +321,7 @@ Disconnected research implementations to reuse: `exp_det_track/candidate_generat
 | D21 | Render metadata isolated from identity dependency fingerprints | Done (see git log) | 8 tests (incl. negative control); real-route workspace validation; audit §25 |
 | 7B | Shadow-mode automatic group proposals | Done (see git log) | 18 tests (incl. validator + assignment negative controls); 3-match experiments; assisted demo; audit §26 |
 | 7C | Blind GT and frozen grouping baselines | Partial pilot frozen and evaluated (INSUFFICIENT_GROUND_TRUTH); ANNOTATION_REQUIRED | 8 tests; packs for Night Trial 4 (204) and Reference Night (513); audit §27 |
+| 8A | Multi-cue relationships, quality diagnostics, historical retrieval | Done (see git log) | 13 tests (incl. validator negative control); 3-match × 3-variant comparison; audit §28 |
 | 7 | GT and evaluation integration | Not started (annotation can start now) | — |
 | 8 | End-to-end validation | Not started | — |
 | 9 | Frontend integration | Not started | — |

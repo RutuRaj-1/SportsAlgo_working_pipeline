@@ -498,23 +498,18 @@ roster; a confirm action on a cannot-link pair stays disabled.
 
 ---
 
-## Next task (Phase 7C ANNOTATION_REQUIRED: human labels, then measured baseline, then Phase 4B)
+## Next task (Phase 8A DONE; next: Phase 8B automated backend integration)
 
-**Phase 7B — DONE (§26).** **Phase 7C — ANNOTATION_REQUIRED (§27).**
+**Phase 7C — partial pilot evaluated (§27).** **Phase 8A — DONE (§28).** The user changed the sequence: complete the
+functional backend and frontend first; long-video testing, annotation and accuracy work come later. Nothing is blocked
+on annotation.
 
-1. **Human (blocking).** The workflow has been exercised end to end on a 3/204 partial pilot (frozen
-   `gt_c25dddf3e4f2`, INSUFFICIENT_GROUND_TRUTH). Complete Night Trial 4: continue in the pack, import with
-   `--dataset-id` on a new revision (`POST …/new-revision`), check, freeze, evaluate.
-2. **Development.** Label the built Reference Night DEVELOPMENT pack (513 tasks, 21 batches). **Holdout:** obtain new,
-   unseen footage; `match_88443e23` was rejected as a re-encoded copy of the DEVELOPMENT video (§27.8).
-3. **Then Phase 4B (multi-cue), only with a measured baseline.** Target the dominant failure stage from §27
-   attribution:
-   - `CORRECT_CANDIDATE_NOT_RETRIEVED` / `RANKED_TOO_LOW` → retrieval and ranking cues;
-   - `AMBIGUOUS_COMPETITOR` / `SIMILARITY_BELOW_THRESHOLD` → appearance discrimination plus spatial and motion
-     continuity;
-   - `CONTAMINATED_TRACKLET` → tracklet segmentation;
-   - `ASSIGNMENT_CONFLICT` → assignment cost design.
-
-   Evaluate on DEVELOPMENT only and keep the HOLDOUT sealed.
+- **Phase 8B (next).** Automated backend orchestration: evidence → reconciliation → grouping (legacy / multi-cue /
+  historical) → review, reusing the `igj_` / `irj_` / `ipg_` jobs and the existing APIs, with no new worker framework.
+  Then frontend integration of proposals, cue explanations and quality diagnostics.
+- **Kept for later evaluation.** The frozen Phase 7B baselines (§27.3) and the ground-truth revisions
+  (`gt_c25dddf3e4f2`, `gt_500dee8d86a2`). Compare LEGACY against MULTICUE on the same frozen data once same-player
+  pairs exist. Weights stay UNCALIBRATED until then.
+- **Still open.** A HOLDOUT needs new footage (§27.8); RI1 (§24.14).
 
 **Performance follow-up (Phase 10).** `PlayerIdentityMemory._load` re-verifies about 2,900 dependency files on every candidate page (90 s for the night overlay map).

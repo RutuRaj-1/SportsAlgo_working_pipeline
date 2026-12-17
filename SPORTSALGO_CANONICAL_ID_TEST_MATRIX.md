@@ -481,6 +481,24 @@ fixture helper is used only for setup rows that a scenario does not exercise (le
 | `test_unassisted_provenance_detects_assisted_runs` | assisted and reviewed-run provenance rejected as baseline | Pass |
 | `test_ingest_freeze_and_evaluate_without_touching_predictions` | invalid exports rejected; idempotent DRAFT ingestion, including notes with trailing spaces (§27.10 regression); DRAFT never evaluated; FROZEN measured as UNASSISTED_BASELINE; deterministic; proposals, reviews and canonical untouched; frozen dataset not editable | Pass |
 
+### Phase 8A: Multi-cue relationships and historical retrieval (`tests/test_multicue.py`, 13)
+
+| Test | Pass condition | Result |
+|---|---|---|
+| `test_legacy_profiles_keep_frozen_fingerprints_and_semantics` | frozen full fingerprints; no new keys in the legacy dump; multi-cue opt-in is distinct and round-trips | Pass |
+| `test_multicue_with_zero_extra_weights_reproduces_the_appearance_baseline` | same decisions, margins and groups; legacy content has no Phase 8A keys | Pass |
+| `test_missing_cues_stay_unavailable_and_are_never_invented` | unavailable cues have score `None` and a reason; fusion lists them as missing; no appearance → no score | Pass |
+| `test_velocity_uses_media_time_and_extraction_is_deterministic` | velocity follows media seconds (variable frame rate), deterministic; too few observations → unavailable; unknown frame size → no boundary | Pass |
+| `test_motion_and_spatial_cues_are_camera_dependent_soft_evidence` | CAMERA_DEPENDENT flag, reliability ≤ 0.5, camera cue unavailable, fused score stays near appearance | Pass |
+| `test_temporal_ordering_copresence_and_appearance_floor_hold_for_any_score` | co-present → filtered even at score 1.5; appearance below the floor filtered | Pass |
+| `test_transitive_cannot_link_blocks_historical_chains_with_negative_control` | historical A-B-C blocked by the A–C cannot-link; with the validator disabled → 1 violation | Pass |
+| `test_quality_and_contamination_warnings_propagate_without_changing_membership` | TRACKLET_QUALITY_WARNING → REVIEW_REQUIRED, membership unchanged; diagnostics flag discontinuity, scale, inconsistency, human issue | Pass |
+| `test_extended_ranking_is_deterministic_under_input_reordering` | identical output under shuffling | Pass |
+| `test_historical_retrieval_finds_long_gaps_within_bounds_without_future_leakage` | 55 s and 38 s gaps found; beyond horizon excluded; targets always earlier; caps and top-k; CAUSAL as_of | Pass |
+| `test_historical_retrieval_refuses_incompatible_feature_spaces_and_is_off_by_default` | mixed or unexpected checkpoint → disabled; default off | Pass |
+| `test_store_multicue_run_is_deterministic_non_authoritative_and_stales_on_embeddings` | reuse and recompute identical; no audit, canonical, memory or gallery change; reads write nothing; Stage 2b change stales only the extended run | Pass |
+| `test_api_selects_profiles_and_exposes_read_only_explanations` | POST with cue_profile and historical; relationships, tracklet-quality and run GETs write nothing; legacy POST gives a different run | Pass |
+
 ### Phase 7: Evaluation
 
 | ID | Type | Test | Pass condition |

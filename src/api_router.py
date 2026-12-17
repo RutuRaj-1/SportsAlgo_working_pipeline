@@ -2337,6 +2337,10 @@ class GroupingProposalRequest(BaseModel):
     configuration: Optional[Dict[str, Any]] = None
     reconciliation_run_id: Optional[str] = None
     sync: bool = False
+    # Phase 8A (additive; defaults = appearance-only baseline)
+    cue_profile: str = "LEGACY_APPEARANCE_ONLY"
+    cue_weights: Optional[Dict[str, Any]] = None
+    historical_retrieval: Optional[Dict[str, Any]] = None
 
 
 @router.post("/matches/{match_id}/jobs/{job_id}/identity/grouping-proposals")
@@ -2354,7 +2358,8 @@ def submit_grouping_proposals(match_id: str, job_id: str, payload: Optional[Grou
     try:
         job_req = grouping_jobs.GroupingJobRequest(
             mode=req.mode, profile=req.profile, reconciliation_run_id=req.reconciliation_run_id,
-            configuration=GroupingConfig(**req.configuration) if req.configuration else None)
+            configuration=GroupingConfig(**req.configuration) if req.configuration else None,
+            cue_profile=req.cue_profile, cue_weights=req.cue_weights, historical_retrieval=req.historical_retrieval)
     except (ValidationError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     store = get_local_store()
@@ -2405,6 +2410,46 @@ def list_grouping_proposal_groups(match_id: str, proposal_run_id: str, status: O
             proposal_run_id, status=status, limit=limit, offset=offset)
     except StorageError as exc:
         raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/identity/grouping-proposals/runs/{proposal_run_id}/relationships")
+def list_grouping_proposal_relationships(match_id: str, proposal_run_id: str, tracklet_id: Optional[str] = Query(None),
+                                         decision: Optional[str] = Query(None),
+                                         retrieval_path: Optional[str] = Query(None),
+                                         limit: int = Query(200, ge=1, le=5000), offset: int = Query(0, ge=0)):
+    """Read-only (Phase 8A): relationship decisions, reasons, competitors and, in multi-cue / historical runs, the
+    cue-level breakdown (availability, reliability, missing reasons, fusion terms) and RECENT/HISTORICAL path."""
+    from src.identity.grouping import GroupingProposalService
+
+    try:
+        return GroupingProposalService(match_id, store=get_local_store()).list_relationships(
+            proposal_run_id, tracklet_id=tracklet_id, decision=decision, retrieval_path=retrieval_path,
+            limit=limit, offset=offset)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/identity/tracklet-quality")
+def get_tracklet_quality_diagnostics(match_id: str, job_id: str, status: Optional[str] = Query(None)):
+    """Read-only (Phase 8A): non-destructive tracklet quality diagnostics (UNCALIBRATED_HEURISTIC flags; an appearance
+    change is never declared an identity switch). Computed on request; nothing is written."""
+    from src.identity.grouping import compute_tracklet_quality
+
+    store = get_local_store()
+    try:
+        store.get_job(job_id, match_id=match_id)
+        result = compute_tracklet_quality(store, match_id, job_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+    rows = result["tracklets"]
+    counts: Dict[str, int] = {}
+    for q in rows.values():
+        counts[q["status"]] = counts.get(q["status"], 0) + 1
+    if status:
+        rows = {k: v for k, v in rows.items() if v["status"] == status}
+    return {"match_id": match_id, "job_id": job_id, "parameter_status": "UNCALIBRATED_HEURISTIC",
+            "status_counts": dict(sorted(counts.items())), "evidence_problem": result["evidence_problem"],
+            "tracklets": rows}
 
 
 @router.get("/matches/{match_id}/identity/grouping-proposals/runs/{proposal_run_id}/groups/{group_id}")
