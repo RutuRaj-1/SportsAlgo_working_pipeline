@@ -114,8 +114,27 @@ def _on_startup_recover_jobs():
         print("[WARN] Startup identity projection recovery failed:", exc)
 
 
+@app.on_event("startup")
+def _on_startup_workflows():
+    """Phase 8B: resume RUNNING automated workflows (children are recovered by their own job recovery above)."""
+    if os.environ.get("SPORTSALGO_WORKFLOW_RUNNER", "1") == "0":
+        return
+    try:
+        from src.identity.workflows import get_workflow_runner
+
+        get_workflow_runner().start()
+    except Exception as exc:
+        print("[WARN] Workflow runner failed to start:", exc)
+
+
 @app.on_event("shutdown")
 def _on_shutdown_pipeline_runner():
+    try:
+        from src.identity.workflows import get_workflow_runner
+
+        get_workflow_runner().stop()
+    except Exception:
+        pass
     try:
         from src.pipeline import get_pipeline_runner
 

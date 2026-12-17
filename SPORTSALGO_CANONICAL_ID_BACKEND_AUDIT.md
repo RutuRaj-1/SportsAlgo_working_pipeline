@@ -2773,3 +2773,279 @@ frozen Phase 7B baselines and ground-truth revisions are untouched.
   prediction files match `SHA256SUMS`; the ground-truth revisions `gt_c25dddf3e4f2` (rev 1) and `gt_500dee8d86a2`
   (rev 2) are FROZEN and VERIFIED; the Phase 7A audit is unchanged (8 records); the real store has no audit log.
   Experiments ran on the Phase 7B scratch copies only (results in `%USERPROFILE%\SportsAlgo_demos\phase8a_reports`).
+
+## 29. Phase 8B (2026-12-17): automated match workflow and machine-proposed identity videos
+
+Backend orchestration phase. One persistent, match-scoped workflow chains the existing jobs from an upload (or an
+existing completed CV job) to a published proposal video. Processing completion is reported separately from identity
+verification: a completed workflow is `READY_FOR_OPTIONAL_REVIEW`, never VERIFIED. No identity event is created, nothing
+is auto-confirmed, `MatchCalibrator` stays `NOT_CALIBRATED`, and **real-match Re-ID accuracy stays NOT_MEASURED**.
+
+### 29.1 YOLO assets investigation (§3)
+
+- **Configured vs. present.**
+  - `PLAYER_MODEL_PATH` points at `models/yolo26l.pt`, which does not exist.
+  - The model registry recommends `Video Testing (Yolo Versions)/Models/YOLO26m/yolo26m.pt`. That untracked,
+    gitignored folder had been removed from the worktree (it was not touched by earlier phases), so
+    `resolve_verified_detector(None)` fell back to the repository-root `yolov8m.pt` with only a note.
+- **Restore.** `yolo26m.pt` was found in a sibling SportsAlgo project folder. Its SHA-256 `401cea9a…0745d0b7` equals
+  the `detector_sha256` recorded by every existing CV job, so it was copied back non-destructively. The file is
+  gitignored (`*.pt`); nothing was downloaded or substituted.
+- **Still missing.** `Video_Testing_Day.mp4` was not found anywhere under the SportsAlgo folders, so the two live GPU
+  end-to-end tests still skip honestly.
+- **Preflight.** Missing models are now an explicit preflight result rather than a silent fallback:
+  - `MISSING_MODEL`;
+  - `DETECTOR_SUBSTITUTION_REQUIRES_EXPLICIT_CHOICE` when only a non-recommended detector is available (the request
+    must name it in `cv.detector_model_path`).
+  A completed CV job never needs a detector: downstream processing is not blocked by fresh-video assets.
+
+### 29.2 Architecture and reuse
+
+- **`src/identity/workflows.py` (new).** Persistent workflow records at
+  `matches/<m>/workflows/<wf>/workflow.json` plus an append-only `events.jsonl`. Each record holds:
+  - identity: ID, match, source CV job and source video SHA;
+  - configuration: the request, its semantic configuration and fingerprint, and the stage plan;
+  - per stage: status, outcome, child job ID, child progress and duration;
+  - execution: the children list, outputs, failure (stage, code, message, `retry_eligible`), attempts and
+    `stale_recoveries`;
+  - review readiness and `authoritative_events_created` (always 0).
+- **Stages.** UPLOADED/PREFLIGHT → INPUT_ANALYSIS → CV_QUEUED → CV_RUNNING → TRACKLETS_READY → EVIDENCE_RUNNING →
+  MEMORY_RUNNING → RECONCILIATION_RUNNING → GROUPING_RUNNING → PROPOSALS_READY → PREVIEW_RENDERING → COMPLETED.
+  Terminal states: FAILED, RECOVERY_REQUIRED, CANCELLED. Starting from a CV job skips the input and CV stages;
+  RAW_TRACKING skips every identity stage (TRACKLETS_READY → PREVIEW_RENDERING).
+- **Reused, not reimplemented.** Every child goes through an existing submission service:
+  - input analysis and CV: the `/process` body, factored into `_submit_cv_processing` and registered as a port;
+  - evidence: `generation_jobs.submit`;
+  - memory: reconciliation `ensure_prerequisites`;
+  - reconciliation: `reconciliation_jobs.submit`;
+  - grouping: `grouping_jobs.submit`;
+  - rendering: new `irv_` jobs on the same store, dispatcher, worker, ownership locks and startup recovery (lane
+    `render`; no GPU slot).
+  No Redis, Celery or in-memory-only framework was added.
+- **Non-blocking orchestration.** `advance()` takes a per-workflow lock with timeout 0 and never waits on a child: it
+  submits or polls and returns. `WorkflowRunner` (a daemon thread in the API process, disabled in tests with
+  `SPORTSALGO_WORKFLOW_RUNNER=0`) ticks every active workflow, so the orchestrator never holds a worker slot that its
+  child needs. Manual endpoints remain unchanged.
+- **Crash safety.**
+  - Child IDs are deterministic: the submit services dedupe, and an existing CV job created after the workflow is
+    adopted.
+  - A crash between child creation and stage publication re-adopts the same child (`DEDUPLICATED`) instead of
+    creating a second one.
+  - Restart recovery uses the existing `recover_jobs` (interrupted children are requeued) plus `active_workflows`.
+
+### 29.3 Profiles (§7)
+
+- **Profiles.** `RAW_TRACKING`, `APPEARANCE_ONLY` (default), `EXPERIMENTAL_MULTICUE`,
+  `EXPERIMENTAL_MULTICUE_HISTORICAL` and `ASSISTED_IDENTITY_PROCESSING`, plus `grouping_profile`
+  (CONSERVATIVE/EXPLORATORY), cue weights, historical settings, CV settings and render settings.
+- **Mapping.** `WorkflowRequest.grouping_job_request()` maps a profile onto the existing `GroupingJobRequest`:
+  - the multicue profiles set `cue_profile=MULTICUE_EXPERIMENTAL_V1`;
+  - `_HISTORICAL` additionally sets `historical_retrieval.enabled`;
+  - ASSISTED sets `mode=ASSISTED`.
+  Experimental cues are never enabled implicitly.
+- **Fingerprints.** The workflow config fingerprint is recorded. The default request reproduces the frozen
+  CONSERVATIVE fingerprint `fdd8e567…`, and the demo's grouping child recorded the frozen EXPLORATORY fingerprint
+  `573501be…`.
+
+### 29.4 Proposal overlay and video outputs (§10–§13)
+
+- **Renderer.** One renderer (`render_overlay.py`) has three mapping modes:
+  - **RAW:** no identity map.
+  - **PROPOSED:** labels from one proposal run:
+    - `G001 | PROPOSED` and `G001 | REVIEW REQUIRED`;
+    - assisted runs add `PROPOSED EXTENSION` and `HUMAN-LINKED MEMBER`;
+    - `MACHINE PROPOSAL` and `REAPPEAR +n.ns` on the second line;
+    - colour keyed by proposal group;
+    - HUD `Proposals: N groups | MACHINE, UNVERIFIED`;
+    - unresolved tracklets are `UNKNOWN`.
+    PROPOSED never shows VERIFIED or canonical P-numbers.
+  - **CANONICAL:** the existing canonical overlay.
+- **Run scoping.** G-labels belong to their proposal run: the overlay map records `proposal_run_id` and an
+  `identity_mapping_revision`.
+- **`src/identity/video_outputs.py` (new).** A registry at `matches/<m>/video_outputs/<job>/<rv_…>/{video.mp4,
+  provenance.json}` plus `latest_<mode>.json`, outside `outputs/` and outside `pipeline_manifest.json`. The legacy
+  `annotated_overlay.mp4` is therefore never overwritten, and D21 needs no exclusion list.
+- **Render ID.** `rv_` + SHA-256 of the dependencies: renderer version, Stage 9 SHA, source video SHA, render
+  config, plus either the proposal run ID, its content SHA and freshness, or the canonical mapping revision, plus the
+  overlay-map SHA.
+- **Publication.**
+  1. Render in a `.tmp_<rv>_*` staging directory under a non-blocking per-render lock (`RENDER_IN_PROGRESS` if held).
+  2. Transcode to H.264 (`libx264`, `yuv420p`, `+faststart`, `-fps_mode passthrough`) with imageio-ffmpeg 0.8.2,
+     copying source audio.
+  3. Verify the decoded frame count against video metadata.
+  4. Re-validate dependencies (`STALE_DEPENDENCY`).
+  5. `os.replace` the video into place.
+  6. Write `provenance.json` last as the publication marker.
+- **Media timing.** `media_timing` records `SOURCE_FRAME_RATE_PRESERVED` (verified CFR) or `NOMINAL_FPS_RETIMED`.
+- **Access.** Read APIs validate the render ID format, check integrity and serve only registry paths.
+
+### 29.5 APIs (§14)
+
+| Route | Notes |
+|---|---|
+| `GET /matches/{m}/workflows/preflight` | read-only diagnostics |
+| `POST /matches/{m}/workflows` | 202 CREATED/DEDUPLICATED/RESUMED, 200 REUSED_COMPLETED, 409 with preflight report |
+| `GET /matches/{m}/workflows`, `GET …/{wf}` | status, children, per-stage progress, failure, `retry_eligible`, `review_readiness`, `outputs_freshness` |
+| `POST …/{wf}/retry`, `POST …/{wf}/cancel` | retry from the failed/earliest invalid stage; cancel stops orchestration |
+| `GET/POST /matches/{m}/jobs/{j}/videos` | list with freshness/integrity; render request (job-backed, deduplicated) |
+| `GET …/videos/{rv}`, `GET …/videos/{rv}/download` | provenance; `video/mp4` from the registry only |
+
+- **Scoping.** Every GET is side-effect free (a test checks the file tree before and after). Unknown or foreign
+  jobs are rejected, with no fallback to another job.
+- **Error codes.**
+  - Preflight: `MISSING_SOURCE_VIDEO`, `MISSING_MODEL`, `DETECTOR_SUBSTITUTION_REQUIRES_EXPLICIT_CHOICE`,
+    `INSUFFICIENT_STORAGE`, `INCOMPATIBLE_SOURCE_JOB`.
+  - Input and CV: `INPUT_ANALYSIS_FAILED`, `CV_EXECUTION_FAILED`, `CV_SUBMISSION_UNAVAILABLE`,
+    `INCOMPATIBLE_ARTIFACTS`.
+  - Identity stages: `EVIDENCE_GENERATION_FAILED`, `MEMORY_RECOVERY_REQUIRED`, `RECONCILIATION_FAILED`,
+    `GROUPING_FAILED` / `GROUPING_INPUT_INCOMPATIBLE`, `RENDERING_FAILED`.
+  - Control: `CANCELLED`, `STALE_DEPENDENCIES`, `ORCHESTRATION_ERROR`.
+
+### 29.6 Defects found and fixed during the operational run
+
+1. **Degraded extended grouping could be published (Phase 8A defect).**
+   - With the source video unavailable, the evidence samples load as `EVIDENCE_STALE`/empty. A multicue or
+     historical run was still published with `historical.queries = 0` and no `disabled_reason`.
+   - Its run ID (dependencies) equals the healthy run's, so after the video returned it read as CURRENT and would be
+     reused indefinitely.
+   - **Fix:** extended grouping now refuses to publish without verified evidence, and the workflow reports
+     `GROUPING_FAILED` (retryable). Legacy appearance-only runs do not read samples and are unaffected.
+   - The fault-injection artifacts were moved, not deleted, to `quarantine_fault_injection/` in the demo workspace.
+     The healthy rerun produced the same run ID with 171 historical relationships.
+2. **Abandoned render staging.**
+   - A worker killed mid-render left a 392 MB `.tmp_rv_*` directory.
+   - **Fix:** the per-render staging lock lets the next renderer of that render ID sweep its abandoned staging
+     directories, including on the reuse path (published render or REUSED_COMPLETED job). A renderer that holds the
+     lock is never swept, and other render IDs are never touched.
+3. **Completed workflows could not report stale outputs.** `outputs_freshness` (CURRENT/STALE, read-only) was added.
+   An identical resubmission of a completed workflow with stale outputs starts a new execution
+   (`wf_…_<suffix>`) that reuses every still-valid stage.
+4. **Historical enumeration was a full scan per query.** It is now a sorted index with a binary-searched window,
+   walking back nearest-first and stopping at the cap (O(log N + cap)). Output is byte-identical: all 12 Phase 8A
+   multicue runs recompute identically. 3,000 synthetic tracklets finish in under 20 s with comparisons ≤ 60 per
+   query.
+
+### 29.7 Operational demonstration (Night Trial 4, `match_a09ff1b0/job_d64aec91`)
+
+Workspace: `%USERPROFILE%\SportsAlgo_demos\phase8b_workflow`, a clean copy of the original unassisted match (0 reviews).
+A separate uvicorn backend ran on that store (`SPORTSALGO_DATA_ROOT`), the workflow runner was enabled, and children ran
+in production worker subprocesses.
+
+- **Production request.** `APPEARANCE_ONLY` + `EXPLORATORY`, from the completed CV job, with H.264 and audio:
+  - submit 202 CREATED in 0.45 s;
+  - evidence REUSED and memory handled by the reconciliation prerequisite (it was STALE in the original);
+  - reconciliation 18.5 s, grouping 8.2 s, proposal check 0.06 s, render 292.6 s (frames 252 s + encode 30.5 s);
+  - total 320 s.
+  Output: 9 groups (4 PROPOSED, 5 REVIEW REQUIRED), 21 associated / 183 unresolved tracklets, render
+  `rv_7626eb36ff6a5d9dbd37`, 220.7 MB.
+- **Video verification.**
+  - Format: H.264 High, yuv420p, 1920×1066, 30 fps, AAC stereo audio copied, faststart.
+  - Frames: 3,103 decoded output frames = 3,103 source frames.
+  - Alignment: 264 of 304 sampled frames best match offset 0. All 40 samples that favoured ±1 fall on duplicated
+    source frames (source-neighbour difference 0.0 vs 2.28 for genuine neighbours; margin ≤ 0.027), so every
+    distinguishable frame aligns at 0.
+  - Labels: screenshots show `G001 | REVIEW REQUIRED` on #6 and #256 (same colour), `G004 | PROPOSED` on #2, #182
+    and #555, `REAPPEAR +n.ns`, `UNKNOWN / UNASSIGNED` for unresolved tracklets, the proposal HUD and no P-numbers.
+- **Profiles propagate.** Workflow group memberships equal the Phase 8A runs exactly:
+
+  | Profile | Groups | Phase 8A match |
+  |---|---|---|
+  | APPEARANCE_ONLY | 9 | identical |
+  | EXPERIMENTAL_MULTICUE | 7 | identical |
+  | EXPERIMENTAL_MULTICUE_HISTORICAL | 6 | identical (171 HISTORICAL relationships, 1 selected) |
+
+  The grouping job records `cue_profile` and the full `historical_retrieval` block.
+- **§18 exercises.**
+
+  | Exercise | Result |
+  |---|---|
+  | Duplicate while active | DEDUPLICATED (0.03 s) |
+  | Duplicate after completion | REUSED_COMPLETED (0.22 s), no new child jobs |
+  | Backend + worker killed mid-render | restart: `job_interrupted` → `job_requeued` → attempt 2 published; no earlier stage re-ran |
+  | Downstream failure (source video hidden at grouping) | RENDERING_FAILED (`MISSING_SOURCE_VIDEO`), retry eligible; retry re-ran only the render (same `irv_` job, attempt 2) |
+  | Dependency change (published proposal run removed) | `outputs_freshness=STALE`; resubmission → new execution, reconciliation REUSED_COMPLETED, only grouping + render re-ran |
+  | Cancellation during render | CANCELLED in 0.02 s; the shared child finished; retry adopted it (REUSED_COMPLETED, 0.38 s) |
+
+- **Store diff.** Before vs. after all exercises:
+  - 1,042 protected files are identical: Stage 1–9 outputs, `pipeline_manifest.json`, the input video, reviews,
+    roster, knowledge, references, preprocessing and CV job records.
+  - Changed: only the derived memory projection (rebuilt from STALE) and the reconciliation `latest_by_job`
+    pointer.
+  - Created: no canonical records and no audit log.
+- **Open it.** `start "" "%USERPROFILE%\SportsAlgo_demos\phase8b_workflow\store\matches\match_a09ff1b0\video_outputs\job_d64aec91\rv_7626eb36ff6a5d9dbd37\video.mp4"`
+  (PowerShell: `Invoke-Item "$env:USERPROFILE\SportsAlgo_demos\phase8b_workflow\store\matches\match_a09ff1b0\video_outputs\job_d64aec91\rv_7626eb36ff6a5d9dbd37\video.mp4"`).
+
+### 29.8 Fresh-video CV smoke test (§19)
+
+- **Input.** A 15 s excerpt of Night Trial 4 (450 frames, re-encoded H.264) uploaded as a new match `match_8921e210`.
+  The footage is not unseen; it is a fresh CV execution on a new upload.
+- **Preflight.** READY, with the restored detector (SHA `401cea9a…`) and the Swin6 checkpoint.
+- **Run.** One `POST /workflows` (no source job) ran end to end in 189 s:
+  - input analysis (the upload's own analysis was adopted) 2.5 s;
+  - GPU CV (`deep_eiou_swin6`, yolo26m, RTX 4060) 99.0 s;
+  - GPU evidence 24.4 s;
+  - reconciliation 6.1 s, grouping 4.1 s, render 52.6 s.
+- **Output.** 47 tracklets, 3 groups (all REVIEW REQUIRED); MP4 450/450 frames, aligned, H.264 + AAC.
+- **Resources.** Peak python working set 3.0 GiB; GPU peak 2,049 MiB.
+
+### 29.9 Phase 7A compatibility (§20)
+
+On a copy of the Phase 7A store, an `ASSISTED_IDENTITY_PROCESSING` workflow and a CANONICAL render ran in process
+through the production worker entry point. The 7A state is unchanged:
+- the audit: 8 records, SHA `902d16e7…`;
+- P1–P4: the same `cid_…`, numbers and PROVISIONAL states;
+- 3 active cannot-links;
+- canonical projection revision `7d42ede4…` and memory revision `9a67264e…`;
+- `identity_review_issues.json` (RI1) unchanged.
+
+The only file rewritten was the reconciliation `latest_by_job` pointer: the timestamp changed and the run is
+identical. On tracklet #178 the same frame shows `G003 | HUMAN-LINKED MEMBER` (PROPOSED) and `P1 | UNVERIFIED`
+(CANONICAL), and the machine extension #4 shows `G003 | PROPOSED EXTENSION`. The original 7A store is byte-identical
+(1,171 files).
+
+**Wording nit (not changed):** the authoritative member's second line reads `MACHINE PROPOSAL`, which names the overlay
+mode. Changing renderer text requires a renderer version bump, which marks all published renders STALE.
+
+### 29.10 Performance (§23)
+
+| Measure | Value |
+|---|---|
+| Submission latency | 0.15–0.55 s CREATED; 1.2–1.7 s when the request synchronously walks reuse checks |
+| Duplicate / completed reuse | 0.03 s / 0.22 s |
+| Child start latency (submit → worker start) | 3.6–6.6 s (worker subprocess start-up) |
+| Overlay mapping (204 tracklets) | 0.06 s |
+| Render, 103 s 1080p clip | 234–273 s frames + 30–44 s encode (≈ 2.7× real time on CPU) |
+| Peak RAM / GPU | downstream-only 1.34 GiB / 0 MiB; fresh CV 3.0 GiB / 2,049 MiB |
+| Output size | 219–221 MB per 103 s render (~17 Mb/s); workflow record ≈ 9–11 kB |
+
+The main demo used existing Stage 1–9 artifacts; only the §19 smoke test ran fresh CV.
+
+### 29.11 Limitations
+
+- **Rendering cost.** Rendering is CPU-bound and about 2.7× real time at 1080p. Long matches need the `scale`
+  setting or a GPU encoder.
+- **Cancellation.** Cancel does not kill shared children; the identity job layer has no cancel operation, and
+  children can serve several workflows.
+- **RAW_TRACKING.** It renders tracking only (PREFLIGHT → TRACKLETS_READY → PREVIEW_RENDERING); no identity stage
+  runs, so it produces no proposals.
+- **Single process.** One API process runs the runner; multi-host scheduling is out of scope.
+- **Not done.** Group-review APIs (8C), frontend changes and long-video testing were not started.
+
+### 29.12 Tests and data protection
+
+- **Tests.** `python -m pytest tests -q -p no:cacheprovider --ignore=tests/validation -rs` → **628 passed, 2 skipped**,
+  0 failed (811.8 s).
+  - The 15 new tests are in `tests/test_workflows.py`; the focused run with `tests/test_multicue.py` and
+    `tests/test_identity_grouping.py` gave 46 passed.
+  - The skips are `test_identity_workflow.py:461` (real video or checkpoints unavailable) and
+    `test_pipeline_integration.py:479` (local GPU checkpoints/video missing): `Video_Testing_Day.mp4` is still
+    absent.
+  - Frontend: unchanged and not re-run. `git diff --check` is clean.
+- **Data.**
+  - The 14,596 original match files and the 159 protected files (including the Swin6 checkpoint) are SHA-256
+    identical.
+  - The 27 frozen Phase 7B prediction files match `SHA256SUMS`, and both ground-truth revisions match their
+    checksums.
+  - The original Phase 7A store is byte-identical (1,171 files; audit `902d16e7…`, 8 records).
+  - All demos ran on copies under `%USERPROFILE%\SportsAlgo_demos\phase8b_workflow`. No video, screenshot, crop or
+    generated artifact is committed.

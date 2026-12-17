@@ -1,6 +1,6 @@
 # SportsAlgo Canonical Player Identity Backend: Status
 
-Last updated: 2026-12-17 (Phase 8A COMPLETED: reliability-aware multi-cue relationships, tracklet quality diagnostics and bounded historical retrieval; experimental, opt-in; accuracy NOT_MEASURED). Branch `semiautomated-workflow`; Phase 0 baseline `07cb9ed`.
+Last updated: 2026-12-17 (Phase 8B COMPLETED: automated match workflow and machine-proposed identity videos; no auto-confirmation; accuracy NOT_MEASURED). Branch `semiautomated-workflow`; Phase 0 baseline `07cb9ed`.
 Update this file whenever a plan task lands: task ID, commit, tests run, and result.
 
 ## Current phase
@@ -12,6 +12,33 @@ complete** (`57e81cb`); **Phase 3C complete** (`c5f5d5f`); **Phase 3D complete**
 **Phase 5 (canonical identity store) complete.** **Phase 6 (identity event APIs, event-first transactions, D4/D5/D8)
 complete.** **Phase 7A (first real persistent-ID video demonstration): COMPLETED** (preparation `9041adc`; completion audit
 §24.8–24.15).
+
+**Phase 8B (automated backend workflow and proposal video generation): COMPLETED** (audit §29).
+- **Workflow.** `src/identity/workflows.py` is a persistent, match-scoped workflow (`matches/<m>/workflows/`). It
+  starts from an upload or a completed CV job and chains the existing jobs: input analysis → CV → evidence → memory →
+  reconciliation → grouping → proposal video.
+  - It is non-blocking (a runner thread; children run in worker subprocesses) and idempotent
+    (CREATED/DEDUPLICATED/RESUMED/REUSED_COMPLETED).
+  - It is restart-safe and retries from the failed stage, with cancellation and `outputs_freshness`.
+  - Processing completion is `READY_FOR_OPTIONAL_REVIEW`; nothing is ever VERIFIED.
+- **Profiles.** RAW_TRACKING, APPEARANCE_ONLY (default, frozen fingerprints), EXPERIMENTAL_MULTICUE,
+  EXPERIMENTAL_MULTICUE_HISTORICAL and ASSISTED_IDENTITY_PROCESSING, all explicit.
+- **Videos.** `src/identity/video_outputs.py` provides a RAW / PROPOSED / CANONICAL registry (`video_outputs/`,
+  outside Stage outputs and the pipeline manifest, so D21 holds by construction). Renders are `irv_` jobs: H.264,
+  audio, atomic publication, frame-count verified, with provenance. PROPOSED labels are run-scoped `G001 | PROPOSED`
+  / `REVIEW REQUIRED`, never P-numbers.
+- **Real run (Night Trial 4).**
+  - One API request produced a verified 3,103-frame H.264 proposal video (9 groups) in 320 s.
+  - Multicue and historical profiles reproduce the Phase 8A groups exactly.
+  - Duplicate, restart, failure + retry, dependency change and cancel were all exercised.
+  - A 15 s fresh-video GPU CV smoke test ran end to end (189 s).
+  - The Phase 7A state is unchanged on a copy.
+- **Defects fixed.**
+  - Extended grouping could publish a degraded run when evidence was unavailable (a Phase 8A defect).
+  - Killed renders left staging directories.
+  - Historical enumeration was a full scan.
+- **Assets.** `yolo26m.pt` was restored from a sibling SportsAlgo folder after a checksum match with the CV job
+  records. `Video_Testing_Day.mp4` is still missing.
 
 **Phase 8A (multi-cue Re-ID intelligence and extended identity retrieval): COMPLETED** (audit §28).
 - **New.** `src/identity/multicue.py` with the `relationship_features_v1` contract: appearance, temporal,
@@ -236,6 +263,7 @@ D2, D3, D6, D10 and the newly found D13. No canonical store, no new write paths 
 - `REAL_MATCH_REID_ACCURACY = NOT_MEASURED`.
 - Visibility masks: 1,450 of 1,450 evidence samples are `ALL_ZERO_UNAVAILABLE` (unmasked fallback, flagged).
 - Tests at Phase 0 baseline: Python 315 passed; frontend 15 passed; `tsc -b` exit 0.
+- Tests after Phase 8B: Python **628 passed, 2 skipped**, 0 failed (613 + 15 new in `tests/test_workflows.py`; 812 s; run with `-rs`). The 2 skips are the live GPU end-to-end tests (`test_identity_workflow.py:461`, `test_pipeline_integration.py:479`). `yolo26m.pt` is restored, but `Video Testing (Yolo Versions)/Video_Testing_Day.mp4` is still missing. Frontend unchanged (not re-run). `git diff --check` clean.
 - Tests after Phase 8A: Python **613 passed, 2 skipped**, 0 failed (575 s; confirmed in a second full run with `-rs`, 546 s). The 2 skips are the live GPU end-to-end tests (`TestLiveGpuIdentityE2E`, `TestLiveGpuPipelineE2E`), whose inputs `Video Testing (Yolo Versions)/Video_Testing_Day.mp4` and `…/YOLO26m/yolo26m.pt` are no longer present in the worktree. That untracked folder existed in earlier runs (both tests passed there) and was not touched by this work. Frontend unchanged (not re-run). `git diff --check` clean.
 - Tests after Phase 7C revision 2 (ingest fix): Python 602 passed, 0 failed, 778 s; the existing ingest test was strengthened with a trailing-space note, and fails without the fix. Frozen predictions verified; `git diff --check` clean.
 - Tests after Phase 7C evaluation step: focused `tests/test_grouping_baseline_evaluation.py` + `tests/test_identity_grouping.py` → 26 passed; frozen-prediction checksums verified; `git diff --check` clean. No production source change since `2b0c2d5`, so the full suite (602 passed there) was not re-run.
@@ -275,7 +303,7 @@ D2, D3, D6, D10 and the newly found D13. No canonical store, no new write paths 
 | 7 | Canonical Identity Store | VERIFIED (fixtures + production API): event-sourced projection, global validation, persistence/recovery (Phase 5); production event writer and read APIs (Phase 6) | — |
 | 8 | Human Review and Governance | VERIFIED (fixtures): event-first transactions, torn-log protection, crash recovery A–F, job-scoped records; no real decisions yet | — |
 | 9 | GT and Re-ID Evaluation | VERIFIED (unit) / NOT MEASURABLE (real) | needs frozen GT |
-| 10 | API and Orchestration | PARTIAL (identity event + canonical read APIs done; overlay-map latency open) | D18 |
+| 10 | API and Orchestration | PARTIAL: identity event and canonical read APIs; automated match workflow + proposal/raw/canonical video registry (8B); overlay-map latency open | D18 |
 
 Disconnected research implementations to reuse: `exp_det_track/candidate_generator.py`,
 `exp_det_track/multi_cue_fusion.py`, `exp_det_track/identity_reconciliation.py`
@@ -322,6 +350,7 @@ Disconnected research implementations to reuse: `exp_det_track/candidate_generat
 | 7B | Shadow-mode automatic group proposals | Done (see git log) | 18 tests (incl. validator + assignment negative controls); 3-match experiments; assisted demo; audit §26 |
 | 7C | Blind GT and frozen grouping baselines | Partial pilot frozen and evaluated (INSUFFICIENT_GROUND_TRUTH); ANNOTATION_REQUIRED | 8 tests; packs for Night Trial 4 (204) and Reference Night (513); audit §27 |
 | 8A | Multi-cue relationships, quality diagnostics, historical retrieval | Done (see git log) | 13 tests (incl. validator negative control); 3-match × 3-variant comparison; audit §28 |
+| 8B | Automated workflow and proposal videos | Done (see git log) | 15 tests (incl. crash-adoption negative control); Night Trial 4 workflow + §18 exercises; fresh-video smoke; 7A compatibility; audit §29 |
 | 7 | GT and evaluation integration | Not started (annotation can start now) | — |
 | 8 | End-to-end validation | Not started | — |
 | 9 | Frontend integration | Not started | — |
@@ -339,3 +368,5 @@ Disconnected research implementations to reuse: `exp_det_track/candidate_generat
 3. Optional: inspect `proposal_review_pack/index.html` in the Phase 7A workspace (machine proposals; accept only via
    identity events).
 4. Decide whether to remove the dead `src/identity.py` (D11).
+5. Optional: restore `Video Testing (Yolo Versions)/Video_Testing_Day.mp4` (not found under the SportsAlgo folders) to
+   re-enable the two live GPU end-to-end tests; `yolo26m.pt` is already restored and checksum-verified (audit §29.1).

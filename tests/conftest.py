@@ -9,3 +9,5 @@ verify the production default.
 import os
 
 os.environ.setdefault("SPORTSALGO_ALLOW_SYNC_IDENTITY", "1")
+# Phase 8B: tests drive workflows explicitly; the background workflow runner thread stays off under pytest.
+os.environ.setdefault("SPORTSALGO_WORKFLOW_RUNNER", "0")

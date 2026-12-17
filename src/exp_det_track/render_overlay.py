@@ -141,6 +141,9 @@ def identity_box_color(id_info: Optional[Dict[str, Any]], identity_active: bool,
         return _canonical_color(str(id_info["canonical_identity_id"]))
     if status == "AMBIGUOUS":
         return _AMBIGUOUS_COLOR
+    if status in PROPOSAL_STATUSES and id_info.get("proposal_group_id"):
+        # Phase 8B: machine proposal groups get their own colour space (never a canonical / roster colour).
+        return _canonical_color("proposal:" + str(id_info["proposal_group_id"]))
     if status == "CANDIDATE":
         return (220, 175, 45)
     if identity_active:
@@ -148,7 +151,10 @@ def identity_box_color(id_info: Optional[Dict[str, Any]], identity_active: bool,
     return _track_color(track_id)
 
 
-_IDENTITY_DRAW_RANK = {"VERIFIED": 2, "PROVISIONAL": 2, "AMBIGUOUS": 2, "CANDIDATE": 1}
+# Phase 8B machine-proposal overlay statuses (PROPOSED video mode). Never VERIFIED, never a canonical P-number.
+PROPOSAL_STATUSES = ("PROPOSED", "PROPOSED_REVIEW_REQUIRED", "PROPOSED_EXTENSION", "PROPOSAL_AUTHORITATIVE_MEMBER")
+_IDENTITY_DRAW_RANK = {"VERIFIED": 2, "PROVISIONAL": 2, "AMBIGUOUS": 2, "CANDIDATE": 1,
+                       **{status: 2 for status in PROPOSAL_STATUSES}}
 
 
 def identity_draw_order(rows: List[Any], identity_tracks: Dict[str, Any]) -> List[Any]:
@@ -179,6 +185,13 @@ def identity_label_lines(id_info: Optional[Dict[str, Any]], track_id: int, conf:
         return f"P{number} | UNVERIFIED", f"TRACKLET ID: #{track_id} | PROVISIONAL{reapp_tag}"
     if id_status == "AMBIGUOUS" and id_info:
         return f"P{number}? | CONFLICT", f"TRACKLET ID: #{track_id} | AMBIGUOUS - NEEDS REVIEW"
+    if id_status in PROPOSAL_STATUSES and id_info:
+        label = id_info.get("proposal_label") or "G?"
+        gap_s = id_info.get("gap_seconds")
+        reapp_tag = (f" | REAPPEAR +{float(gap_s):.1f}s" if id_info.get("is_reappearance") and gap_s is not None else "")
+        text = {"PROPOSED": "PROPOSED", "PROPOSED_REVIEW_REQUIRED": "REVIEW REQUIRED",
+                "PROPOSED_EXTENSION": "PROPOSED EXTENSION", "PROPOSAL_AUTHORITATIVE_MEMBER": "HUMAN-LINKED MEMBER"}[id_status]
+        return f"{label} | {text}", f"TRACKLET ID: #{track_id} | MACHINE PROPOSAL{reapp_tag}"
     if id_status == "CANDIDATE" and id_info:
         cand_lbl = id_info.get("candidate_label") or "Match"
         sim_val = id_info.get("candidate_similarity")
@@ -535,7 +548,9 @@ def render(
     identity_tracks: Dict[str, Dict[str, Any]] = (identity_overlay or {}).get("tracks", {}) if identity_overlay else {}
     identity_active = identity_overlay is not None
     identity_hud = (
-        f"Canon.: {identity_overlay.get('verified_tracklets_count', 0)} trk / {identity_overlay.get('verified_players_count', 0)} plr"
+        (f"Proposals: {identity_overlay.get('proposal_groups_count', 0)} groups | MACHINE, UNVERIFIED"
+         if identity_overlay.get("mapping_mode") == "PROPOSED" else
+         f"Canon.: {identity_overlay.get('verified_tracklets_count', 0)} trk / {identity_overlay.get('verified_players_count', 0)} plr")
         if identity_overlay is not None
         else None
     )

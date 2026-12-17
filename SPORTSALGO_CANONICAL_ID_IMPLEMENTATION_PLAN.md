@@ -498,18 +498,22 @@ roster; a confirm action on a cannot-link pair stays disabled.
 
 ---
 
-## Next task (Phase 8A DONE; next: Phase 8B automated backend integration)
+## Next task (Phase 8B DONE; next: Phase 8C group review APIs)
 
-**Phase 7C — partial pilot evaluated (§27).** **Phase 8A — DONE (§28).** The user changed the sequence: complete the
-functional backend and frontend first; long-video testing, annotation and accuracy work come later. Nothing is blocked
-on annotation.
+**Phase 8A — DONE (§28). Phase 8B — DONE (§29).**
+- **What 8B provides.** A match-scoped workflow (`src/identity/workflows.py`) chains input analysis → CV → evidence →
+  memory → reconciliation → grouping → proposal video (`src/identity/video_outputs.py`, `irv_` jobs). It is
+  persistent, idempotent and recoverable, and it reports processing completion separately from verification.
 
-- **Phase 8B (next).** Automated backend orchestration: evidence → reconciliation → grouping (legacy / multi-cue /
-  historical) → review, reusing the `igj_` / `irj_` / `ipg_` jobs and the existing APIs, with no new worker framework.
-  Then frontend integration of proposals, cue explanations and quality diagnostics.
+- **Phase 8C (next; not started).** Group review APIs: accept, reject or split machine proposal groups through
+  identity events, scoped to a proposal run, never auto-confirming. Then frontend integration of workflows, proposal
+  videos, cue explanations and quality diagnostics.
 - **Kept for later evaluation.** The frozen Phase 7B baselines (§27.3) and the ground-truth revisions
-  (`gt_c25dddf3e4f2`, `gt_500dee8d86a2`). Compare LEGACY against MULTICUE on the same frozen data once same-player
-  pairs exist. Weights stay UNCALIBRATED until then.
-- **Still open.** A HOLDOUT needs new footage (§27.8); RI1 (§24.14).
+  (`gt_c25dddf3e4f2`, `gt_500dee8d86a2`). Weights stay UNCALIBRATED; real-match accuracy stays NOT_MEASURED.
+- **Still open.**
+  - A HOLDOUT needs new footage (§27.8).
+  - RI1 (§24.14).
+  - `Video_Testing_Day.mp4` is missing, so the 2 live GPU tests skip.
+  - Rendering is about 2.7× real time at 1080p on CPU (§29.10), which needs attention before long videos.
 
 **Performance follow-up (Phase 10).** `PlayerIdentityMemory._load` re-verifies about 2,900 dependency files on every candidate page (90 s for the night overlay map).

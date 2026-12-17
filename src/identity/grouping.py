@@ -816,6 +816,11 @@ def _extended_inputs(store: LocalStorageService, match_id: str, job_id: str, nod
     started = time.perf_counter()
     obs, tracks, frame_size, clock_verified = _track_observations(store, match_id, job_id)
     samples, evidence_problem = _evidence_samples(store, match_id, job_id)
+    if evidence_problem:
+        # Extended cues and historical retrieval read verified evidence samples. Publishing without them would yield a
+        # silently degraded run whose run ID (dependencies) is identical to the healthy one and would be reused later.
+        raise StorageConflictError(f"{evidence_problem}: verified evidence samples are unavailable (e.g. the source "
+                                   "video is missing or evidence is stale); extended grouping was not published.")
     scales = config.spatial_scales or SpatialScales()
     quality = {key: tracklet_quality(tracks[n.tracklet_id], [f for _, f in samples.get(n.tracklet_id, [])],
                                      n.evidence_eligible, human_issues=human_issues.get(key, []))

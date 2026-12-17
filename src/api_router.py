@@ -915,8 +915,29 @@ def get_match_video_metadata(match_id: str):
 
 @router.post("/matches/{match_id}/process")
 def process_match(match_id: str, payload: ProcessMatchRequest):
-    store = get_local_store()
     try:
+        return _submit_cv_processing(get_local_store(), match_id, payload)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+def _workflow_cv_submitter(store, match_id: str, settings) -> str:
+    """Phase 8B: the workflow CV stage uses exactly the /process submission logic (readiness gate, verified detector,
+    bounded single-GPU runner)."""
+    params = dict(settings.parameters or {})
+    if settings.detector_model_path:
+        params["detector_model_path"] = settings.detector_model_path
+    try:
+        body = _submit_cv_processing(store, match_id, ProcessMatchRequest(
+            pipeline_id=settings.pipeline_id, parameters=params or None,
+            acknowledge_warnings=settings.acknowledge_warnings))
+    except HTTPException as exc:
+        raise StorageConflictError(f"CV submission refused: {exc.detail}") from None
+    return body["job_id"]
+
+
+def _submit_cv_processing(store, match_id: str, payload: ProcessMatchRequest) -> Dict[str, Any]:
+    if True:  # body kept verbatim from the original /process route (shared by /process and workflows)
         match = store.get_match(match_id)
         video_abs = store.get_match_video_abs_path(match_id)
         video_meta = store.get_video_metadata(match_id)
@@ -1031,8 +1052,6 @@ def process_match(match_id: str, payload: ProcessMatchRequest):
             "hardware_profile": effective_cfg.hardware_profile.model_dump(mode="json"),
             "message": f"Processing job {job_dict['job_id']} queued on bounded single-GPU worker.",
         }
-    except StorageError as exc:
-        raise _handle_storage_error(exc)
 
 
 _RENDER_PROVENANCE_KEYS = (
@@ -2463,6 +2482,157 @@ def get_grouping_proposal_group(match_id: str, proposal_run_id: str, group_id: s
         raise _handle_storage_error(exc)
 
 
+# ---------------------------------------------------------------------------
+# Phase 8B: automated match-processing workflows and RAW / PROPOSED / CANONICAL video outputs
+# ---------------------------------------------------------------------------
+def _workflow_error(exc: Exception) -> HTTPException:
+    from src.identity.workflows import WorkflowPreflightError
+
+    if isinstance(exc, WorkflowPreflightError):
+        return HTTPException(status_code=409, detail={"code": "WORKFLOW_PREFLIGHT_BLOCKED", "preflight": exc.report})
+    return _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/workflows/preflight")
+def workflow_preflight(match_id: str, source_job_id: Optional[str] = Query(None),
+                       processing_profile: str = Query("APPEARANCE_ONLY"),
+                       detector_model_path: Optional[str] = Query(None)):
+    """Read-only readiness diagnostics (source video, models, storage, encoder, source-job compatibility)."""
+    from src.identity.workflows import CvSettings, WorkflowRequest, preflight
+
+    try:
+        req = WorkflowRequest(source_job_id=source_job_id, processing_profile=processing_profile,
+                              cv=CvSettings(detector_model_path=detector_model_path))
+    except (ValidationError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    try:
+        return preflight(get_local_store(), match_id, req)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.post("/matches/{match_id}/workflows")
+def start_match_workflow(match_id: str, payload: Dict[str, Any] = Body(default={})):
+    """Start (or reuse) an automated workflow: fresh CV from the uploaded video when ``source_job_id`` is omitted, or
+    downstream identity processing from that completed CV job. 202 CREATED/DEDUPLICATED/RESUMED, 200
+    REUSED_COMPLETED, 409 with the preflight report when blocked. Never creates identity events."""
+    from src.identity.workflows import WorkflowRequest, submit_workflow
+
+    try:
+        req = WorkflowRequest.model_validate(payload or {})
+    except (ValidationError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    try:
+        code, body = submit_workflow(get_local_store(), match_id, req)
+    except StorageError as exc:
+        raise _workflow_error(exc)
+    return JSONResponse(status_code=code, content=body)
+
+
+@router.get("/matches/{match_id}/workflows")
+def list_match_workflows(match_id: str):
+    from src.identity.workflows import list_workflows, status_view
+
+    store = get_local_store()
+    try:
+        store.get_match(match_id)
+        return {"match_id": match_id, "workflows": [status_view(store, w) for w in list_workflows(store, match_id)]}
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/workflows/{workflow_id}")
+def get_match_workflow(match_id: str, workflow_id: str):
+    """Read-only: stages, child jobs and their progress, durations, failure and retry eligibility, outputs."""
+    from src.identity.workflows import read_workflow, status_view
+
+    store = get_local_store()
+    try:
+        return status_view(store, read_workflow(store, match_id, workflow_id))
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.post("/matches/{match_id}/workflows/{workflow_id}/retry")
+def retry_match_workflow(match_id: str, workflow_id: str):
+    from src.identity.workflows import retry_workflow
+
+    try:
+        return retry_workflow(get_local_store(), match_id, workflow_id)
+    except StorageError as exc:
+        raise _workflow_error(exc)
+
+
+@router.post("/matches/{match_id}/workflows/{workflow_id}/cancel")
+def cancel_match_workflow(match_id: str, workflow_id: str):
+    from src.identity.workflows import cancel_workflow
+
+    try:
+        return cancel_workflow(get_local_store(), match_id, workflow_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/videos")
+def list_job_video_outputs(match_id: str, job_id: str):
+    """Read-only: RAW / PROPOSED / CANONICAL outputs of a CV job with provenance summary and freshness."""
+    from src.identity.video_outputs import encoder_status, list_outputs
+
+    store = get_local_store()
+    try:
+        store.get_job(job_id, match_id=match_id)
+        return {"match_id": match_id, "job_id": job_id, "encoder": encoder_status(),
+                "videos": list_outputs(store, match_id, job_id)}
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.post("/matches/{match_id}/jobs/{job_id}/videos")
+def request_job_video_output(match_id: str, job_id: str, payload: Dict[str, Any] = Body(...)):
+    """Submit a background render (``irv_`` job, render lane) for RAW, PROPOSED (needs proposal_run_id) or CANONICAL."""
+    from src.identity import generation_jobs
+    from src.identity.video_outputs import RenderRequest, submit
+
+    try:
+        req = RenderRequest.model_validate(payload)
+    except (ValidationError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    try:
+        code, body = submit(get_local_store(), match_id, job_id, req,
+                            enqueue=generation_jobs.get_identity_generation_runner().enqueue)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+    return JSONResponse(status_code=code, content=body)
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/videos/{render_id}")
+def get_job_video_output(match_id: str, job_id: str, render_id: str):
+    from src.identity.video_outputs import load_render, render_freshness
+
+    store = get_local_store()
+    try:
+        store.get_job(job_id, match_id=match_id)
+        provenance = load_render(store, match_id, job_id, render_id)
+        return {**provenance, "freshness": render_freshness(store, match_id, job_id, provenance),
+                "download_url": f"/api/matches/{match_id}/jobs/{job_id}/videos/{render_id}/download"}
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/videos/{render_id}/download")
+def download_job_video_output(match_id: str, job_id: str, render_id: str):
+    """Streams a published, checksum-verified output by ID only (no client-supplied paths)."""
+    from src.identity.video_outputs import video_path
+
+    store = get_local_store()
+    try:
+        store.get_job(job_id, match_id=match_id)
+        path = video_path(store, match_id, job_id, render_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+    return FileResponse(str(path), media_type="video/mp4", filename=f"{match_id}_{job_id}_{render_id}.mp4")
+
+
 @router.get("/matches/{match_id}/jobs/{job_id}/identity/reconciliation/status")
 def get_job_reconciliation_status(
     match_id: str,
@@ -3398,3 +3568,12 @@ def serve_media_file(file_path: str):
         raise HTTPException(status_code=403, detail="Only media files may be streamed via /media.")
 
     return FileResponse(str(resolved))
+
+
+def _register_workflow_ports() -> None:
+    from src.identity.workflows import register_cv_submitter
+
+    register_cv_submitter(_workflow_cv_submitter)
+
+
+_register_workflow_ports()

@@ -499,6 +499,30 @@ fixture helper is used only for setup rows that a scenario does not exercise (le
 | `test_store_multicue_run_is_deterministic_non_authoritative_and_stales_on_embeddings` | reuse and recompute identical; no audit, canonical, memory or gallery change; reads write nothing; Stage 2b change stales only the extended run | Pass |
 | `test_api_selects_profiles_and_exposes_read_only_explanations` | POST with cue_profile and historical; relationships, tracklet-quality and run GETs write nothing; legacy POST gives a different run | Pass |
 
+### Phase 8B: Automated workflow and proposal videos (`tests/test_workflows.py`, 15)
+
+Children run in process through the real worker entry point (`generation_worker.run_job`). The fixture video is a
+placeholder, so only frame drawing is replaced (a small real MP4 with the expected frame count). Encoding,
+verification, publication, provenance and freshness are production code.
+
+| Test | Pass condition | Result |
+|---|---|---|
+| `test_profile_contract_propagates_explicitly_and_keeps_legacy_fingerprints` | default = frozen CONSERVATIVE fingerprint; multicue/historical/assisted map onto the grouping request; RAW skips identity stages; 5 distinct fingerprints | Pass |
+| `test_preflight_reports_missing_models_and_incompatible_jobs` | MISSING_MODEL; substitution needs an explicit choice; 409 on submit; a completed CV job needs no detector; foreign job rejected | Pass |
+| `test_workflow_chains_reuses_and_publishes_a_proposal_video_without_identity_events` | evidence and memory reused; 3 children; PROPOSED render CURRENT/VERIFIED, 3,600 frames; audit, memory, manifest and generation fingerprint unchanged; REUSED_COMPLETED without new jobs | Pass |
+| `test_duplicate_submissions_and_crash_between_child_creation_and_stage_publication` | DEDUPLICATED; a lost child ID is re-adopted; **negative control:** non-deterministic child IDs create a second child | Pass |
+| `test_downstream_failure_is_recoverable_without_rerunning_earlier_stages` | RENDERING_FAILED retryable; retry keeps reconciliation and grouping children; dependency change (run removed) → STALE → new execution reuses reconciliation, same run ID | Pass |
+| `test_restart_recovery_and_runner_resume_without_blocking_worker_slots` | submit returns with its child QUEUED; a fresh store and runner after restart finish with one reconciliation child | Pass |
+| `test_stale_dependencies_are_never_published_as_current` | a STALE proposal is re-derived (1 recovery); STALE render refused; persistent staleness → RECOVERY_REQUIRED | Pass |
+| `test_extended_grouping_never_publishes_a_degraded_run_when_evidence_is_unavailable` | video hidden during grouping → GROUPING_FAILED, no run published; retry → evidence features and historical enabled | Pass |
+| `test_cancellation_stops_orchestration_and_can_be_retried` | CANCELLED; advance is a no-op; retry completes | Pass |
+| `test_proposal_overlay_labels_are_run_scoped_and_never_canonical` | one G-label and one colour per group; `MACHINE PROPOSAL`; no VERIFIED/PROVISIONAL; unresolved → UNKNOWN; another run → different mapping revision | Pass |
+| `test_raw_proposed_and_canonical_outputs_are_isolated_and_keep_d21` | 3 distinct render IDs, all CURRENT; proposal freshness unchanged; legacy overlay not overwritten; an identity event stales CANONICAL only | Pass |
+| `test_render_publication_is_atomic_and_media_access_is_scoped` | a mid-render crash leaves no render or staging dir; traversal and malformed IDs rejected | Pass |
+| `test_killed_render_staging_is_swept_and_concurrent_renders_are_refused` | RENDER_IN_PROGRESS while another thread holds the render lock; abandoned staging swept (render and REUSED_COMPLETED paths); other render IDs untouched | Pass |
+| `test_workflow_api_routes_are_read_only_and_scoped` | 404 unknown job, 422 unknown profile; GETs write nothing; download is `video/mp4`; unknown or traversal render IDs rejected | Pass |
+| `test_historical_enumeration_and_comparisons_stay_bounded_at_scale` | 3,000 tracklets: comparisons ≤ 60 per query, enumeration ≤ 62 per query, capped queries > 0, < 20 s | Pass |
+
 ### Phase 7: Evaluation
 
 | ID | Type | Test | Pass condition |

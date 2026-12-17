@@ -334,6 +334,14 @@ def historical_candidates(samples: Mapping[str, Sequence[Tuple[Dict[str, Any], A
         return {"candidates": [], "stats": stats}
     out = []
     eligible = sorted(t for t in samples if t in spans and samples[t])
+    # Bounded enumeration (Phase 8B): targets indexed by genuine end time; each query binary-searches its window
+    # (short_window, horizon] and walks back from the nearest end, stopping at max_targets_per_query -- O(log N + cap)
+    # per query instead of a scan of every tracklet.
+    import bisect
+
+    by_end = sorted(eligible, key=lambda t: (spans[t][1], t))
+    enumerated = [0]   # diagnostic only (kept out of persisted content so existing runs stay byte-identical)
+    ends = [spans[t][1] for t in by_end]
     for query in sorted(eligible, key=lambda t: (spans[t][0], t)):
         q_first = spans[query][0]
         if as_of is not None and q_first > as_of:
@@ -342,13 +350,23 @@ def historical_candidates(samples: Mapping[str, Sequence[Tuple[Dict[str, Any], A
                      if as_of is None or float(i.get("timestamp_seconds", 0.0)) <= as_of]
         if not q_samples:
             continue
-        targets = [t for t in eligible if t != query
-                   and config.short_window_seconds < q_first - spans[t][1] <= config.horizon_seconds
-                   and tuple(sorted((t, query))) not in existing]
-        targets.sort(key=lambda t: (q_first - spans[t][1], t))
-        if len(targets) > config.max_targets_per_query:
+        # The index only narrows a slightly widened window; the exact original predicate decides membership below.
+        lo = bisect.bisect_left(ends, q_first - config.horizon_seconds - 1e-6)
+        hi = bisect.bisect_right(ends, q_first - config.short_window_seconds + 1e-6)
+        cap, picked, i = config.max_targets_per_query, [], hi - 1
+        while i >= lo:   # nearest end first; stop after cap+1 picks, keeping every tie at the boundary
+            t = by_end[i]
+            if len(picked) > cap and spans[t][1] != spans[picked[-1]][1]:
+                break
+            i -= 1
+            enumerated[0] += 1
+            if t != query and tuple(sorted((t, query))) not in existing \
+                    and config.short_window_seconds < q_first - spans[t][1] <= config.horizon_seconds:
+                picked.append(t)
+        targets = sorted(picked, key=lambda t: (q_first - spans[t][1], t))
+        if len(targets) > cap:
             stats["capped_queries"] += 1
-            targets = targets[:config.max_targets_per_query]
+            targets = targets[:cap]
         stats["queries"] += 1
         scored = []
         for target in targets:
@@ -370,7 +388,7 @@ def historical_candidates(samples: Mapping[str, Sequence[Tuple[Dict[str, Any], A
                                                   "prototype_count", "used_unmasked_fallback", "visibility_mask_status",
                                                   "comparison_method")}})
     stats["candidates"] = len(out)
-    return {"candidates": out, "stats": stats}
+    return {"candidates": out, "stats": stats, "enumerated_targets": enumerated[0]}
 
 
 __all__ = ["CAMERA_UNAVAILABLE_REASON", "CueWeights", "HISTORICAL_RETRIEVAL_VERSION", "HistoricalRetrievalConfig",
