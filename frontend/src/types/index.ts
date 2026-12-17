@@ -791,6 +791,10 @@ export interface RosterManifest {
   teams: TeamRecord[]
   players: PlayerRecord[]
   jersey_conflicts: JerseyConflict[]
+  /** Phase 8C (D18): false until team records are persisted (POST /roster/initialize or any roster write). */
+  initialized?: boolean
+  /** Phase 8C (D18): GET /roster never writes. */
+  read_only?: boolean
 }
 
 export interface ReviewAuditEvent {
@@ -1856,4 +1860,537 @@ export interface IdentityEventResult {
   }
   /** Client-side classification of the HTTP outcome (added by submitIdentityEvent). */
   outcome: 'COMMITTED' | 'IDEMPOTENT_REPLAY' | 'COMMITTED_PROJECTION_RECOVERY_REQUIRED'
+}
+
+// ---------------------------------------------------------------------------
+// Phase 8C: match overview, workflows, group-level review, timelines, evidence and video discovery
+// (contract: SPORTSALGO_FRONTEND_API_REFERENCE.md). Machine proposals are never authoritative.
+// ---------------------------------------------------------------------------
+export type Freshness = { status: 'CURRENT' | 'STALE'; changed_dependencies: string[]; error?: string }
+
+export interface WorkflowStageView {
+  stage: string
+  status?: string
+  progress?: 'INDETERMINATE'
+  child_progress_pct?: number | null
+  [key: string]: unknown
+}
+
+export interface WorkflowStatusView {
+  workflow_id: string
+  match_id: string
+  status: 'RUNNING' | 'COMPLETED' | 'FAILED' | 'CANCELLED' | 'RECOVERY_REQUIRED' | string
+  stage: string
+  processing_profile: string
+  source_job_id: string | null
+  outputs: { proposal_run_id?: string; render_id?: string; [key: string]: unknown } | null
+  failure: { code: string; message?: string; retry_eligible?: boolean } | null
+  review_readiness: Record<string, unknown> | null
+  stages: WorkflowStageView[]
+  completed_stages: string[]
+  retry_eligible: boolean
+  outputs_ready: boolean
+  outputs_freshness: 'CURRENT' | 'STALE' | 'NOT_APPLICABLE'
+  authoritative_events_created?: number
+  created_at?: string
+  updated_at?: string
+}
+
+export interface VideoOutputRow {
+  render_id: string
+  mode: 'RAW' | 'PROPOSED' | 'CANONICAL'
+  created_at?: string
+  publication_status?: string
+  integrity_status: 'VERIFIED' | 'CORRUPT' | 'UNREADABLE'
+  proposal_run_id?: string | null
+  canonical_revision?: string | null
+  render_config?: { scale: number; codec: string; include_audio: boolean }
+  output?: { codec?: string; width?: number; height?: number; frame_count?: number; duration_seconds?: number; bytes?: number; sha256?: string; audio?: unknown }
+  download_url: string
+  provenance_url?: string
+  freshness?: Freshness
+  is_current: boolean
+  output_role: 'CURRENT' | 'HISTORICAL'
+}
+
+export interface VideoModeSummary {
+  status: 'CURRENT' | 'STALE_ONLY' | 'NOT_RENDERED' | 'RENDERED'
+  current_render_ids: string[]
+  output_count: number
+}
+
+export interface SourceVideoInfo {
+  available: boolean
+  url?: string | null
+  original_filename?: string
+  sha256?: string
+  fps?: number | null
+  frame_count?: number | null
+  duration_s?: number | null
+  width?: number | null
+  height?: number | null
+  file_size_bytes?: number
+  byte_range_requests?: boolean
+  reason?: string | null
+}
+
+export interface JobVideoOutputs {
+  job_id: string
+  videos: VideoOutputRow[]
+  modes: Record<'RAW' | 'PROPOSED' | 'CANONICAL', VideoModeSummary>
+  freshness_checked: boolean
+  legacy_annotated_overlay: { available: boolean; download_url?: string; note?: string }
+}
+
+export interface MatchVideosResponse {
+  match_id: string
+  source_video: SourceVideoInfo
+  jobs: JobVideoOutputs[]
+  note: string
+}
+
+export interface MatchOverview {
+  schema_version: string
+  match_id: string
+  match: Record<string, unknown>
+  source_video: SourceVideoInfo
+  cv_jobs: Array<{ job_id: string; status: string; pipeline_id?: string; tracklets_available: boolean }>
+  selected_job_id: string | null
+  job_selection: 'REQUESTED' | 'LATEST_COMPLETED_CV_JOB' | 'NO_COMPLETED_CV_JOB'
+  semantics: { machine_vs_canonical: string; scores: string; accuracy: string }
+  workflow: (Partial<WorkflowStatusView> & { proposal_run_id?: string | null; render_id?: string | null }) | { status: 'NONE' }
+  workflow_count: number
+  canonical: {
+    canonical_revision: string | null
+    projection_source: 'PERSISTED' | 'EPHEMERAL' | null
+    projection_status: string
+    persisted_status?: string
+    human_authorised_identity_count: number
+    identities_by_state: Record<string, number>
+    verified_roster_identity_count: number
+    ambiguous_identities: Array<{ canonical_identity_id: string; display_player_number: number; conflict_types: string[] }>
+    active_cannot_links: number
+  }
+  projection_consistency: { status: 'CONSISTENT' | 'RECOVERY_REQUIRED' | 'AUTHORITATIVE_LOG_RECOVERY_REQUIRED' | 'UNAVAILABLE'; lagging_projections?: string[]; recovery_route?: string }
+  tracklets: {
+    total: number
+    evidence_eligible: number | null
+    evidence_ineligible: number | null
+    evidence_status_counts: Record<string, number>
+    evidence_stale: boolean | null
+    canonically_associated: number
+    canonically_unresolved: number
+    synthetic_flag_available: boolean
+  } | null
+  machine_proposals: {
+    authoritative: false
+    runs: Array<{ proposal_run_id: string; mode: string; profile?: string; created_at?: string; freshness?: string }>
+    current_proposal_run_ids: string[]
+    selected_proposal_run_id: string | null
+    selected_run_freshness: string | null
+    proposal_group_count: number | null
+    groups_by_status: Record<string, number> | null
+    review_required_group_count: number | null
+    machine_associated_tracklets: number | null
+    machine_unresolved_tracklets: number | null
+    unresolved_by_reason: Record<string, number> | null
+    suspicious_tracklet_counts: Record<string, number> | 'NOT_COMPUTED_FOR_RUN'
+    note: string
+  } | null
+  review: {
+    selected_proposal_run_id: string | null
+    review_state_counts: Record<GroupReviewStateValue, number> | null
+    pending_group_reviews: number | null
+    batches: { total: number; by_status: Record<string, number>; needing_attention: string[] }
+  } | null
+  videos: { modes: JobVideoOutputs['modes']; freshness_checked: boolean; outputs: Partial<VideoOutputRow>[] } | { error: string } | null
+  evaluation: { ground_truth_datasets: number; frozen_datasets: number; evaluation_runs: number; real_match_reid_accuracy: 'NOT_MEASURED' | string } | null
+}
+
+export type GroupReviewStateValue =
+  | 'UNREVIEWED'
+  | 'IN_REVIEW'
+  | 'DEFERRED'
+  | 'REJECTED'
+  | 'ACCEPTED'
+  | 'PARTIALLY_ACCEPTED'
+
+export interface GroupReviewState {
+  review_state: GroupReviewStateValue
+  pending: boolean
+  excluded_tracklet_ids: string[]
+  rejected_relationship_ids: string[]
+  deferred_relationship_ids: string[]
+  different_person_event_ids: string[]
+  disposition_count: number
+  last_disposition_at: string | null
+  batches: Array<{ batch_id: string; batch_status: GroupReviewBatchStatus; committed_event_ids: string[] }>
+  canonical_membership: 'ALL_MEMBERS_IN_ONE_IDENTITY' | 'NONE' | 'PARTIAL_OR_SPLIT' | null
+  authoritative: false
+}
+
+export interface GroupReviewQueue {
+  match_id: string
+  job_id: string
+  proposal_run_id: string
+  proposal_mode: 'UNASSISTED' | 'ASSISTED'
+  freshness: Freshness
+  journal_status: string
+  review_state_counts: Partial<Record<GroupReviewStateValue, number>>
+  pending_groups: number
+  groups: Array<GroupReviewState & { proposal_group_id: string; proposal_label: string; kind: string; machine_status: 'PROPOSED' | 'REVIEW_REQUIRED'; member_count: number; tracklet_ids: string[] }>
+  authoritative: false
+}
+
+export interface GroupReviewRequest {
+  job_id: string
+  proposal_run_id?: string
+  proposal_group_id?: string
+  selected_tracklet_ids?: string[]
+  excluded_tracklet_ids?: string[]
+  selected_relationship_ids?: string[]
+  /** Explicit human links (tracklet id pairs); the only way to connect tracklets the proposal does not connect. */
+  additional_links?: Array<[string, string]>
+  canonical_identity_id?: string
+  acknowledge_warnings?: boolean
+}
+
+export interface GroupReviewCommitRequest extends GroupReviewRequest {
+  reviewer: string
+  idempotency_key: string
+  expected_canonical_revision: string
+  expected_proposal_content_sha256?: string
+  notes?: string
+}
+
+export type GroupReviewPlanStatus =
+  | 'READY'
+  | 'NOTHING_TO_COMMIT'
+  | 'BLOCKED'
+  | 'DISCONNECTED_SELECTION'
+  | 'STALE_PROPOSAL'
+  | 'ACKNOWLEDGEMENT_REQUIRED'
+  | 'INVALID_SELECTION'
+
+export interface ReviewPlanRelationship {
+  relationship_id: string | null
+  role: 'SUPPORTING' | 'COMPETING' | 'HUMAN_ESTABLISHED' | 'HUMAN_ADDED'
+  earlier: string
+  later: string
+  appearance_similarity?: number | null
+  margin?: number | null
+  genuine_gap_seconds?: number | null
+  decision?: string
+  source: 'PROPOSAL' | 'HUMAN_ADDED'
+  status?: 'WILL_LINK' | 'ALREADY_SATISFIED'
+  reason?: string
+}
+
+export interface ReviewPlanOperation {
+  index: number
+  event_type: 'link_tracklets'
+  subject_tracklet_id: string
+  object_tracklet_id: string
+  relationship_id: string | null
+  relationship_source: 'PROPOSAL' | 'HUMAN_ADDED'
+  existing_identities: string[]
+  effect: 'LINKS_UNASSIGNED' | 'EXTENDS_IDENTITY' | 'MERGES_IDENTITIES'
+  idempotency_key: string
+  status: 'PLANNED' | 'PENDING' | 'SUBMITTING' | 'COMMITTED' | 'ALREADY_COMMITTED' | 'REFUSED'
+  event_id?: string
+  recovered_from_audit?: boolean
+  refusal?: { code: string; message?: string; [key: string]: unknown }
+}
+
+export interface GroupReviewPlan {
+  plan_id: string
+  authoritative: false
+  plan_status: GroupReviewPlanStatus
+  committable: boolean
+  source: {
+    match_id: string
+    job_id: string
+    kind: 'PROPOSAL_GROUP' | 'MANUAL'
+    proposal_run_id?: string
+    proposal_group_id?: string
+    proposal_label?: string
+    proposal_mode?: string
+    machine_status?: string
+    proposal_content_sha256?: string
+    proposal_freshness?: Freshness
+  }
+  canonical_revision: string
+  selection: {
+    selected_tracklets: Array<{ tracklet_id: string; source_track_id: number; canonical_identity_id: string | null; display_player_number: number | null; canonical_state: string; source: string }>
+    excluded_tracklets: Array<{ tracklet_id: string; reason: string }>
+    proposal_members: string[]
+    persisted_exclusions: string[]
+  }
+  relationships: { selected: ReviewPlanRelationship[]; competing: ReviewPlanRelationship[]; not_selected: ReviewPlanRelationship[] }
+  components: string[][]
+  component_count: number
+  existing_canonical_memberships: Array<Record<string, unknown>>
+  operations: ReviewPlanOperation[]
+  resulting_identity: {
+    allocation: 'NEW_IDENTITY' | 'EXTENDS_EXISTING' | 'MERGES_EXISTING'
+    canonical_identity_id: string | null
+    display_player_number: number | null
+    simulated_state: CanonicalIdentityStateValue | null
+    simulated_member_tracklet_ids: string[] | null
+    simulated_conflicts: CanonicalIdentityConflict[]
+    simulated_warnings: Array<Record<string, unknown>>
+    trusted_after_commit: boolean
+  }
+  validation: {
+    constraints_checked: string[]
+    status: GroupReviewPlanStatus
+    blocking_conflicts: CanonicalIdentityConflict[]
+    projection_issues: Array<Record<string, unknown>>
+    new_warnings: Array<Record<string, unknown>>
+    unacknowledged_warnings: Array<Record<string, unknown>>
+  }
+  unresolved_after_commit: { relationships: ReviewPlanRelationship[]; competing_relationships: ReviewPlanRelationship[]; excluded_tracklets: string[] }
+  review_state: GroupReviewState | null
+}
+
+export type GroupReviewBatchStatus =
+  | 'IN_PROGRESS'
+  | 'COMMITTED'
+  | 'ALREADY_COMMITTED'
+  | 'PARTIALLY_COMMITTED'
+  | 'RECOVERY_REQUIRED'
+  | 'REFUSED'
+  | 'STALE_REVIEW_PLAN'
+  | 'NOTHING_TO_COMMIT'
+  | 'INTERRUPTED_BEFORE_FIRST_COMMIT'
+  | 'COMMITTED_PROJECTIONS_PENDING'
+
+export interface GroupReviewBatchResult {
+  /** HTTP status of the response (added by the client): 201, 200 or 409. */
+  http_status: number
+  ok: boolean
+  batch_id: string | null
+  batch_status: GroupReviewBatchStatus
+  code?: string
+  message?: string
+  idempotent_replay?: boolean
+  atomic?: false
+  operations?: ReviewPlanOperation[]
+  committed_event_ids: string[]
+  pending_operation_count?: number
+  refused_operation?: ReviewPlanOperation | null
+  stop_reason?: { code: string; [key: string]: unknown } | null
+  revalidations?: Array<{ ok: boolean; reason: string | null; canonical_revision?: string; checked_at?: string }>
+  expected_canonical_revision?: string
+  canonical_revision_after?: string | null
+  projection_status?: 'CONSISTENT' | 'RECOVERY_REQUIRED' | null
+  resulting_state?: IdentityEventResult['resulting_state']
+  plan?: GroupReviewPlan
+  affected?: {
+    video_outputs?: Array<Pick<VideoOutputRow, 'render_id' | 'mode' | 'proposal_run_id' | 'freshness' | 'integrity_status' | 'created_at'>>
+    proposal_runs?: Array<{ proposal_run_id: string; mode: string; freshness: Freshness }>
+    render_hint?: { route: string; body: { mode: 'CANONICAL' }; note: string }
+  }
+}
+
+export type GroupReviewDispositionAction =
+  | 'EXCLUDE_MEMBER'
+  | 'RESTORE_MEMBER'
+  | 'REJECT_RELATIONSHIP'
+  | 'DEFER_RELATIONSHIP'
+  | 'RESTORE_RELATIONSHIP'
+  | 'REJECT_PROPOSAL'
+  | 'DEFER_PROPOSAL'
+  | 'REOPEN_PROPOSAL'
+
+export interface GroupReviewDispositionRequest {
+  job_id: string
+  proposal_run_id: string
+  proposal_group_id: string
+  action: GroupReviewDispositionAction
+  tracklet_id?: string
+  relationship_id?: string
+  reviewer: string
+  idempotency_key: string
+  notes?: string
+}
+
+export interface GroupReviewDisposition {
+  disposition_id: string
+  match_id: string
+  job_id: string
+  proposal_run_id: string
+  proposal_group_id: string
+  proposal_label: string
+  action: GroupReviewDispositionAction | 'DIFFERENT_PERSON_RECORDED'
+  tracklet_id: string | null
+  relationship_id: string | null
+  linked_event_id: string | null
+  reviewer: string
+  notes: string | null
+  recorded_at: string
+  authoritative: false
+}
+
+export interface DifferentPersonRequest {
+  job_id: string
+  tracklet_a: string
+  tracklet_b: string
+  reviewer: string
+  idempotency_key: string
+  expected_canonical_revision?: string
+  proposal_run_id?: string
+  proposal_group_id?: string
+  relationship_id?: string
+  notes?: string
+}
+
+export interface GenuineInterval {
+  start_frame: number
+  end_frame: number
+  frame_count: number
+  start_seconds: number | null
+  end_seconds: number | null
+  duration_seconds: number | null
+}
+
+export interface PlaybackWindow {
+  source_video_url: string
+  start_seconds: number | null
+  end_seconds: number | null
+  seek_seconds: number | null
+  clip_generation: string
+}
+
+export interface RepresentativeEvidence {
+  evidence_status: 'READY' | 'NO_GENUINE_OBSERVATIONS' | 'NO_ELIGIBLE_OBSERVATIONS' | 'EVIDENCE_NOT_GENERATED' | string
+  evidence_eligible?: boolean
+  crop_count?: number
+  samples: Array<{ sample_id: string; frame_id: number; timestamp_seconds: number; bbox: number[]; slot: string; url: string | null }>
+  stale: boolean
+  note?: string | null
+}
+
+export interface TrackletAppearance {
+  job_id: string
+  tracklet_id: string
+  source_track_id: number
+  observation_status: 'AVAILABLE' | 'GENUINE_FLAG_UNAVAILABLE' | 'NOT_IN_STAGE_9'
+  full_extent: { first_frame: number; last_frame: number; first_seconds: number | null; last_seconds: number | null; row_count: number; synthetic_row_count: number }
+  genuine_observation_count: number | null
+  genuine_interval_count: number
+  genuine_intervals: GenuineInterval[]
+  intervals_truncated: boolean
+  first_genuine_frame: number | null
+  last_genuine_frame: number | null
+  first_genuine_seconds: number | null
+  last_genuine_seconds: number | null
+  genuine_visible_seconds: number | null
+  representative_evidence?: RepresentativeEvidence
+  playback?: PlaybackWindow
+}
+
+export interface AppearanceGap {
+  job_id: string
+  from_tracklet_id: string
+  to_tracklet_id: string
+  from_last_genuine_seconds: number | null
+  to_first_genuine_seconds: number | null
+  genuine_gap_seconds: number | null
+  /** TRACKLET_BOUNDARY = tracker hand-over; NOT_OBSERVED = not visible to the tracker (not a confirmed exit). */
+  gap_kind: 'TRACKLET_BOUNDARY' | 'NOT_OBSERVED' | 'OVERLAP' | 'UNKNOWN'
+}
+
+export interface ObservationMetrics {
+  definition: string
+  tracklet_appearance_count: number
+  reappearance_count: number
+  tracklet_boundary_count: number
+  longest_unobserved_gap_seconds: number | null
+  genuine_observation_count: number
+  genuine_visible_seconds: number | null
+  first_genuine_seconds: number | null
+  last_genuine_seconds: number | null
+  per_job: Record<string, Record<string, unknown>>
+  unsupported_metrics?: Record<string, string>
+  coordinate_space: 'IMAGE_PIXELS'
+}
+
+export interface CanonicalIdentityTimeline {
+  timeline_kind: 'CANONICAL_IDENTITY'
+  authoritative: true
+  match_id: string
+  requested_canonical_identity_id: string
+  resolved_canonical_identity_id: string | null
+  alias_chain: string[]
+  canonical_revision: string
+  identity: {
+    canonical_identity_id: string
+    display_player_number: number
+    state: CanonicalIdentityStateValue
+    trusted: boolean
+    roster_player_id: string | null
+    roster_binding: { player_id: string; player_name: string; jersey_number: string | null; team_id: string } | null
+    aliases: Array<Record<string, unknown>>
+    history: Array<Record<string, unknown>>
+    conflicts: CanonicalIdentityConflict[]
+    warnings: Array<Record<string, unknown>>
+    member_count: number
+  } | null
+  first_genuine_observation?: Record<string, unknown> | null
+  last_genuine_observation?: Record<string, unknown> | null
+  appearances?: Array<TrackletAppearance & { joined_by_event_id?: string; supporting_event_ids?: string[] }>
+  gaps?: AppearanceGap[]
+  disappearance_intervals?: AppearanceGap[]
+  metrics?: ObservationMetrics
+  supporting_events?: Array<{ event_id: string; event_type: string; reviewer: string; timestamp: string }>
+  media_clock?: { status: string; verified: boolean; note: string | null } | null
+  observations_url?: string
+}
+
+export interface ProposalGroupTimeline {
+  timeline_kind: 'MACHINE_PROPOSAL'
+  authoritative: false
+  match_id: string
+  job_id: string
+  proposal_run_id: string
+  proposal_group_id: string
+  proposal_label: string
+  proposal_mode: 'UNASSISTED' | 'ASSISTED'
+  kind: string
+  machine_status: 'PROPOSED' | 'REVIEW_REQUIRED'
+  effective_status: 'PROPOSED' | 'REVIEW_REQUIRED' | 'STALE'
+  freshness: Freshness
+  extended_multicue: boolean
+  review_flags: string[]
+  reliability_dependencies: string[]
+  members: Array<TrackletAppearance & { role: string; current_canonical_identity_id: string | null; current_canonical_state: string; quality: Record<string, unknown> | null; quality_source: string }>
+  gaps: AppearanceGap[]
+  human_linked_members: string[]
+  proposed_extensions: string[]
+  supporting_relationships: Array<Record<string, unknown> & { relationship_id: string; score_semantics: string }>
+  competing_relationships: Array<Record<string, unknown> & { relationship_id: string }>
+  review_state: GroupReviewState
+  acceptance: { allowed: boolean; reason: string | null; plan_route: string }
+}
+
+export interface ObservationPage {
+  coordinate_space: 'IMAGE_PIXELS'
+  include_synthetic: boolean
+  stride: number
+  total: number
+  limit: number
+  offset: number
+  observations: Array<{ job_id: string; tracklet_id: string; frame_id: number; seconds: number | null; bbox: number[]; center: number[]; bottom_center: number[]; confidence: number | null; is_synthetic: boolean | null }>
+}
+
+export interface TrackletEvidenceView extends TrackletAppearance {
+  match_id: string
+  evidence: RepresentativeEvidence
+  canonical: { state: CanonicalIdentityStateValue | 'UNKNOWN'; canonical_identity_id: string | null; display_player_number: number | null; canonical_revision: string | null }
+  media_clock: { status: string; verified: boolean; note: string | null }
+  playback: PlaybackWindow
+  quality: { source: string; note: string }
+  candidate_comparison: { route: string; note: string }
+  observations_url: string
 }

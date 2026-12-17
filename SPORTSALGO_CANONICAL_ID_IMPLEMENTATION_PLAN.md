@@ -498,16 +498,23 @@ roster; a confirm action on a cannot-link pair stays disabled.
 
 ---
 
-## Next task (Phase 8B DONE; next: Phase 8C group review APIs)
+## Next task (Phase 8C DONE; next: Phase 9A frontend implementation)
 
 **Phase 8A — DONE (§28). Phase 8B — DONE (§29).**
 - **What 8B provides.** A match-scoped workflow (`src/identity/workflows.py`) chains input analysis → CV → evidence →
   memory → reconciliation → grouping → proposal video (`src/identity/video_outputs.py`, `irv_` jobs). It is
   persistent, idempotent and recoverable, and it reports processing completion separately from verification.
 
-- **Phase 8C (next; not started).** Group review APIs: accept, reject or split machine proposal groups through
-  identity events, scoped to a proposal run, never auto-confirming. Then frontend integration of workflows, proposal
-  videos, cue explanations and quality diagnostics.
+- **Phase 8C — DONE (§30).** Group-level Human Review is in place: plan, durable resumable batches through the
+  event-first transaction service, dispositions, DIFFERENT_PERSON and dry-run validation. Also added: canonical and
+  proposal timelines with observation metrics, the match dashboard, video discovery with byte-range streaming, the
+  D18 fix and typed frontend contracts.
+- **Phase 9A (next; not started).** Build the frontend on `SPORTSALGO_FRONTEND_API_REFERENCE.md`, the
+  implementation contract:
+  - **screens:** overview, workflow progress, proposal review queue and group timeline, plan / commit / resume,
+    canonical player timeline, evidence and video players (RAW / PROPOSED / CANONICAL);
+  - **rules:** no auto-acceptance; the reviewer name is explicit operator input.
+- **Before any hosted use.** Authentication with per-user reviewer identity, restricted CORS and TLS (§30.11).
 - **Kept for later evaluation.** The frozen Phase 7B baselines (§27.3) and the ground-truth revisions
   (`gt_c25dddf3e4f2`, `gt_500dee8d86a2`). Weights stay UNCALIBRATED; real-match accuracy stays NOT_MEASURED.
 - **Still open.**

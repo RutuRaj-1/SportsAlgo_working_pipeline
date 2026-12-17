@@ -738,6 +738,13 @@ def _assisted_inputs(store: LocalStorageService, match_id: str, job_id: str):
 
 
 def _current_run(store: LocalStorageService, match_id: str, job_id: str) -> Dict[str, Any]:
+    from .read_snapshot import memoized
+
+    return dict(memoized(("current_run", str(store.root), match_id, job_id),
+                         lambda: _current_run_uncached(store, match_id, job_id)))
+
+
+def _current_run_uncached(store: LocalStorageService, match_id: str, job_id: str) -> Dict[str, Any]:
     from .reconciliation import ShadowReconciliationService
 
     status = ShadowReconciliationService(match_id, store=store).get_reconciliation_status(job_id)
@@ -1085,7 +1092,13 @@ class GroupingProposalService:
             return None
 
     def load_run(self, run_id: str) -> Dict[str, Any]:
+        from .read_snapshot import memoized
+
         directory = self._run_dir(run_id)
+        return memoized(("proposal_run", str(self.store.root), self.match_id, directory.name),
+                        lambda: self._load_run_uncached(directory, run_id))
+
+    def _load_run_uncached(self, directory: Path, run_id: str) -> Dict[str, Any]:
         manifest_path = directory / "manifest.json"
         if not manifest_path.is_file():
             raise StorageNotFoundError(f"Proposal run '{run_id}' not found.")
@@ -1101,6 +1114,12 @@ class GroupingProposalService:
         return {"manifest": manifest, "content": json.loads(body)}
 
     def freshness(self, run_id: str, manifest: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        from .read_snapshot import memoized
+
+        return dict(memoized(("proposal_freshness", str(self.store.root), self.match_id, run_id),
+                             lambda: self._freshness_uncached(run_id, manifest)))
+
+    def _freshness_uncached(self, run_id: str, manifest: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         manifest = manifest or self.load_run(run_id)["manifest"]
         deps = manifest["dependencies"]
         try:

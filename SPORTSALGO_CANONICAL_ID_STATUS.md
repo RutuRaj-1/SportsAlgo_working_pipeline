@@ -1,6 +1,6 @@
 # SportsAlgo Canonical Player Identity Backend: Status
 
-Last updated: 2026-12-17 (Phase 8B COMPLETED: automated match workflow and machine-proposed identity videos; no auto-confirmation; accuracy NOT_MEASURED). Branch `semiautomated-workflow`; Phase 0 baseline `07cb9ed`.
+Last updated: 2026-12-18 (Phase 8C COMPLETED: group-level Human Review, player timelines, match dashboard and product APIs; D18 fixed; no auto-confirmation; accuracy NOT_MEASURED). Branch `semiautomated-workflow`; Phase 0 baseline `07cb9ed`.
 Update this file whenever a plan task lands: task ID, commit, tests run, and result.
 
 ## Current phase
@@ -12,6 +12,32 @@ complete** (`57e81cb`); **Phase 3C complete** (`c5f5d5f`); **Phase 3D complete**
 **Phase 5 (canonical identity store) complete.** **Phase 6 (identity event APIs, event-first transactions, D4/D5/D8)
 complete.** **Phase 7A (first real persistent-ID video demonstration): COMPLETED** (preparation `9041adc`; completion audit
 §24.8–24.15).
+
+**Phase 8C (backend product APIs, group-level Human Review, player identity services): COMPLETED** (audit §30;
+frontend contract `SPORTSALGO_FRONTEND_API_REFERENCE.md`).
+- **Group review** (`src/identity/group_review.py`):
+  - **Plan:** a side-effect-free review plan validated as one resulting identity. All planned events are simulated
+    together, and disconnected selections are reported, never bridged.
+  - **Batches:** a durable, resumable batch journal (`identity_review/batches/`). Each operation is committed
+    through the Phase 6 event-first transaction service with deterministic keys, and the batch revalidates on
+    unrelated changes. It is not atomic and is reported as such.
+  - **Dispositions:** non-authoritative (exclude / reject / defer / reopen), kept separate from the explicit
+    DIFFERENT_PERSON cannot-link.
+  - **Queue:** a review queue that survives restarts, plus a dry-run `POST /identity/events/validate`.
+- **Player services** (`identity_timelines.py`, `match_overview.py`):
+  - canonical and proposal timelines (full extent vs genuine observations, media-clock intervals,
+    TRACKLET_BOUNDARY vs NOT_OBSERVED gaps);
+  - observation metrics (physical metrics explicitly unavailable) and paged image-space observations;
+  - a tracklet evidence view;
+  - the match dashboard (machine and canonical coverage separate);
+  - video discovery (current vs historical, byte-range streaming, HEAD).
+- **D18 fixed:** roster GETs are read-only, with an explicit `POST /roster/initialize`.
+- **Demonstrations:**
+  - On a copy of the Night Trial 4 workspace, all read and plan APIs work, with 0 files changed and no decision
+    committed on real footage.
+  - The controlled fixture covers §21 A–P.
+  - On the 7A copy, P1–P4, the 8 events, the 3 cannot-links and RI1 are unchanged.
+- **Frontend:** 19 new routes are typed in the frontend client (`frontend/src/types`, `frontend/src/services/api.ts`).
 
 **Phase 8B (automated backend workflow and proposal video generation): COMPLETED** (audit §29).
 - **Workflow.** `src/identity/workflows.py` is a persistent, match-scoped workflow (`matches/<m>/workflows/`). It
@@ -263,6 +289,7 @@ D2, D3, D6, D10 and the newly found D13. No canonical store, no new write paths 
 - `REAL_MATCH_REID_ACCURACY = NOT_MEASURED`.
 - Visibility masks: 1,450 of 1,450 evidence samples are `ALL_ZERO_UNAVAILABLE` (unmasked fallback, flagged).
 - Tests at Phase 0 baseline: Python 315 passed; frontend 15 passed; `tsc -b` exit 0.
+- Tests after Phase 8C: Python **645 passed, 2 skipped**, 0 failed (628 + 17 new in `tests/test_group_review.py`; 793 s). The 2 skips are the same live GPU tests (`Video_Testing_Day.mp4` still missing). Frontend: `npm test` 30 passed (26 + 4 new), `tsc -b --noEmit` clean, `npm run build` OK. `git diff --check` clean.
 - Tests after Phase 8B: Python **628 passed, 2 skipped**, 0 failed (613 + 15 new in `tests/test_workflows.py`; 812 s; run with `-rs`). The 2 skips are the live GPU end-to-end tests (`test_identity_workflow.py:461`, `test_pipeline_integration.py:479`). `yolo26m.pt` is restored, but `Video Testing (Yolo Versions)/Video_Testing_Day.mp4` is still missing. Frontend unchanged (not re-run). `git diff --check` clean.
 - Tests after Phase 8A: Python **613 passed, 2 skipped**, 0 failed (575 s; confirmed in a second full run with `-rs`, 546 s). The 2 skips are the live GPU end-to-end tests (`TestLiveGpuIdentityE2E`, `TestLiveGpuPipelineE2E`), whose inputs `Video Testing (Yolo Versions)/Video_Testing_Day.mp4` and `…/YOLO26m/yolo26m.pt` are no longer present in the worktree. That untracked folder existed in earlier runs (both tests passed there) and was not touched by this work. Frontend unchanged (not re-run). `git diff --check` clean.
 - Tests after Phase 7C revision 2 (ingest fix): Python 602 passed, 0 failed, 778 s; the existing ingest test was strengthened with a trailing-space note, and fails without the fix. Frozen predictions verified; `git diff --check` clean.
@@ -301,9 +328,9 @@ D2, D3, D6, D10 and the newly found D13. No canonical store, no new write paths 
 | 5 | Candidate Ranking | PARTIAL (single cue, uncalibrated) | — |
 | 6 | Reappearance Reconciliation | PARTIAL (whole-video retrieval 2.1, genuine-end retention 2.2; no global consistency yet) | D7 |
 | 7 | Canonical Identity Store | VERIFIED (fixtures + production API): event-sourced projection, global validation, persistence/recovery (Phase 5); production event writer and read APIs (Phase 6) | — |
-| 8 | Human Review and Governance | VERIFIED (fixtures): event-first transactions, torn-log protection, crash recovery A–F, job-scoped records; no real decisions yet | — |
+| 8 | Human Review and Governance | VERIFIED (fixtures + 7A real decisions): event-first transactions, torn-log protection, crash recovery A–F, job-scoped records; group-level review plans, resumable batches, dispositions (8C) | — (reviewer identity unauthenticated) |
 | 9 | GT and Re-ID Evaluation | VERIFIED (unit) / NOT MEASURABLE (real) | needs frozen GT |
-| 10 | API and Orchestration | PARTIAL: identity event and canonical read APIs; automated match workflow + proposal/raw/canonical video registry (8B); overlay-map latency open | D18 |
+| 10 | API and Orchestration | VERIFIED for local single-user use: identity events, group review, timelines, dashboard, workflows, video registry with range streaming (8B/8C); no authentication; cold dashboard and per-event projection replay latency open | — |
 
 Disconnected research implementations to reuse: `exp_det_track/candidate_generator.py`,
 `exp_det_track/multi_cue_fusion.py`, `exp_det_track/identity_reconciliation.py`
@@ -328,7 +355,7 @@ Disconnected research implementations to reuse: `exp_det_track/candidate_generat
 | D15 | Medium | Evidence manifest embedded wall-clock timings, so identical inputs never gave an identical manifest SHA | 3.1 | Fixed (Task 3.1) |
 | D16 | Medium | Windows concurrency: `resolve()` returned `\\?\` paths (false path-escape) and `os.replace`/reads hit transient sharing violations | 3C | Fixed (Phase 3C) |
 | D17 | Medium | Identity generation used `get_roster()`: rewrote roster/knowledge and marked preprocessing stale | 3D | Fixed (Phase 3D); already applied once to the two backlog matches (audit §18.2) |
-| D18 | Low | `GET /matches/{id}/roster` calls `get_roster()` (writes on a GET) | 9 | Open (new Phase 6 routes use `read_roster()` only) |
+| D18 | Low | `GET /matches/{id}/roster` calls `get_roster()` (writes on a GET) | 8C | Fixed (Phase 8C): roster/teams/players GETs use `read_roster()`; explicit `POST /roster/initialize`; file-hash regression + negative control |
 | D19 | High | Evidence crops read by frame-index seek: wrong frame on VFR video (daytime: 439/465 crops, timestamps −0.8 s) | 4.1 | Fixed (Phase 4.1); daytime regenerated, 472/472 exact |
 | D20 | Medium | Mixed media-time bases (frame/fps vs decoder PTS) — up to 1.5 s error on VFR video | 4.2 | Fixed (Phase 4.2); three matches migrated |
 | D11 | Low | Dead `src/identity.py` shadowed by package | later cleanup (needs user approval) | Open |
@@ -351,6 +378,7 @@ Disconnected research implementations to reuse: `exp_det_track/candidate_generat
 | 7C | Blind GT and frozen grouping baselines | Partial pilot frozen and evaluated (INSUFFICIENT_GROUND_TRUTH); ANNOTATION_REQUIRED | 8 tests; packs for Night Trial 4 (204) and Reference Night (513); audit §27 |
 | 8A | Multi-cue relationships, quality diagnostics, historical retrieval | Done (see git log) | 13 tests (incl. validator negative control); 3-match × 3-variant comparison; audit §28 |
 | 8B | Automated workflow and proposal videos | Done (see git log) | 15 tests (incl. crash-adoption negative control); Night Trial 4 workflow + §18 exercises; fresh-video smoke; 7A compatibility; audit §29 |
+| 8C | Group-level review and product APIs | Done (see git log) | 17 tests (incl. pairwise-validation and D18 negative controls) + 4 frontend; Night Trial 4 API demo (0 files changed); §21 fixture A–P; 7A compatibility; audit §30 |
 | 7 | GT and evaluation integration | Not started (annotation can start now) | — |
 | 8 | End-to-end validation | Not started | — |
 | 9 | Frontend integration | Not started | — |
@@ -370,3 +398,5 @@ Disconnected research implementations to reuse: `exp_det_track/candidate_generat
 4. Decide whether to remove the dead `src/identity.py` (D11).
 5. Optional: restore `Video Testing (Yolo Versions)/Video_Testing_Day.mp4` (not found under the SportsAlgo folders) to
    re-enable the two live GPU end-to-end tests; `yolo26m.pt` is already restored and checksum-verified (audit §29.1).
+6. Before any hosted or shared use: add authentication with per-user reviewer identity, restrict CORS, add TLS and
+   keep the backend off public interfaces until then (audit §30.11). Locally, bind to `127.0.0.1`.

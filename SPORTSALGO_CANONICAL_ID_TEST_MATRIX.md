@@ -523,6 +523,32 @@ verification, publication, provenance and freshness are production code.
 | `test_workflow_api_routes_are_read_only_and_scoped` | 404 unknown job, 422 unknown profile; GETs write nothing; download is `video/mp4`; unknown or traversal render IDs rejected | Pass |
 | `test_historical_enumeration_and_comparisons_stay_bounded_at_scale` | 3,000 tracklets: comparisons ≤ 60 per query, enumeration ≤ 62 per query, capped queries > 0, < 20 s | Pass |
 
+### Phase 8C: Group-level review and product APIs (`tests/test_group_review.py`, 17; `frontend/tests/groupReview.test.ts`, 4)
+
+Temporary stores built with the shared fixture builder (`empty_roster=True`). G001 = trk_0104 → trk_0218 → trk_0250;
+G002 = trk_0300 → trk_0320; competing trk_0219. Decisions come from a labelled fixture reviewer through the HTTP API.
+
+| Test | Pass condition | Result |
+|---|---|---|
+| `test_group_review_acceptance_flow_with_exclusion_retry_and_restart` | §21 A–H: plan READY, no writes; exclusion is non-authoritative and followed by the plan; commit → one PROVISIONAL identity; exact retry ALREADY_COMMITTED (no new rows); key reuse refused; restart keeps cid, number, batch and queue | Pass |
+| `test_incompatible_group_is_refused_and_transitive_conflict_blocks_whole_group` | §21 I: cannot-link → BLOCKED / REFUSED; transitive A–C blocks the group although each pair validates; **negative control:** pairwise-only plan validation → PARTIALLY_COMMITTED at IDENTITY_CONFLICT | Pass |
+| `test_different_person_rejection_and_deferral_stay_distinct` | §21 J/K: reject and defer write no event and change no revision; deferral persists across restart; DIFFERENT_PERSON → one cannot_link event + pointer disposition; invalid targets 422 | Pass |
+| `test_interrupted_batch_reports_partial_completion_and_resumes_without_duplicates` | §21 L/M: crash after the first append → PARTIALLY_COMMITTED / PARTIALLY_ACCEPTED; retry → COMMITTED with `recovered_from_audit`; exactly 2 events | Pass |
+| `test_unrelated_change_mid_batch_triggers_revalidation` | a conflicting change between operations → STALE_REVIEW_PLAN after 1 commit; no AMBIGUOUS identity; nothing revoked | Pass |
+| `test_concurrent_overlapping_batches_never_create_an_invalid_identity` | two threads → exactly one COMMITTED and one STALE_REVIEW_PLAN; no AMBIGUOUS identity | Pass |
+| `test_stale_revision_and_stale_proposal_are_rejected` | §21 N: STALE_CANONICAL_REVISION; wrong proposal checksum → STALE_PROPOSAL; a stale ASSISTED run is not committable | Pass |
+| `test_disconnected_subset_is_reported_and_never_bridged` | §21 O: components `[[0104], [0250]]`, 0 operations, commit refused; an explicit human link commits | Pass |
+| `test_selected_relationship_acceptance_accepts_only_the_chosen_edges` | only chosen relationships become events (candidate ID and run recorded); unselected edges stay unresolved; endpoint check 422 | Pass |
+| `test_manual_extension_of_an_existing_identity_keeps_id_and_number` | EXTENDS_EXISTING; ID and number unchanged; NOTHING_TO_COMMIT when satisfied | Pass |
+| `test_canonical_and_proposal_timelines_and_genuine_metrics` | proposal timeline non-authoritative; canonical extents vs genuine (11 synthetic rows excluded); 18.0 s NOT_OBSERVED gap; metrics union; unsupported metrics listed; observation paging; evidence view; 404 for an unknown tracklet | Pass |
+| `test_timeline_helpers_coalesce_genuine_frames_without_double_counting` | interval coalescing and durations on the media clock | Pass |
+| `test_dashboard_separates_machine_and_canonical_coverage_and_gets_are_read_only` | 12 GETs write nothing; machine (2 groups / 5 / 1) vs canonical (0 → 1 identity, 3 associated) counts; pending reviews; isolation 404s | Pass |
+| `test_d18_roster_reads_are_side_effect_free_and_initialisation_is_explicit` | roster / teams / players GETs write nothing on an empty-roster match; identity work proceeds; **negative control:** `get_roster()` writes; explicit initialise persists the same team IDs | Pass |
+| `test_video_range_requests_scoping_and_path_protection` | 200 full / HEAD; 206 with Content-Range; suffix range; 416; 404 missing / other job / other match; invalid and traversal IDs refused; source-video range | Pass |
+| `test_review_updates_video_freshness_without_auto_render_and_keeps_d21` | §21 P: CANONICAL NOT_RENDERED → CURRENT → STALE / HISTORICAL after review (still downloadable); unassisted PROPOSED CURRENT; no render job; new render CURRENT; D21 revisions unchanged | Pass |
+| `test_validate_endpoint_is_a_dry_run_and_legacy_routes_still_work` | dry run writes nothing; IDENTITY_CONFLICT refusal; legacy single-event route and canonical reads unchanged; 422 on incomplete batch | Pass |
+| Frontend `groupReview.test.ts` (4) | batch outcomes keep `http_status` (201 / 200 / 409); coded ApiError; plan / overview URLs; registered video URLs | Pass |
+
 ### Phase 7: Evaluation
 
 | ID | Type | Test | Pass condition |

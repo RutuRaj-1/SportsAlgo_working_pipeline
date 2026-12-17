@@ -39,6 +39,22 @@ import type {
   CanonicalIdentityListResponse,
   CanonicalIdentityDetailResponse,
   TrackletCanonicalResponse,
+  MatchOverview,
+  MatchVideosResponse,
+  JobVideoOutputs,
+  WorkflowStatusView,
+  GroupReviewQueue,
+  GroupReviewRequest,
+  GroupReviewPlan,
+  GroupReviewCommitRequest,
+  GroupReviewBatchResult,
+  GroupReviewDispositionRequest,
+  GroupReviewDisposition,
+  DifferentPersonRequest,
+  CanonicalIdentityTimeline,
+  ProposalGroupTimeline,
+  ObservationPage,
+  TrackletEvidenceView,
 } from '@/types'
 
 const BASE_URL = import.meta.env?.VITE_API_URL || '/api'
@@ -930,6 +946,224 @@ export async function fetchTrackletCanonicalIdentity(
 
 export async function fetchIdentityProjectionStatus(matchId: string): Promise<Record<string, any>> {
   return request<Record<string, any>>(`/matches/${matchId}/identity/projection-status`)
+}
+
+// ---------------------------------------------------------------------------
+// Phase 8C: product APIs (see SPORTSALGO_FRONTEND_API_REFERENCE.md). Machine proposals are never authoritative;
+// only explicit human review batches / identity events change canonical identities.
+// ---------------------------------------------------------------------------
+function qs(params: Record<string, string | number | boolean | undefined | null>): string {
+  const search = new URLSearchParams()
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null && value !== '') search.set(key, String(value))
+  }
+  const text = search.toString()
+  return text ? `?${text}` : ''
+}
+
+export async function fetchMatchOverview(
+  matchId: string,
+  options: { jobId?: string; proposalRunId?: string; includeVideoFreshness?: boolean } = {}
+): Promise<MatchOverview> {
+  return request<MatchOverview>(
+    `/matches/${matchId}/overview${qs({
+      job_id: options.jobId,
+      proposal_run_id: options.proposalRunId,
+      include_video_freshness: options.includeVideoFreshness,
+    })}`
+  )
+}
+
+export async function fetchMatchWorkflows(matchId: string): Promise<{ match_id: string; workflows: WorkflowStatusView[] }> {
+  return request(`/matches/${matchId}/workflows`)
+}
+
+export async function fetchWorkflowStatus(matchId: string, workflowId: string): Promise<WorkflowStatusView> {
+  return request<WorkflowStatusView>(`/matches/${matchId}/workflows/${encodeURIComponent(workflowId)}`)
+}
+
+export async function fetchMatchVideos(
+  matchId: string,
+  options: { jobId?: string; includeFreshness?: boolean } = {}
+): Promise<MatchVideosResponse> {
+  return request<MatchVideosResponse>(
+    `/matches/${matchId}/videos${qs({ job_id: options.jobId, include_freshness: options.includeFreshness })}`
+  )
+}
+
+export async function fetchJobVideoOutputs(matchId: string, jobId: string): Promise<JobVideoOutputs> {
+  return request<JobVideoOutputs>(`/matches/${matchId}/jobs/${jobId}/videos`)
+}
+
+export async function requestVideoRender(
+  matchId: string,
+  jobId: string,
+  body: { mode: 'RAW' | 'PROPOSED' | 'CANONICAL'; proposal_run_id?: string; scale?: number; include_audio?: boolean }
+): Promise<Record<string, any>> {
+  return request(`/matches/${matchId}/jobs/${jobId}/videos`, { method: 'POST', body: JSON.stringify(body) })
+}
+
+/** Browser-playable URL of the match's registered source video (HTTP byte ranges supported). */
+export function sourceVideoUrl(matchId: string): string {
+  return `${BASE_URL}/matches/${matchId}/source-video`
+}
+
+/** Absolute URL of a registered render (server-relative `download_url` from the video registry). */
+export function videoDownloadUrl(downloadUrl: string): string {
+  return downloadUrl.startsWith('/api/') ? `${BASE_URL}${downloadUrl.slice(4)}` : downloadUrl
+}
+
+export async function fetchGroupReviewQueue(matchId: string, proposalRunId: string): Promise<GroupReviewQueue> {
+  return request<GroupReviewQueue>(
+    `/matches/${matchId}/identity/grouping-proposals/runs/${encodeURIComponent(proposalRunId)}/review-queue`
+  )
+}
+
+export async function fetchProposalGroupTimeline(
+  matchId: string,
+  proposalRunId: string,
+  groupId: string
+): Promise<ProposalGroupTimeline> {
+  return request<ProposalGroupTimeline>(
+    `/matches/${matchId}/identity/grouping-proposals/runs/${encodeURIComponent(proposalRunId)}/groups/${encodeURIComponent(groupId)}/timeline`
+  )
+}
+
+/** Side-effect-free review plan (whole-component validation; nothing is written). */
+export async function previewGroupReviewPlan(matchId: string, body: GroupReviewRequest): Promise<GroupReviewPlan> {
+  return request<GroupReviewPlan>(`/matches/${matchId}/identity/review/plan`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  })
+}
+
+/**
+ * Commit a group review batch. Resolves for 201 / 200 and also for 409 batch outcomes (REFUSED,
+ * STALE_REVIEW_PLAN, PARTIALLY_COMMITTED) so the UI can show what was and was not committed; `http_status` tells
+ * them apart. Retry with the SAME idempotency_key to resume a PARTIALLY_COMMITTED or interrupted batch.
+ * Rejects with ApiError for validation errors (422) and coded refusals without a batch body.
+ */
+export async function submitGroupReviewBatch(
+  matchId: string,
+  body: GroupReviewCommitRequest
+): Promise<GroupReviewBatchResult> {
+  const url = `${BASE_URL}/matches/${matchId}/identity/review/batches`
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  let data: any = null
+  try {
+    data = await response.json()
+  } catch {
+    data = null
+  }
+  if (data && typeof data === 'object' && typeof data.batch_status === 'string') {
+    return { ...data, http_status: response.status } as GroupReviewBatchResult
+  }
+  const detail = data?.detail
+  const structured = detail && typeof detail === 'object' && !Array.isArray(detail)
+  throw new ApiError(
+    response.status,
+    structured ? detail.message || detail.code : typeof detail === 'string' ? detail : response.statusText,
+    url,
+    `/matches/${matchId}/identity/review/batches`,
+    structured ? detail.code : undefined,
+    structured ? detail : undefined
+  )
+}
+
+export function batchNeedsResume(result: Pick<GroupReviewBatchResult, 'batch_status'>): boolean {
+  return ['PARTIALLY_COMMITTED', 'IN_PROGRESS', 'INTERRUPTED_BEFORE_FIRST_COMMIT', 'RECOVERY_REQUIRED',
+    'COMMITTED_PROJECTIONS_PENDING'].includes(result.batch_status)
+}
+
+export async function fetchGroupReviewBatch(matchId: string, batchId: string): Promise<GroupReviewBatchResult> {
+  return request<GroupReviewBatchResult>(`/matches/${matchId}/identity/review/batches/${encodeURIComponent(batchId)}`)
+}
+
+export async function recordGroupReviewDisposition(
+  matchId: string,
+  body: GroupReviewDispositionRequest
+): Promise<{ ok: boolean; outcome: 'RECORDED' | 'ALREADY_RECORDED'; disposition: GroupReviewDisposition; authoritative: false }> {
+  return request(`/matches/${matchId}/identity/review/dispositions`, { method: 'POST', body: JSON.stringify(body) })
+}
+
+export async function fetchGroupReviewDispositions(
+  matchId: string,
+  options: { proposalRunId?: string; proposalGroupId?: string } = {}
+): Promise<{ total: number; dispositions: GroupReviewDisposition[]; authoritative: false; journal_status: string }> {
+  return request(
+    `/matches/${matchId}/identity/review/dispositions${qs({
+      proposal_run_id: options.proposalRunId,
+      proposal_group_id: options.proposalGroupId,
+    })}`
+  )
+}
+
+/** Explicit DIFFERENT_PERSON: an authoritative cannot-link event (never implied by a rejection). */
+export async function recordDifferentPerson(
+  matchId: string,
+  body: DifferentPersonRequest
+): Promise<IdentityEventResult & { decision: 'DIFFERENT_PERSON'; disposition: unknown }> {
+  return request(`/matches/${matchId}/identity/review/different-person`, { method: 'POST', body: JSON.stringify(body) })
+}
+
+/** Dry run of POST /identity/events: same validation and coded refusals, nothing appended. */
+export async function validateIdentityEvent(
+  matchId: string,
+  payload: IdentityEventSubmitPayload
+): Promise<{ valid: boolean; would_commit: boolean; outcome: string; canonical_revision: string; new_conflicts?: unknown[] }> {
+  return request(`/matches/${matchId}/identity/events/validate`, { method: 'POST', body: JSON.stringify(payload) })
+}
+
+export async function fetchCanonicalIdentityTimeline(
+  matchId: string,
+  canonicalIdentityId: string,
+  options: { maxIntervals?: number } = {}
+): Promise<CanonicalIdentityTimeline> {
+  return request<CanonicalIdentityTimeline>(
+    `/matches/${matchId}/canonical-identities/${encodeURIComponent(canonicalIdentityId)}/timeline${qs({
+      max_intervals: options.maxIntervals,
+    })}`
+  )
+}
+
+export async function fetchCanonicalIdentityObservations(
+  matchId: string,
+  canonicalIdentityId: string,
+  options: { limit?: number; offset?: number; includeSynthetic?: boolean; stride?: number } = {}
+): Promise<ObservationPage & { canonical_identity_id: string; canonical_revision: string }> {
+  return request(
+    `/matches/${matchId}/canonical-identities/${encodeURIComponent(canonicalIdentityId)}/observations${qs({
+      limit: options.limit,
+      offset: options.offset,
+      include_synthetic: options.includeSynthetic,
+      stride: options.stride,
+    })}`
+  )
+}
+
+export async function fetchIdentityPlayerMetrics(
+  matchId: string,
+  options: { limit?: number; offset?: number } = {}
+): Promise<{ total: number; identities: Array<Record<string, any>>; unsupported_metrics: Record<string, string> }> {
+  return request(`/matches/${matchId}/identity/player-metrics${qs({ limit: options.limit, offset: options.offset })}`)
+}
+
+export async function fetchTrackletEvidence(
+  matchId: string,
+  jobId: string,
+  trackletId: string | number
+): Promise<TrackletEvidenceView> {
+  return request<TrackletEvidenceView>(
+    `/matches/${matchId}/jobs/${jobId}/tracklets/${encodeURIComponent(String(trackletId))}/evidence`
+  )
+}
+
+export async function initializeRoster(matchId: string): Promise<RosterManifest & { initialized: true }> {
+  return request(`/matches/${matchId}/roster/initialize`, { method: 'POST' })
 }
 
 export async function fetchVerifiedReferences(matchId: string): Promise<IdentityReviewRecord[]> {

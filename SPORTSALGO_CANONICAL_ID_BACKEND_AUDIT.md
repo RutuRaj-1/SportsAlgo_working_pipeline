@@ -3049,3 +3049,280 @@ The main demo used existing Stage 1–9 artifacts; only the §19 smoke test ran 
   - The original Phase 7A store is byte-identical (1,171 files; audit `902d16e7…`, 8 records).
   - All demos ran on copies under `%USERPROFILE%\SportsAlgo_demos\phase8b_workflow`. No video, screenshot, crop or
     generated artifact is committed.
+
+## 30. Phase 8C (2026-12-18): backend product APIs, group-level Human Review and player identity services
+
+**Scope.** Phase 8C adds group-level Human Review of machine proposals, match, canonical and proposal timelines,
+the dashboard, evidence and video access, the D18 fix and typed frontend contracts.
+- **Phase 9A contract:** `SPORTSALGO_FRONTEND_API_REFERENCE.md`.
+- **Not included:** no model, threshold or pipeline change, and no auto-confirmation.
+- **Accuracy:** real-match accuracy is still NOT_MEASURED.
+
+### 30.1 Starting state
+
+- **Repository:** `semiautomated-workflow`, local = remote = `f4a7c13`. Python baseline 628 passed / 2 skipped;
+  frontend 26 tests.
+- **Workspaces:** `phase8b_workflow\store` and its `phase7a_compat_store` were copied to
+  `%USERPROFILE%\SportsAlgo_demos\phase8c_review`.
+- **Protection inventories,** written before any operational step:
+  - the Phase 8B store (2,482 files) and its 7A compat store (1,172);
+  - the original Phase 7A store (1,156) and the Phase 7C workspace (12,857);
+  - `data/sportsalgo_local` (17,378);
+  - the Swin6 / YOLO model files.
+
+### 30.2 Architecture (reuse, no second writer)
+
+| New module | Role | Reuses |
+|---|---|---|
+| `src/identity/group_review.py` | Review plan, durable batches, dispositions, DIFFERENT_PERSON, review queue | `identity_transactions` (`_Context`, `_build_event`, `submit_identity_event`, `publish_identity_projections`), `CanonicalIdentityStore.compute(extra_events=…)`, `GroupingProposalService` |
+| `src/identity/identity_timelines.py` | Canonical / proposal timelines, metrics, observation pages, tracklet evidence view | `load_job_observations` (cached Stage 9 index + media clock), `load_evidence` (verified manifest) |
+| `src/identity/match_overview.py` | Dashboard, video discovery (current vs historical) | `canonical_lookup`, `list_workflows` / `status_view`, `GroupingProposalService.list_runs`, `video_outputs.overlay_for_mode`, `identity_projection_status` |
+| `src/identity/read_snapshot.py` | Request-scoped read memo (like `verified_snapshot`; never global; writers never use it) | — |
+
+**Small changes to existing code**
+- **`identity_transactions`:**
+  - `submit_identity_event(publish_projections=False)` (batches refresh projections once at the end; the commit
+    point is unchanged);
+  - `validate_identity_event` (dry run);
+  - `_Context` reuses an in-memory projection already computed for exactly the same dependency revision.
+- **`grouping`:** `load_run`, `freshness` and `_current_run` are memoised inside a read snapshot.
+- **`video_outputs.overlay_for_mode`:** memoised the same way.
+- **`api_router`:** 19 new routes; D18; HEAD on media routes.
+- **`tests/test_canonical_player_mapping._setup_prompt08_workspace(empty_roster=True)`:** builds a fixture match
+  with no roster.
+
+**Lock order.** `identity_review_batches`, held for one batch execution, is outermost. It is never taken while the
+writer, generation or REVIEW_MEMORY lock is held. Dispositions use their own `identity_review_dispositions` lock.
+
+### 30.3 Review planning and batch semantics (§6–§8)
+
+- **Plan** (`POST /identity/review/plan`, never writes).
+  - **Selection:** group members minus persisted exclusions, minus request exclusions. Explicit
+    `selected_tracklet_ids` override.
+  - **Relationships:** supporting edges with both endpoints selected, minus rejected or deferred ones. Explicit
+    `selected_relationship_ids` override.
+  - **Explicit human links:** `additional_links` are the only bridge.
+  - **Connectivity** counts existing canonical membership as connected. More than one component →
+    `DISCONNECTED_SELECTION`, with the components listed and no operations.
+  - **Operations:** one `link_tracklets` per selected relationship that is not already satisfied.
+    `MERGES_IDENTITIES` happens through reallocation, so the earliest identity survives (invariant 9).
+  - **Validation:** every planned event is simulated together on one pinned snapshot
+    (`compute(extra_events=…)`). The result must be one non-AMBIGUOUS identity covering the selection, with no new
+    conflicts and no projection issues. Acknowledgeable warnings need `acknowledge_warnings`; hard conflicts can
+    never be acknowledged.
+- **Batch** (`POST /identity/review/batches`).
+  - **Journal:** `matches/<m>/identity_review/batches/grb_<hash(match, key)>.json` is written before the first
+    append. It records the request fingerprint, plan, baseline (audit records + dependencies) and operations with
+    deterministic keys `grb:<hash>:opNNN`.
+  - **Execution:** each operation is committed through `submit_identity_event` with
+    `expected_canonical_revision`.
+  - **Before each operation:**
+    - a cheap check (audit rows + dependency checksums) detects unrelated changes;
+    - if any are found, the remaining operations are re-simulated against the current state, and a failure →
+      `STALE_REVIEW_PLAN` with nothing further committed.
+  - **After the last operation:** projections are published once.
+  - **Outcomes:** COMMITTED / ALREADY_COMMITTED / NOTHING_TO_COMMIT / RECOVERY_REQUIRED / REFUSED /
+    STALE_REVIEW_PLAN / PARTIALLY_COMMITTED.
+  - **Exact retry:** found by key before any revision check, so a retry is recognised even though its own events
+    advanced the revision.
+  - **Resume:** an operation whose key is already in the audit (crash after append) is marked COMMITTED
+    (`recovered_from_audit`).
+  - **No atomicity claimed;** committed events are never revoked to hide a partial failure.
+- **Dispositions** (`identity_review/dispositions.jsonl`, fsynced, idempotent per key, `authoritative: false`):
+  - `EXCLUDE_` / `RESTORE_MEMBER`, `REJECT_` / `DEFER_` / `RESTORE_RELATIONSHIP`, `REJECT_` / `DEFER_` /
+    `REOPEN_PROPOSAL`;
+  - `DIFFERENT_PERSON_RECORDED`, a pointer to the authoritative cannot-link event.
+  - Rejection and deferral never create negative identity evidence.
+  - The review queue derives UNREVIEWED / IN_REVIEW / DEFERRED / REJECTED / PARTIALLY_ACCEPTED / ACCEPTED from the
+    journal and batches, reconciled against the audit, so it survives restarts.
+- **Other human actions** go through the existing Phase 6 route: manual link, merge, split, revoke, and roster
+  assignment or removal (`assign_identity_to_roster` / `revoke`). It now has a dry-run twin
+  `POST /identity/events/validate`.
+
+### 30.4 Timelines, metrics and evidence (§10, §11, §13, §14)
+
+- **Canonical timeline:** appearances give the full extent (including synthetic rows) separately from genuine
+  observations.
+  - Genuine intervals are maximal runs of consecutive genuine frames. An interval's duration is
+    `t(end+1) − t(start)` on the job media clock (D20).
+  - Gaps are classified as `TRACKLET_BOUNDARY` (≤ 2 frame periods) or `NOT_OBSERVED`. NOT_OBSERVED is not a
+    confirmed disappearance and is not playing time.
+- **Metrics:** taken over the union of members' genuine frames (no double counting; overlaps reported).
+  - `UNSUPPORTED_METRICS` lists distance, speed, pitch coordinates, playing time, possession and tactics as
+    UNAVAILABLE.
+  - Observations are paged image-space boxes (`include_synthetic`, `stride`).
+- **Proposal timeline:** the same member semantics plus supporting and competing relationships with cue explanations
+  (`score_semantics: UNCALIBRATED_SIMILARITY`), quality (multicue runs) or `NOT_COMPUTED_FOR_RUN`, review state,
+  freshness, and acceptance blocked when STALE.
+- **Evidence:** crops come only from the verified manifest. Stale evidence has no URLs and ineligible tracklets have
+  no crops. No clip files are generated; a playback window seeks the range-capable source video.
+
+### 30.5 Dashboard and video access (§12, §15, §16)
+
+- **`GET /overview`:**
+  - Workflow, tracklets (evidence-eligible / ineligible), machine proposal coverage (not authoritative) and
+    canonical coverage are separate sections.
+  - It also reports ambiguous identities, pending reviews, batches needing attention, projection consistency
+    (memory check excluded for cost), video modes and `real_match_reid_accuracy: NOT_MEASURED`.
+- **`GET /videos`:**
+  - Covers the source video and every registered render with freshness (computed once per distinct mode / run /
+    config), plus `is_current` per (mode, proposal run). Older renders are HISTORICAL and stay downloadable.
+  - `GET|HEAD …/videos/{rv}/download` and `GET|HEAD /source-video` stream from disk (Starlette `FileResponse`):
+    206 / 416 ranges, `Accept-Ranges: bytes`; only registered files are served.
+- **After a review:** the batch response reports `affected.video_outputs` (CANONICAL → STALE; unassisted PROPOSED
+  stays CURRENT), `affected.proposal_runs` (ASSISTED → STALE) and a render hint. Nothing is rendered automatically.
+  D21 holds: renders change neither canonical nor memory revisions (tested).
+
+### 30.6 D18: fixed
+
+- **Read-only routes:** `GET /roster`, `GET /teams` and `GET /players` use `read_roster()`.
+  - No team records, `roster.json`, knowledge or preprocessing staleness are created.
+  - Defaults are in memory (same IDs), with `initialized` / `read_only` flags added.
+- **Explicit initialisation:** `POST /roster/initialize`, idempotent.
+- **Compatibility:** the response shape is preserved (fields added only), and writers still initialise teams
+  themselves.
+- **Tests:** file-hash comparison before and after the GETs on an empty-roster match. Negative control:
+  `get_roster()` writes, and the comparison catches it.
+
+### 30.7 Operational demonstration (§20; copy of the Phase 8B workspace; real HTTP, port 8811)
+
+`match_a09ff1b0/job_d64aec91`, appearance-only exploratory run `gpr_52ac…`. All responses are under
+`phase8c_review\logs\demo_8c\`.
+
+| Step | Result |
+|---|---|
+| Overview | 204 tracklets (120 evidence-eligible); 9 machine groups, 21 associated / 183 unresolved; 0 canonical identities; 9 pending reviews; NOT_MEASURED; projection CONSISTENT (3.8 s cold-ish) |
+| Workflow `wf_06c3…` | COMPLETED, APPEARANCE_ONLY, outputs CURRENT (0.17 s) |
+| Groups / timeline | G002 = trk_0004 → trk_0178 → trk_0438. Genuine 0–0.53 s, 11.6–27.37 s (463 genuine, 11 synthetic rows excluded), 55.03–66.73 s. Gaps 11.07 s and 27.67 s, NOT_OBSERVED. 2 supporting (0.803 / 0.799, margins 0.025 / 0.037), 14 competing, flags RECONCILIATION_AMBIGUITY_FLAG + SMALL_SIMILARITY_MARGIN |
+| Evidence | trk_0178 crop served (JPEG), media clock DECODER_PTS_VERIFIED |
+| Plan (whole group) | READY, 2 link operations, NEW_IDENTITY, simulated PROVISIONAL |
+| Exclude end member trk_0438 | READY for {trk_0004, trk_0178}; pe_48a0… stays unresolved |
+| Exclude middle member trk_0178 | DISCONNECTED_SELECTION `[[trk_0004], [trk_0438]]`, 0 operations (no invented bridge) |
+| Dry-run validation | `valid: true`, nothing appended |
+| Videos | 4 PROPOSED outputs (one per run), all CURRENT; RAW / CANONICAL NOT_RENDERED |
+| MP4 seek | 1 MiB range in the middle of the 220.7 MB proposal video → 206 in 0.03 s; beyond end → 416; source-video range 206 (`ftyp`) |
+| Store diff | **0 files changed.** No review decision was committed on real footage |
+
+### 30.8 Controlled group-review fixture (§21; temporary stores, `tests/test_group_review.py`)
+
+**Fixture:**
+- G001 = trk_0104 → trk_0218 → trk_0250 (trk_0218 has 11 synthetic rows), plus the competing tracklet trk_0219.
+- G002 = trk_0300 → trk_0320.
+- The roster is empty and no identity exists at the start.
+- Decisions come from a labelled fixture reviewer.
+
+| § | Exercise | Result |
+|---|---|---|
+| A–C | Group, plan, exclude | Plan READY (2 operations, PROVISIONAL); `EXCLUDE_MEMBER trk_0250` writes no audit record; the plan follows it (1 operation) |
+| D–F | Commit, identity, retry | 201 COMMITTED; one identity {0104, 0218}; trk_0250 UNKNOWN; exact retry ALREADY_COMMITTED with the same events and no new audit rows; same key with a different body → IDEMPOTENCY_KEY_REUSED |
+| G–H | Restart | Same cid and number; batch COMMITTED; queue: G001 ACCEPTED (exclusion kept), G002 UNREVIEWED |
+| I | Incompatible group | Cannot-link 0300–0320 → plan BLOCKED, commit 409 REFUSED, audit unchanged. Transitive 0104–0250 cannot-link: each pairwise link validates, the whole group is BLOCKED |
+| Negative control | Pairwise-only plan validation | The batch starts and stops PARTIALLY_COMMITTED at IDENTITY_CONFLICT. Whole-component validation is what prevents partial writes; the per-event gate still blocks AMBIGUOUS |
+| J/K | DIFFERENT_PERSON vs rejection | DIFFERENT_PERSON → one `cannot_link_tracklets` event + pointer disposition. REJECT_PROPOSAL / DEFER_RELATIONSHIP → no event, revision unchanged; the deferral persists across restart and leaves the relationship unselected |
+| L/M | Interrupted batch | Process killed after the first append → GET batch PARTIALLY_COMMITTED (1 committed, 1 pending), queue PARTIALLY_ACCEPTED. Exact retry → COMMITTED with op 0 `recovered_from_audit`; exactly 2 events |
+| Concurrency | Change mid-batch; overlapping batches | A conflicting change between operations → revalidation fails → STALE_REVIEW_PLAN after 1 commit, nothing revoked. Two overlapping batches in threads → exactly one COMMITTED, one STALE_REVIEW_PLAN, no AMBIGUOUS identity |
+| N | Stale inputs | Old revision → STALE_CANONICAL_REVISION; wrong proposal checksum → STALE_PROPOSAL; ASSISTED run made stale by a new constraint → plan STALE_PROPOSAL, commit refused |
+| O | Disconnected subset | `[[0104], [0250]]` refused (PLAN_DISCONNECTED_SELECTION); an explicit human link then commits |
+| P | Video freshness | CANONICAL NOT_RENDERED until rendered. After the review: CANONICAL STALE (HISTORICAL, still downloadable), unassisted PROPOSED CURRENT, no render job created; a new CANONICAL render is CURRENT; D21 revisions unchanged |
+
+### 30.9 Phase 7A compatibility (§22; copy, real HTTP, port 8812)
+
+- **Unchanged:**
+  - audit `902d16e7…`, 8 records (unchanged after all reads);
+  - P1 `cid_d34b55276d17a4d1bbc1d9d1` = trk_0178 / 0438 / 0765, P2 = 0286 / 0430, P3 = 0448 / 0786,
+    P4 = 0317 / 0466, all PROVISIONAL;
+  - 3 cannot-links;
+  - RI1 OPEN, unconfirmed (not resolved).
+- **P1 timeline:** gaps 27.667 s and 18.733 s NOT_OBSERVED (as in §24); genuine visible 44.40 s over 1,332 genuine
+  observations; clock DECODER_PTS_VERIFIED.
+- **Visible seconds** for P2–P4: 15.17, 18.57, 24.00.
+- **Assisted queue:** G003 = EXTENDS_AUTHORITATIVE_IDENTITY, with human-linked trk_0178 / 0438 / 0765 and proposed
+  extension trk_0004.
+- **Videos:** the CANONICAL video is CURRENT.
+- **Store diff:** **0 files changed.**
+
+### 30.10 Performance (§23)
+
+| Operation | Measured |
+|---|---|
+| Overview (204 tracklets, 4 runs, 5 workflows, 4 videos) | 17.1 s before the read snapshot. With it: 11–12 s on the first call in a new process, 1.0–1.1 s warm (3rd call), 3.8 s on the demo server's first request |
+| Video discovery | 4.1 s cold, 0.8–1.2 s warm |
+| Group listing / group timeline / review queue | 0.09 s / 0.26 s / 0.07 s |
+| Review plan (real group) | 0.12 s (0.4 s on the 500-tracklet synthetic) |
+| Evidence view / crop / dry-run validation | 0.04 / 0.11 / 0.05 s |
+| Workflow status | 0.17 s |
+| 7A copy: canonical identities / timeline P1 (first) / P2–P4 / observations page / player metrics | 0.05 / 0.44 / 0.04–0.06 / 0.04–0.09 / 0.04 s |
+| 7A copy: overview (first request) / run list / assisted queue / assisted timeline / videos | 4.0 / 1.7 / 0.66 / 0.90 / 1.7 s |
+| Synthetic 500 tracklets, 150 identities | Batch commit of 4 events 4.0 s (6.3 s before context reuse); exact retry 0.04 s; timeline 0.02 s; metrics page 0.03 s; overview 0.05 s |
+| MP4 range seek (220.7 MB) | 0.03 s for 1 MiB |
+
+**Remaining limits**
+- **Cold dashboard:** dominated by the existing memory verification (hashes about 1,000 gallery files; Phase 10
+  item).
+- **Batch commit:** roughly 1 s per event at 300 events, because of the projection replay (O(events × components)),
+  run about twice per event.
+- **Rendering:** about 2.7× duration on CPU (§29.10; unchanged).
+
+### 30.11 Security review (§18)
+
+- **Verified:**
+  - match / job isolation (a job of another match → 404);
+  - explicit source references (`job_id` required; proposal run ↔ job checked);
+  - ID validation and `safe_resolve` on every new path;
+  - registered-only media (render IDs `rv_`, source video from metadata);
+  - traversal refused;
+  - upload extension / MIME / size checks;
+  - required idempotency keys with reuse detection;
+  - stale-revision checks;
+  - coded errors.
+- **Open (deployment prerequisites; not changed here):**
+  - **No authentication or authorisation:** `reviewer` is self-asserted.
+  - **CORS** is `*` with credentials, so any page open in the operator's browser can call a local backend.
+  - **`/media/{path}`** serves any media file under the store root (not per-match authorisation).
+  - **Single Uvicorn worker.**
+- The backend must stay bound to `127.0.0.1` and must not be exposed publicly. It is not production-ready for
+  hosting.
+
+### 30.12 Backend readiness matrix
+
+| Area | Implemented (production) | Experimental | Unsupported / limitation |
+|---|---|---|---|
+| Processing | Workflows (upload or CV job → proposals → proposal video), preflight, retry / cancel / restart recovery | EXPERIMENTAL_MULTICUE(_HISTORICAL) profiles | Long-video runs untested; render 2.7× real time |
+| Proposals | Shadow-mode groups, relationships, quality, freshness, proposal timelines, review queue | Multicue cues (camera / team / jersey unavailable) | Weights UNCALIBRATED; no auto-acceptance |
+| Human review | Plan, durable batches, dispositions, DIFFERENT_PERSON, link / merge / split / revoke / roster assign, dry-run validation | — | Batches are not atomic (resumable); reviewer not authenticated |
+| Identities | Canonical store, timelines, metrics, observations, projection recovery | — | Physical metrics (distance, speed, pitch, playing time) unavailable |
+| Evidence and video | Verified crops, evidence view, RAW / PROPOSED / CANONICAL registry, range streaming, freshness | — | No clip generation (seek instead) |
+| Roster | Optional; read-only GETs (D18), explicit initialise | — | — |
+| Evaluation | GT annotation, freeze, evaluation runs | — | Real-match accuracy NOT_MEASURED (no HOLDOUT, partial GT) |
+| Operations | Local single-user backend, cross-process identity locks | — | No auth, CORS `*`, single worker, no hosting / TLS |
+
+- **Recognition-quality limits:**
+  - Swin6 has no usable part visibility (unmasked fallback flagged).
+  - Similarity is uncalibrated.
+  - Most tracklets abstain (183 of 204 unresolved).
+  - RI1 shows a tracklet can contain two players; segmentation is not implemented.
+- **Deployment prerequisites:** authentication with per-user reviewer identity, restricted CORS, TLS, a process
+  model beyond one worker, storage backup, and a GPU encoder for long videos.
+- **Blockers for Phase 9A:** none. Every product operation listed in the reference is available through the API
+  without manual JSON or audit editing.
+
+### 30.13 Tests and data protection
+
+- **Python:** 17 new tests in `tests/test_group_review.py`; the focused identity suites passed 153/153.
+  - Full suite: `python -m pytest tests -q -p no:cacheprovider --ignore=tests/validation` → **645 passed, 2 skipped**, 0 failed (793 s), i.e. 628 + 17 new.
+  - The 2 skips are unchanged: `test_identity_workflow.py:461` and `test_pipeline_integration.py:479`.
+    `Video_Testing_Day.mp4` is still missing.
+  - `git diff --check` is clean.
+- **Frontend:**
+  - `npm test` 30 passed (26 + 4 new in `tests/groupReview.test.ts`);
+  - `npx tsc -b --noEmit` clean;
+  - `npm run build` OK (chunk-size warning only, pre-existing).
+- **Data.** SHA-256 inventories written before the operational steps are identical afterwards:
+  - the Phase 8B store (2,482 files) and its 7A compat store (1,172);
+  - the original Phase 7A store (1,156; audit `902d16e7…`, 8 records);
+  - the Phase 7C workspace (12,857, including both frozen GT revisions);
+  - `data/sportsalgo_local` (17,378);
+  - the three Swin6 checkpoint directories (1,465 files each) and `yolo26m.pt`.
+- **Frozen predictions:** the 27 frozen Phase 7B predictions match `SHA256SUMS`.
+- **Demo copies:** both demo copies changed 0 files during the API runs.
+- **Not committed:** no video, crop, screenshot, review decision or generated artifact.

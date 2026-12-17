@@ -1927,20 +1927,42 @@ def get_job_lineage(match_id: str, job_id: str):
 
 @router.get("/matches/{match_id}/roster")
 def get_match_roster(match_id: str):
+    """Read-only roster (D18, Phase 8C): never creates team records, roster.json or operator knowledge and never marks
+    preprocessing stale. Default Team A / Team B are returned in memory until ``POST /roster/initialize`` (or any
+    roster write) persists them; ``initialized`` tells clients which."""
+    from src.identity import RosterManager
+
+    store = get_local_store()
+    try:
+        manifest = RosterManager(store).read_roster(match_id)
+        teams_dir = store.safe_resolve(Path("matches") / store.validate_identifier(match_id, "match_id") / "roster"
+                                       / "teams")
+        initialized = teams_dir.is_dir() and any(teams_dir.glob("*.json"))
+        return {**manifest.model_dump(mode="json"), "initialized": initialized, "read_only": True}
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.post("/matches/{match_id}/roster/initialize")
+def initialize_match_roster(match_id: str):
+    """Explicit roster initialisation (D18): persists the default Team A / Team B records if none exist and syncs
+    roster.json / operator knowledge. Idempotent; the only roster route besides team/player writes that writes."""
     from src.identity import RosterManager
 
     try:
-        return RosterManager(get_local_store()).get_roster(match_id).model_dump(mode="json")
+        return {**RosterManager(get_local_store()).ensure_default_teams(match_id).model_dump(mode="json"),
+                "initialized": True}
     except StorageError as exc:
         raise _handle_storage_error(exc)
 
 
 @router.get("/matches/{match_id}/teams")
 def list_match_teams(match_id: str):
+    """Read-only (D18): uses ``read_roster``."""
     from src.identity import RosterManager
 
     try:
-        return [t.model_dump(mode="json") for t in RosterManager(get_local_store()).list_teams(match_id)]
+        return [t.model_dump(mode="json") for t in RosterManager(get_local_store()).read_roster(match_id).teams]
     except StorageError as exc:
         raise _handle_storage_error(exc)
 
@@ -1989,9 +2011,11 @@ def list_match_players(
     from src.identity import RosterManager
 
     try:
-        players = RosterManager(get_local_store()).list_players(
-            match_id, team_id=team_id, include_archived=include_archived
-        )
+        players = RosterManager(get_local_store()).read_roster(match_id).players   # read-only (D18)
+        if team_id:
+            players = [p for p in players if p.team_id == team_id]
+        if not include_archived:
+            players = [p for p in players if p.status == "active"]
         return [p.model_dump(mode="json") for p in players]
     except StorageError as exc:
         raise _handle_storage_error(exc)
@@ -2619,7 +2643,7 @@ def get_job_video_output(match_id: str, job_id: str, render_id: str):
         raise _handle_storage_error(exc)
 
 
-@router.get("/matches/{match_id}/jobs/{job_id}/videos/{render_id}/download")
+@router.api_route("/matches/{match_id}/jobs/{job_id}/videos/{render_id}/download", methods=["GET", "HEAD"])
 def download_job_video_output(match_id: str, job_id: str, render_id: str):
     """Streams a published, checksum-verified output by ID only (no client-supplied paths)."""
     from src.identity.video_outputs import video_path
@@ -3568,6 +3592,299 @@ def serve_media_file(file_path: str):
         raise HTTPException(status_code=403, detail="Only media files may be streamed via /media.")
 
     return FileResponse(str(resolved))
+
+
+# ---------------------------------------------------------------------------
+# Phase 8C: match overview, video discovery, group-level Human Review, timelines and evidence views
+# ---------------------------------------------------------------------------
+def _validation_errors(exc: Exception) -> Any:
+    if isinstance(exc, ValidationError):
+        return json.loads(exc.json(include_url=False))
+    return str(exc)[:2000]
+
+
+@router.get("/matches/{match_id}/overview")
+def get_match_overview(match_id: str, job_id: Optional[str] = Query(None),
+                       proposal_run_id: Optional[str] = Query(None),
+                       include_video_freshness: bool = Query(True)):
+    """Read-only match identity dashboard: workflow, tracklets, machine proposals (non-authoritative), canonical
+    identities (human-authorised), review progress, projection consistency, videos and evaluation status."""
+    from src.identity.match_overview import match_overview
+
+    try:
+        return match_overview(get_local_store(), match_id, job_id=job_id, proposal_run_id=proposal_run_id,
+                              include_video_freshness=include_video_freshness)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/videos")
+def get_match_videos(match_id: str, job_id: Optional[str] = Query(None), include_freshness: bool = Query(True)):
+    """Read-only: source video plus every registered RAW / PROPOSED / CANONICAL output with current vs historical."""
+    from src.identity.match_overview import match_videos
+
+    try:
+        return match_videos(get_local_store(), match_id, job_id=job_id, with_freshness=include_freshness)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.api_route("/matches/{match_id}/source-video", methods=["GET", "HEAD"])
+def stream_source_video(match_id: str):
+    """The match's registered source video only (no client paths). Supports HTTP byte ranges (206 / 416) and streams
+    from disk without loading the file into memory."""
+    store = get_local_store()
+    try:
+        store.get_match(match_id)
+        meta = store.get_video_metadata(match_id)
+        path = store.get_match_video_abs_path(match_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+    if meta is None or path is None:
+        raise HTTPException(status_code=404, detail={"code": "SOURCE_VIDEO_NOT_FOUND", "match_id": match_id})
+    return FileResponse(str(path), media_type=meta.mime_type or "video/mp4")
+
+
+@router.post("/matches/{match_id}/identity/review/plan")
+def preview_group_review_plan(match_id: str, payload: Dict[str, Any] = Body(...)):
+    """Side-effect-free review plan: exact operations, whole-component validation, disconnected components,
+    conflicts and the relationships that stay unresolved. Never writes."""
+    from src.identity.group_review import GroupReviewRequest, build_review_plan, public_plan
+
+    try:
+        req = GroupReviewRequest.model_validate(payload)
+    except (ValidationError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail={"code": "INVALID_REVIEW_REQUEST", "committed": False,
+                                                     "errors": _validation_errors(exc)})
+    try:
+        return public_plan(build_review_plan(get_local_store(), match_id, req))
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.post("/matches/{match_id}/identity/review/batches")
+def commit_group_review_batch(match_id: str, payload: Dict[str, Any] = Body(...)):
+    """Commit one group review decision as a durable, resumable batch of event-first identity events (not atomic).
+
+    201 COMMITTED; 200 ALREADY_COMMITTED (exact retry) or NOTHING_TO_COMMIT; 409 REFUSED, STALE_REVIEW_PLAN or
+    PARTIALLY_COMMITTED (retry the same idempotency_key to resume). The body always carries ``batch_status``."""
+    from src.identity.group_review import GroupReviewCommit, GroupReviewOutcome, commit_group_review
+
+    try:
+        req = GroupReviewCommit.model_validate(payload)
+    except (ValidationError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail={"code": "INVALID_REVIEW_REQUEST", "committed": False,
+                                                     "errors": _validation_errors(exc)})
+    try:
+        code, body = commit_group_review(get_local_store(), match_id, req)
+    except GroupReviewOutcome as outcome:
+        return JSONResponse(status_code=outcome.http_status, content=outcome.body)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+    return JSONResponse(status_code=code, content=body)
+
+
+@router.get("/matches/{match_id}/identity/review/batches")
+def list_group_review_batches(match_id: str, job_id: Optional[str] = Query(None),
+                              proposal_run_id: Optional[str] = Query(None)):
+    from src.identity.group_review import list_batches
+
+    try:
+        rows = list_batches(get_local_store(), match_id, proposal_run_id=proposal_run_id, job_id=job_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+    return {"match_id": match_id, "total": len(rows),
+            "batches": [{k: r.get(k) for k in ("batch_id", "batch_status", "job_id", "reviewer", "created_at",
+                                               "updated_at", "stop_reason")}
+                        | {"source": (r.get("plan") or {}).get("source"),
+                           "operation_count": len(r.get("operations", [])),
+                           "committed_event_ids": [o["event_id"] for o in r.get("operations", [])
+                                                   if o.get("status") in ("COMMITTED", "ALREADY_COMMITTED")]}
+                        for r in rows]}
+
+
+@router.get("/matches/{match_id}/identity/review/batches/{batch_id}")
+def get_group_review_batch(match_id: str, batch_id: str):
+    """Read-only batch journal reconciled with the audit (an interrupted batch reports PARTIALLY_COMMITTED)."""
+    from src.identity.group_review import batch_status_view
+
+    try:
+        return batch_status_view(get_local_store(), match_id, batch_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.post("/matches/{match_id}/identity/review/dispositions")
+def record_group_review_disposition(match_id: str, payload: Dict[str, Any] = Body(...)):
+    """Non-authoritative review state: EXCLUDE_MEMBER / RESTORE_MEMBER, REJECT_ / DEFER_ / RESTORE_RELATIONSHIP,
+    REJECT_ / DEFER_ / REOPEN_PROPOSAL. Never creates negative identity evidence (use different-person for that)."""
+    from src.identity.group_review import DispositionRequest, record_disposition
+
+    try:
+        req = DispositionRequest.model_validate(payload)
+    except (ValidationError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail={"code": "INVALID_DISPOSITION", "committed": False,
+                                                     "errors": _validation_errors(exc)})
+    try:
+        code, body = record_disposition(get_local_store(), match_id, req)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+    return JSONResponse(status_code=code, content=body)
+
+
+@router.get("/matches/{match_id}/identity/review/dispositions")
+def list_group_review_dispositions(match_id: str, proposal_run_id: Optional[str] = Query(None),
+                                   proposal_group_id: Optional[str] = Query(None),
+                                   limit: int = Query(200, ge=1, le=2000), offset: int = Query(0, ge=0)):
+    from src.identity.group_review import read_dispositions
+
+    store = get_local_store()
+    try:
+        store.get_match(match_id)
+        journal = read_dispositions(store, match_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+    rows = [r for r in journal["records"] if (not proposal_run_id or r.get("proposal_run_id") == proposal_run_id)
+            and (not proposal_group_id or proposal_group_id in (r.get("proposal_group_id"), r.get("proposal_label")))]
+    return {"match_id": match_id, "journal_status": journal["status"], "authoritative": False, "total": len(rows),
+            "limit": limit, "offset": offset, "dispositions": rows[offset: offset + limit]}
+
+
+@router.get("/matches/{match_id}/identity/grouping-proposals/runs/{proposal_run_id}/review-queue")
+def get_group_review_queue(match_id: str, proposal_run_id: str):
+    """Read-only: every group of the run with its review state (pending groups survive restarts)."""
+    from src.identity.group_review import review_queue
+
+    try:
+        return review_queue(get_local_store(), match_id, proposal_run_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.post("/matches/{match_id}/identity/review/different-person")
+def record_group_review_different_person(match_id: str, payload: Dict[str, Any] = Body(...)):
+    """Explicit DIFFERENT_PERSON: an authoritative cannot_link_tracklets event through the event-first transaction
+    service, plus a non-authoritative review-queue pointer when a proposal group is given."""
+    from src.identity.group_review import DifferentPersonRequest, record_different_person
+
+    try:
+        req = DifferentPersonRequest.model_validate(payload)
+    except (ValidationError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail={"code": "INVALID_REVIEW_REQUEST", "committed": False,
+                                                     "errors": _validation_errors(exc)})
+    try:
+        code, body = record_different_person(get_local_store(), match_id, req)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+    return JSONResponse(status_code=code, content=body)
+
+
+@router.post("/matches/{match_id}/identity/events/validate")
+def validate_identity_event_route(match_id: str, payload: Dict[str, Any] = Body(...)):
+    """Dry run of POST /identity/events (any supported event type): same validation and coded refusals; nothing is
+    appended and the simulated result is not authoritative."""
+    from src.identity.identity_transactions import IdentityEventSubmission, validate_identity_event
+
+    try:
+        submission = IdentityEventSubmission.model_validate(payload)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail={
+            "code": "INVALID_REQUEST", "committed": False, "message": "Invalid identity event request.",
+            "errors": json.loads(exc.json(include_url=False))})
+    try:
+        return validate_identity_event(match_id, submission, store=get_local_store())
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/canonical-identities/{canonical_identity_id}/timeline")
+def get_canonical_identity_timeline(match_id: str, canonical_identity_id: str,
+                                    max_intervals: int = Query(200, ge=0, le=5000)):
+    """Authoritative player timeline: appearances (full extent vs genuine), genuine intervals on the media clock,
+    gaps (tracklet boundary vs not observed), metrics, evidence, supporting events, conflicts and roster binding."""
+    from src.identity.identity_timelines import canonical_timeline
+
+    try:
+        return canonical_timeline(get_local_store(), match_id, canonical_identity_id, max_intervals=max_intervals)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/canonical-identities/{canonical_identity_id}/observations")
+def get_canonical_identity_observations(match_id: str, canonical_identity_id: str,
+                                        limit: int = Query(500, ge=1, le=5000), offset: int = Query(0, ge=0),
+                                        include_synthetic: bool = Query(False), stride: int = Query(1, ge=1, le=300)):
+    """Paged image-space observations (bounding-box trajectory) of one identity's member tracklets."""
+    from src.identity.identity_timelines import canonical_observations
+
+    try:
+        return canonical_observations(get_local_store(), match_id, canonical_identity_id, limit=limit, offset=offset,
+                                      include_synthetic=include_synthetic, stride=stride)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/identity/player-metrics")
+def get_identity_player_metrics(match_id: str, limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0)):
+    """Observation metrics of every canonical identity (camera-visible, image space; no physical metrics)."""
+    from src.identity.identity_timelines import identity_metrics_summary
+
+    try:
+        return identity_metrics_summary(get_local_store(), match_id, limit=limit, offset=offset)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/identity/grouping-proposals/runs/{proposal_run_id}/groups/{group_id}/timeline")
+def get_proposal_group_timeline(match_id: str, proposal_run_id: str, group_id: str,
+                                max_intervals: int = Query(200, ge=0, le=5000)):
+    """Machine proposal timeline (never authoritative): members, genuine intervals, gaps, evidence, supporting and
+    competing relationships with cue explanations, quality, review state and freshness."""
+    from src.identity.identity_timelines import proposal_timeline
+
+    try:
+        return proposal_timeline(get_local_store(), match_id, proposal_run_id, group_id, max_intervals=max_intervals)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/tracklets/{tracklet_id}/evidence")
+def get_tracklet_evidence_view(match_id: str, job_id: str, tracklet_id: str):
+    """Read-only evidence view of one tracklet: extents, genuine intervals, verified crops (none are generated),
+    canonical state, media clock and a source-video playback window."""
+    from src.identity.identity_timelines import tracklet_evidence_view
+
+    store = get_local_store()
+    try:
+        store.get_job(job_id, match_id=match_id)
+        return tracklet_evidence_view(store, match_id, job_id, tracklet_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/tracklets/{tracklet_id}/observations")
+def get_tracklet_observations(match_id: str, job_id: str, tracklet_id: str,
+                              limit: int = Query(500, ge=1, le=5000), offset: int = Query(0, ge=0),
+                              include_synthetic: bool = Query(False), stride: int = Query(1, ge=1, le=300)):
+    from src.identity.identity_timelines import observation_page
+    from src.identity.tracklet_layer import make_tracklet_id
+
+    store = get_local_store()
+    tid = make_tracklet_id(int(tracklet_id)) if tracklet_id.isdigit() else tracklet_id
+    try:
+        store.get_job(job_id, match_id=match_id)
+        store.validate_identifier(tid, "tracklet_id")
+        page = observation_page(store, match_id, [(job_id, tid)], limit=limit, offset=offset,
+                                include_synthetic=include_synthetic, stride=stride)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+    if page["total"] == 0 and not include_synthetic:
+        from src.identity.canonical_store import load_job_observations
+
+        if tid not in load_job_observations(store, match_id, job_id).tracklets:
+            raise HTTPException(status_code=404, detail={"code": "TRACKLET_NOT_FOUND", "job_id": job_id,
+                                                         "tracklet_id": tid})
+    return {"match_id": match_id, "job_id": job_id, "tracklet_id": tid, **page}
 
 
 def _register_workflow_ports() -> None:

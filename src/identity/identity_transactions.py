@@ -453,7 +453,20 @@ class _Context:
         if loaded["status"] == "READY" and loaded["revision"] == self.revision:
             self.before = loaded["content"]
         else:
-            self.before = self.cstore.compute(self.deps, raw=self.log["raw"])
+            # Phase 8C: reuse an in-memory projection already computed for exactly these dependencies (the revision
+            # is the checksum of every input, and the projection is a pure function of them).
+            from . import canonical_store as _cs
+
+            key = (str(store.root), match_id, self.revision)
+            with _cs._EPHEMERAL_LOCK:
+                cached = _cs._EPHEMERAL.get(key)
+            if cached is None:
+                cached = self.cstore.compute(self.deps, raw=self.log["raw"])
+                with _cs._EPHEMERAL_LOCK:
+                    _cs._EPHEMERAL[key] = cached
+                    while len(_cs._EPHEMERAL) > 16:
+                        _cs._EPHEMERAL.popitem(last=False)
+            self.before = cached
         self.jobs = canonical_jobs(store, match_id)
         self.universe = {(job, row["tracklet_id"]): row for job, rows in (self.before.get("tracklets") or {}).items()
                          for row in rows}
@@ -738,15 +751,69 @@ def _response(store: LocalStorageService, match_id: str, row: Dict[str, Any], *,
         "new_conflicts": (validation or {}).get("new_conflicts", []),
         "new_warnings": (validation or {}).get("new_warnings", []),
         "projection_status": projections["status"],
-        "projection_recovery_required": projections["status"] != "CONSISTENT",
+        "projection_recovery_required": projections["status"] not in ("CONSISTENT", "DEFERRED"),
         "projections": {k: {kk: vv for kk, vv in v.items() if kk != "summary"} for k, v in projections["steps"].items()},
         "projection_errors": projections["errors"],
     }
 
 
+DEFERRED_PROJECTIONS: Dict[str, Any] = {"status": "DEFERRED", "steps": {}, "errors": []}
+
+
+def validate_identity_event(match_id: str, submission: IdentityEventSubmission, *,
+                            store: Optional[LocalStorageService] = None) -> Dict[str, Any]:
+    """Phase 8C dry run (``POST /identity/events/validate``): exactly the validation of ``submit_identity_event``
+    against the current log snapshot, without appending anything. Refusals raise the same coded errors; an accepted
+    submission returns the simulated affected identities. Never writes; the simulated result is not authoritative."""
+    st = store or get_local_store()
+    st.get_match(match_id)
+    try:
+        st.get_job(submission.job_id, match_id=match_id)
+    except StorageNotFoundError:
+        raise _fail("JOB_NOT_FOUND", f"Job '{submission.job_id}' does not belong to match '{match_id}'.", 404) from None
+    if submission.event_type not in SUPPORTED_EVENT_TYPES:
+        raise _fail("UNSUPPORTED_EVENT_TYPE", f"Event type '{submission.event_type.value}' is not written by this "
+                    "endpoint; legacy review actions use POST /reviews.", 422)
+    fingerprint = request_fingerprint(submission)
+    for _ in range(MAX_ATTEMPTS):
+        try:
+            ctx = _Context(st, match_id)
+        except StaleAuditLog:
+            continue
+        existing = _find_by_key(ctx.log["rows"], submission.idempotency_key)
+        if existing is not None:
+            recorded = (existing.get("evidence_snapshot") or {}).get("request_sha256")
+            return {"valid": recorded == fingerprint, "would_commit": False,
+                    "outcome": "ALREADY_COMMITTED" if recorded == fingerprint else "IDEMPOTENCY_KEY_REUSED",
+                    "event_id": _record_id(existing), "canonical_revision": ctx.revision}
+        if submission.expected_canonical_revision and submission.expected_canonical_revision != ctx.revision:
+            raise _fail("STALE_CANONICAL_REVISION", "The canonical projection changed since the operator view was "
+                        "loaded; reload and resubmit.", 409,
+                        expected_canonical_revision=submission.expected_canonical_revision,
+                        current_canonical_revision=ctx.revision)
+        event = _build_event(ctx, submission, event_id_for(match_id, submission.idempotency_key), fingerprint)
+        after = ctx.simulate(event)
+        validation = _validate_outcome(ctx, event, after)
+        return {"valid": True, "would_commit": True, "outcome": "VALID", "authoritative": False,
+                "event_type": event.event_type.value, "canonical_revision": ctx.revision,
+                "affected_canonical_identity_ids": [cid for cid in validation["canonical_identity_ids"]
+                                                    if any(r["canonical_identity_id"] == cid for r in ctx.before["identities"])],
+                "simulated_identities": [{k: v for k, v in _identity_summary(r).items() if k != "canonical_identity_id"}
+                                         | {"existing_canonical_identity_id": r["canonical_identity_id"]
+                                            if r["canonical_identity_id"] in ctx.by_cid else None}
+                                         for r in validation["after_records"]],
+                "new_conflicts": validation["new_conflicts"], "new_warnings": validation["new_warnings"]}
+    raise _fail("WRITE_CONTENTION", "Identity inputs kept changing during validation. Retry.", 503)
+
+
 def submit_identity_event(match_id: str, submission: IdentityEventSubmission, *,
-                          store: Optional[LocalStorageService] = None) -> Tuple[int, Dict[str, Any]]:
-    """Validate, commit (event-first) and project one schema-2 identity event. Returns (HTTP status, body)."""
+                          store: Optional[LocalStorageService] = None,
+                          publish_projections: bool = True) -> Tuple[int, Dict[str, Any]]:
+    """Validate, commit (event-first) and project one schema-2 identity event. Returns (HTTP status, body).
+
+    ``publish_projections=False`` (Phase 8C group-review batches only) commits the event but leaves the projection
+    refresh to the caller, which publishes once after its last event; the response then reports
+    ``projection_status=DEFERRED``. The commit point and validation are identical."""
     st = store or get_local_store()
     st.get_match(match_id)
     try:
@@ -771,7 +838,7 @@ def submit_identity_event(match_id: str, submission: IdentityEventSubmission, *,
         ensure_log_writable(ctx.log)
         existing = _find_by_key(ctx.log["rows"], submission.idempotency_key)
         if existing is not None:
-            return _replay(st, match_id, existing, fingerprint)
+            return _replay(st, match_id, existing, fingerprint, publish_projections=publish_projections)
         if submission.expected_canonical_revision and submission.expected_canonical_revision != ctx.revision:
             raise _fail("STALE_CANONICAL_REVISION", "The canonical projection changed since the operator view was "
                         "loaded; reload and resubmit.", 409, expected_canonical_revision=submission.expected_canonical_revision,
@@ -787,7 +854,8 @@ def submit_identity_event(match_id: str, submission: IdentityEventSubmission, *,
         except StaleAuditLog:
             continue
         commit.update(attempts=attempt, validate_and_commit_seconds=round(perf_counter() - started, 6))
-        projections = publish_identity_projections(st, match_id, job_id=event.job_id)
+        projections = (publish_identity_projections(st, match_id, job_id=event.job_id) if publish_projections
+                       else DEFERRED_PROJECTIONS)
         return 201, _response(st, match_id, row, commit=commit, projections=projections, replay=False,
                               validation=validation)
     raise _fail("WRITE_CONTENTION", "Identity inputs kept changing during validation; nothing was recorded. Retry.",
@@ -795,12 +863,13 @@ def submit_identity_event(match_id: str, submission: IdentityEventSubmission, *,
 
 
 def _replay(st: LocalStorageService, match_id: str, existing: Dict[str, Any],
-            fingerprint: str) -> Tuple[int, Dict[str, Any]]:
+            fingerprint: str, *, publish_projections: bool = True) -> Tuple[int, Dict[str, Any]]:
     recorded = (existing.get("evidence_snapshot") or {}).get("request_sha256")
     if recorded != fingerprint:
         raise _fail("IDEMPOTENCY_KEY_REUSED", "This idempotency key was already used for a different request.", 409,
                     original_event_id=_record_id(existing))
-    projections = publish_identity_projections(st, match_id, job_id=existing.get("job_id"))
+    projections = (publish_identity_projections(st, match_id, job_id=existing.get("job_id")) if publish_projections
+                   else DEFERRED_PROJECTIONS)
     return 200, _response(st, match_id, existing, commit=None, projections=projections, replay=True, validation=None)
 
 

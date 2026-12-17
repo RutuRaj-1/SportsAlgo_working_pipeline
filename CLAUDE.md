@@ -87,6 +87,12 @@ Permanent instructions for agents working in this repository. Keep this file sho
     `projection_status=RECOVERY_REQUIRED`, never as an uncommitted write. Never append to the audit any other way, never append
     after a torn final record (blocked until the explicit `quarantine_torn_audit_tail`), and never truncate or rewrite it
     otherwise. New mutations require an explicit `job_id` and an idempotency key (event ID = hash of match + key).
+18. Group-level review (`src/identity/group_review.py`) commits only through `submit_identity_event`, one event per
+    operation with deterministic keys. Batches are durable and resumable, not atomic, and must never be described as
+    atomic or revoked silently. A plan validates the whole resulting component and never invents bridging links.
+    Dispositions (exclude, reject, defer) are non-authoritative and never become cannot-links; DIFFERENT_PERSON is an
+    explicit `cannot_link_tracklets` event. Roster GETs use `read_roster()` (D18). The frontend contract is
+    `SPORTSALGO_FRONTEND_API_REFERENCE.md`.
 
 ## Working rules
 

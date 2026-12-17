@@ -111,7 +111,16 @@ def resolve_proposal_overlay_map(store: LocalStorageService, match_id: str, job_
 
 def overlay_for_mode(store: LocalStorageService, match_id: str, job_id: str, request: RenderRequest
                      ) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
-    """(overlay map or None for RAW, semantic dependencies). Read-only."""
+    """(overlay map or None for RAW, semantic dependencies). Read-only (memoised inside a read snapshot)."""
+    from .read_snapshot import memoized
+
+    key = ("overlay_for_mode", str(store.root), match_id, job_id, json.dumps(request.model_dump(mode="json"),
+                                                                             sort_keys=True))
+    return memoized(key, lambda: _overlay_for_mode_uncached(store, match_id, job_id, request))
+
+
+def _overlay_for_mode_uncached(store: LocalStorageService, match_id: str, job_id: str, request: RenderRequest
+                               ) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
     from .canonical_store import _job_source_video
 
     out = store.get_job_output_dir(match_id, job_id)

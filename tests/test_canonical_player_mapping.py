@@ -73,6 +73,7 @@ def _setup_prompt08_workspace(
     job_id: str = "job_p08_01",
     track_specs: Sequence[Dict[str, Any]],
     fps: float = 30.0,
+    empty_roster: bool = False,
 ) -> Dict[str, Any]:
     store = LocalStorageService(tmp_path / "store")
     monkeypatch.setenv("SPORTSALGO_DATA_ROOT", str(store.root))
@@ -119,18 +120,20 @@ def _setup_prompt08_workspace(
         encoding="utf-8",
     )
 
-    roster_mgr = RosterManager(store)
-    roster = roster_mgr.get_roster(mid)
-    team_a = next(t for t in roster.teams if t.side == "team_a")
-    team_b = next(t for t in roster.teams if t.side == "team_b")
+    p1 = p2 = p3 = {"player": None}
+    if not empty_roster:   # Phase 8C fixtures may need a match with no roster at all (no teams, players or refs)
+        roster_mgr = RosterManager(store)
+        roster = roster_mgr.get_roster(mid)
+        team_a = next(t for t in roster.teams if t.side == "team_a")
+        team_b = next(t for t in roster.teams if t.side == "team_b")
 
-    ref_a1 = store.save_reference_image(mid, original_filename="p1.jpg", content=_jpg_bytes(11), category="Jersey front photographs", team=team_a.team_name)
-    ref_a2 = store.save_reference_image(mid, original_filename="p2.jpg", content=_jpg_bytes(22), category="Jersey front photographs", team=team_a.team_name)
-    ref_b1 = store.save_reference_image(mid, original_filename="p3.jpg", content=_jpg_bytes(33), category="Jersey front photographs", team=team_b.team_name)
+        ref_a1 = store.save_reference_image(mid, original_filename="p1.jpg", content=_jpg_bytes(11), category="Jersey front photographs", team=team_a.team_name)
+        ref_a2 = store.save_reference_image(mid, original_filename="p2.jpg", content=_jpg_bytes(22), category="Jersey front photographs", team=team_a.team_name)
+        ref_b1 = store.save_reference_image(mid, original_filename="p3.jpg", content=_jpg_bytes(33), category="Jersey front photographs", team=team_b.team_name)
 
-    p1 = roster_mgr.create_player(mid, team_id=team_a.team_id, player_name="Aarav Nair", jersey_number="10", reference_asset_ids=[ref_a1.asset_id])
-    p2 = roster_mgr.create_player(mid, team_id=team_a.team_id, player_name="Rohan Patel", jersey_number="7", reference_asset_ids=[ref_a2.asset_id])
-    p3 = roster_mgr.create_player(mid, team_id=team_b.team_id, player_name="Kabir Khan", jersey_number="10", reference_asset_ids=[ref_b1.asset_id])
+        p1 = roster_mgr.create_player(mid, team_id=team_a.team_id, player_name="Aarav Nair", jersey_number="10", reference_asset_ids=[ref_a1.asset_id])
+        p2 = roster_mgr.create_player(mid, team_id=team_a.team_id, player_name="Rohan Patel", jersey_number="7", reference_asset_ids=[ref_a2.asset_id])
+        p3 = roster_mgr.create_player(mid, team_id=team_b.team_id, player_name="Kabir Khan", jersey_number="10", reference_asset_ids=[ref_b1.asset_id])
 
     job = store.create_job(
         mid,
@@ -411,18 +414,19 @@ def _setup_prompt08_workspace(
     assert ev_sha is not None
     write_contact_sheets(out_dir, manifest, ev_sha)
 
-    # Populate distinct deterministic Swin6 reference vectors
-    ref_vecs = {
-        ref_a1.asset_id: _unit_parts({0: 1.0}),
-        ref_a2.asset_id: _unit_parts({1: 1.0}),
-        ref_b1.asset_id: _unit_parts({2: 1.0}),
-    }
-    build_reference_embedding_index(
-        mid,
-        job.job_id,
-        store=store,
-        feature_extractor=lambda path: (ref_vecs[next(k for k in ref_vecs if k in str(path))], np.zeros(6, dtype=np.float32)),
-    )
+    if not empty_roster:
+        # Populate distinct deterministic Swin6 reference vectors
+        ref_vecs = {
+            ref_a1.asset_id: _unit_parts({0: 1.0}),
+            ref_a2.asset_id: _unit_parts({1: 1.0}),
+            ref_b1.asset_id: _unit_parts({2: 1.0}),
+        }
+        build_reference_embedding_index(
+            mid,
+            job.job_id,
+            store=store,
+            feature_extractor=lambda path: (ref_vecs[next(k for k in ref_vecs if k in str(path))], np.zeros(6, dtype=np.float32)),
+        )
     refresh_player_memory(store, mid, job.job_id)
 
     return {
