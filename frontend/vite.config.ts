@@ -13,6 +13,16 @@ export default defineConfig({
       '@': fileURLToPath(new URL('./src', import.meta.url)),
     },
   },
+  build: {
+    rolldownOptions: {
+      output: {
+        // Phase 9B: one shared icon chunk instead of dozens of sub-kilobyte per-icon chunks after route splitting.
+        codeSplitting: {
+          groups: [{ name: 'icons', test: /node_modules[\\/]lucide-react/ }],
+        },
+      },
+    },
+  },
   server: {
     port: 5173,
     proxy: {

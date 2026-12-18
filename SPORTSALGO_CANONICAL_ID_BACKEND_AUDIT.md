@@ -3461,3 +3461,208 @@ No improvement claims are made; no comparative optimisation was performed.
 - **Frozen predictions:** the 27 frozen Phase 7B predictions match `SHA256SUMS`.
 - **Tests used copies only:** all browser tests used copies or fixtures under `%USERPROFILE%\SportsAlgo_demos\phase9a_frontend`.
 - **Not committed:** no video, crop, screenshot, review decision or match state.
+
+## 32. Phase 9B (2026-12-18): comparison player, timelines, analytics, inspector, exports and optimisation
+
+### 32.1 Starting state
+Branch `semiautomated-workflow`; local and `origin` were both `59fa589`. `README.md` (modified) and `DEPLOYMENT.md`
+(untracked) are preserved and not committed.
+
+### 32.2 Backend (read-only additions; no change to transactions, models, thresholds or grouping)
+- **New module `src/identity/match_analytics.py`.** All read paths run in one `read_snapshot`. The overview's
+  proposal-run rule is factored into `match_overview.select_proposal_run` and shared, so both choose the same run.
+  - `match_analytics`: counts with definitions and denominators; the resolution cross-tab (cells sum to Stage 9);
+    the distributions; potential (Σ size−1, hypothetical) vs reviewed consolidation; reappearance series bucketed with
+    `evaluation.GAP_BUCKET_SPECS` (candidate / machine-selected / human-reviewed; independently evaluated =
+    NOT_MEASURED); long-gap rows; recorded stage timings only.
+  - `inspect_tracklet`: findings are backend reason codes with their source artifact, and nothing is inferred.
+  - `export_dataset`: ten datasets.
+    - **Pinning:** every page carries `source_fingerprint`, a SHA-256 over Stage 9, the source video, the canonical
+      revision, the audit log, the disposition journal, the proposal content and freshness, and the evidence status.
+    - **Hygiene:** strings that look like filesystem paths are withheld, and embeddings are never read.
+  - `run_diagnostics`: Phase 10 benchmark schema 1.0.0. Peak GPU memory is recorded; CPU RAM and frontend timings are
+    NOT_MEASURED unless supplied externally (`scripts/benchmark_snapshot.py`).
+- **Routes:** `GET /matches/{m}/analytics`, `GET /matches/{m}/jobs/{job}/tracklets/{trk}/inspect`,
+  `GET /matches/{m}/exports`, `GET /matches/{m}/exports/{dataset}` and `GET /matches/{m}/jobs/{job}/diagnostics`.
+- **Additive video provenance** (`job_video_outputs`):
+  - per row: `match_id`, `job_id`, `source_video_sha256`, `stage_9_sha256`, `renderer_version`, `media_timing` (from
+    the render provenance), `output.fps` and `render_metrics`;
+  - per job: `media_clock` (status, classification, nominal fps, verified) plus the source and Stage 9 hashes.
+
+  Existing fields are unchanged.
+- **Tests:** `tests/test_phase9b_analytics.py` (8). They cover:
+  - analytics denominators and consolidation before and after a review;
+  - bucket boundaries and undefined denominators;
+  - read-only GETs (file-hash snapshot);
+  - inspector reason codes (unresolved, cannot-link, member) and a 404;
+  - export completeness across pages, and the fingerprint changing after a review;
+  - the identity register and the interval filter;
+  - export hygiene: no paths, embeddings or other matches, and bad parameters rejected;
+  - video provenance fields;
+  - diagnostics NOT_MEASURED fields.
+
+### 32.3 Frontend
+- **Logic modules** (`src/lib/`, unit-tested in `tests/phase9bLogic.test.ts`, 36 tests):
+  - `videoSync.ts`: compatibility rules and the leader/follower controller. `SYNC_TOLERANCE_SECONDS` = 0.1. Explicit
+    operator `play()` / `pause()`.
+  - `timelineModel.ts`: lanes, gap labels, viewport zoom/pan, bounded aggregation, appearance navigation and keyboard.
+  - `analyticsModel.ts`, `inspectorModel.ts` and `exportModel.ts`: RFC 4180 CSV with formula-injection protection, a
+    parser, pinned collection, scrubbing, filenames, metadata and the Markdown report.
+  - `loading.ts`: bounded concurrency and chunk retry.
+  - `videoModes.ts` (extended): lifecycle (CURRENT / STALE / UNAVAILABLE / RENDERING / FAILED / CORRUPT),
+    re-render actions and comparison candidates.
+- **Components:** `ComparisonPlayer`, `AppearanceTimeline` (SVG, per-instance hatch, pointer and keyboard), `BarList`
+  (single hue, table view) and `MatchAnalyticsPanel` (lazy).
+- **Pages:**
+  - new: `TrackletInspectorPage` and `ExportsPage`;
+  - `VideoOutputsPage` rewritten (comparison, navigation by identity or group, lifecycle, provenance);
+  - `IdentitiesPage`: register, timeline linked to the video, links;
+  - `AnalysisWorkspacePage`: analytics.
+- **Navigation and code splitting:** `App.tsx` routes are lazy (retried once, Suspense fallback, error boundary),
+  with one icon chunk. The sidebar adds *Tracklet inspector* and *Exports & report*.
+
+### 32.4 Defects found and fixed
+1. **Player pause/play inversion.** An operator pause during an internal buffering pause was read as *play*,
+   because the toggle used `video.paused`. Fixed with explicit intent in the controller; regression unit test T7b.
+   Found by an intermittent browser failure (run 3).
+2. **390 px overflow on the Analysis workspace.**
+   - Unbreakable revision hashes in the consolidation notes;
+   - a closed `<details>` table still counted in layout;
+   - pre-existing legacy runtime-checkpoint and overlay-path strings.
+
+   All now wrap or render only when opened.
+3. **Tooltip-only definitions.** The eligible-coverage ratio and the metric definitions were only in tooltips, out of
+   reach of keyboard and touch users. Both are now visible text.
+4. **Group selector truncation.** The proposal-group selector loaded 200 of 400 groups without saying so. It now
+   states "first 200 of 400" and links to Human Review.
+5. **Comparison player remount.** The `panes` deep link did not remount the player, and lane clicks did full page
+   loads. Both fixed.
+6. **Test fixture (not product).** The synthetic test video was MPEG-4 Part 2, which Chrome cannot decode. It is now
+   H.264, as real uploads are.
+
+### 32.5 Real-browser verification (`frontend/e2e/phase9b.e2e.mjs`; run 4)
+18/18 scenarios pass. The only console entry is Chrome's network log of the designed `409 IDENTITY_CONFLICT`
+refusal in scenario C; there are 0 JavaScript errors.
+
+**Night Trial 4 copy (read-only).**
+- **Analytics:** 204 / 120 / 9 / 21 / 183; 10.29 % (21/204) and 17.5 % (21/120); potential consolidation 12
+  (hypothetical); reviewed 0; NOT_MEASURED.
+- **Comparison:** source vs PROPOSED SYNCHRONISED; drift 0 ms after pause; shared seek to 12.5 s on both panes;
+  speed 1.5× propagated; G002 timeline jumps to 11.6 s and 55.033 s.
+- **Inspector:** `trk_0007` shows INELIGIBLE_EVIDENCE; `trk_0178` has a Human Review link.
+- **Exports:** a complete export (204 records) with a provenance sidecar.
+
+**Phase 7A copy (read-only).**
+- **Preserved:** P1–P4, 8 audit events (`902d16e7…`, byte-identical to its source) and 3 cannot-links.
+- **Timeline:** P1 seeks to 11.6, 55.033 and 85.467 s; gaps 27.7 and 18.7 s.
+- **Register export:** P1 = `trk_0178;trk_0438;trk_0765`, longest gap 27.667 s.
+- **Comparison:** source, PROPOSED and CANONICAL in three panes, SYNCHRONISED.
+
+**Scale.**
+- **Reference Night (513 tracklets):** analytics 4.0 s; export 513 records over 3 pages of 200, no duplicates.
+- **800-tracklet fixture:** 800 records over 3 pages; 400 groups.
+
+**Controlled fixture (synthetic H.264, verified constant-frame-rate clock).**
+
+| Scenario | Result |
+|---|---|
+| Explicit CANONICAL render | Works; nothing renders automatically |
+| Comparison | Three panes SYNCHRONISED; 3 / 2 / 2 / 1 columns at 1440 / 1024 / 768 / 390 px, 0 px overflow; keyboard `l` steps +5 s |
+| A. Bind | P1 becomes VERIFIED, same ID |
+| H. Stale after review | CANONICAL STALE, re-render offered, no render started; I. explicit re-render makes it CURRENT and keeps the old one as historical |
+| B. Merge | P1 + P2 merged; P1 survives |
+| C. Refused merge | P1 + P3 refused with `IDENTITY_CONFLICT`; state unchanged |
+| D. Split | P1 keeps its number; the departing tracklets become P4 |
+| E. Revoke | P3 RETIRED |
+| J. Restart | IDs and numbers identical after refresh and a real backend restart |
+| F. Recovery | Interrupted batch reaches COMMITTED (`recovered_from_audit`) |
+| G. Workflow retry | Genuine `RENDERING_FAILED` (undecodable source file); after restoring the file, browser retry reaches COMPLETED |
+
+The RAW_TRACKING workflow in G was started through the public API, because the UI lists identity profiles only.
+
+**Layout and loading.**
+- **Overflow:** analysis, identities, inspector, exports and videos show 0 px overflow at 1440 / 1024 / 768 / 390 px.
+- **Keyboard:** the timeline zooms and pans; `n` seeks to 11.6 s.
+- **Code splitting:** the video, evaluation and export chunks load lazily and never appear in the initial load; deep
+  links never render a blank page.
+
+**Earlier runs.**
+
+| Run | Result | Cause |
+|---|---|---|
+| 1 | 11/18 | Defects 2, 3 and 6, plus harness issues: range input set with `fill`; a fetch issued before navigation |
+| 2 | 15/18 | Defect 2 (remaining part); harness waits |
+| 3 | 17/18 | Defect 1 |
+
+**Phase 9A regression** (`e2e/phase9a.e2e.mjs`, rebuilt 9A fixture): **16/16, 0 console errors**. Scenario L's
+assertion was updated for the 9B lifecycle wording (an empty RAW slot shows `UNAVAILABLE` and "No RAW output
+rendered"). The requirement is unchanged.
+
+### 32.6 Bundle (Vite 8, same settings; `logs/bundle_sizes.json`)
+
+| | 9A baseline | 9B |
+|---|---|---|
+| JS files | 1 | 33 |
+| Initial JS (entry + modulepreload) | 1,046,171 B (271,092 gz) | 365,753 B (113,391 gz) — −65 % raw, −58 % gz |
+| Total emitted JS | 1,046,171 B (271,092 gz) | 1,159,547 B (327,054 gz) — +11 % raw, +21 % gz |
+
+The application as a whole did not get smaller. The new features add code, which is now loaded per route.
+
+### 32.7 Latency investigation (§20)
+
+**Browser, run 4 (cold contexts).**
+
+| Measure | Night Trial 4 | Reference Night |
+|---|---|---|
+| App shell | 0.16 s | 0.11 s |
+| First content | 3.5 s | 3.4 s |
+| Overview | 4.6 s | 3.5 s |
+| Analytics | 4.7 s | 3.5 s |
+| Review queue | 1.3 s | n/a (no proposal run) |
+| First crop | 0.2 s | n/a |
+| Playable video | 1.3 s | 0.4 s |
+
+**API (curl, first call after server start, then warm).**
+
+| Route | Night Trial 4 | Reference Night |
+|---|---|---|
+| Overview | 6.3 s cold, 1.1 s warm | 1.1 s cold, 0.1 s warm |
+| Other new routes | about 1.1–1.4 s each | 0.02–0.1 s |
+
+**Attribution.**
+- The shell is fast, so first content (about 3.5 s) is the backend plus the legacy Analysis page's own requests,
+  which share one Uvicorn worker.
+- On Night Trial 4, cProfile of `GET /videos` shows about 1.1 of 1.3 s in `GroupingProposalService.freshness`. That
+  path loads the player memory (`_dependencies_current`), which runs `safe_resolve` and stat/hash checks over 359
+  dependency files on **every** request.
+- That check is an integrity safeguard: symlink-escape protection plus source-change detection. A cross-request cache
+  would need invalidation by file state that also survives restarts. It was **not** added in 9B; this is a documented
+  bottleneck for Phase 10.
+- The 9A figure of 8.8–17 s for Reference Night came from the browser under concurrent legacy requests, not from the
+  overview route (0.1 s warm).
+
+### 32.8 Limitations (9B)
+- **UNSYNCHRONISED comparison:** unit-tested only. No available real or fixture output pair is incompatible.
+- **Frame-step buttons:** use a nominal 30 fps step.
+- **Console noise:** a refused dry run returns 409, which Chrome logs as a network error by design.
+- **Path leak (pre-existing):** a workflow `failure.message` can contain a local filesystem path (the render "Cannot
+  open video" message). It is not exported, but it is visible in the UI. Fix with Phase 12 hardening.
+- **Selectors:** the group and identity selectors on the video page list the first 200 entries, and say so.
+- **Security unchanged:** no authentication, self-asserted reviewers, CORS `*`, `/media` not scoped per match, a
+  single worker, and local-only use.
+
+### 32.9 Tests and data protection
+- **Python:** `python -m pytest tests -q -p no:cacheprovider --ignore=tests/validation` → **654 passed, 2 skipped, 0 failed (614 s; 646 + 8 new; the 2 skips are unchanged — `Video_Testing_Day.mp4` still missing)**.
+- **Frontend:** `npm test` **95 passed** (59 + 36); `tsc -b --noEmit` clean; `vite build` OK; `oxlint` 0 errors and 64
+  warnings (52 before; same patterns).
+- **Browser:** 9B 18/18; 9A 16/16.
+- **Data.** SHA-256 inventories (`phase9b_outputs/tools/inventory.py`) taken before testing equal the Phase 9A
+  inventories, and are identical again after testing:
+  - `data/sportsalgo_local` (17,378 files);
+  - the Phase 7A original (1,156);
+  - Phase 7C (12,857);
+  - the Phase 8B store (2,482) and its 7A compat store (1,172);
+  - Swin6 ×3 (1,465 each), `yolo26m.pt` and `yolov8m/n.pt`.
+- **Frozen predictions:** 27/27 match `SHA256SUMS`.
+- **Isolation:** all browser and API work used copies or synthetic fixtures under
+  `%USERPROFILE%\SportsAlgo_demos\phase9b_outputs`.

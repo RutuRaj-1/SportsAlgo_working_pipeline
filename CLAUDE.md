@@ -27,7 +27,8 @@ Permanent instructions for agents working in this repository. Keep this file sho
   The Phase 1 suites are `tests/test_canonical_identity_contracts.py` and `tests/test_canonical_state_handling.py`.
 - Frontend tests: `cd frontend && npm test`. Type-check: `cd frontend && npx tsc -b --noEmit`.
 - Browser tests (Phase 9A): `cd frontend && E2E_OUT=<dir> E2E_FIXTURES=<fixtures.json> node e2e/phase9a.e2e.mjs` against real
-  local backends on isolated copies (`vite preview` with `SPORTSALGO_API_PROXY`); see audit §31.5.
+  local backends on isolated copies (`vite preview` with `SPORTSALGO_API_PROXY`); see audit §31.5. Phase 9B:
+  `e2e/phase9b.e2e.mjs` (ports 4191–4195, `E2E_TOOLS` = folder with `servers.sh`); see audit §32.
 - Tests use temporary storage roots. Never point a test or probe at `data/sportsalgo_local/`; copy a match to a
   scratch root and set `SPORTSALGO_DATA_ROOT` instead.
 
@@ -96,6 +97,12 @@ Permanent instructions for agents working in this repository. Keep this file sho
     explicit `cannot_link_tracklets` event. Roster GETs use `read_roster()` (D18). The frontend contract is
     `SPORTSALGO_FRONTEND_API_REFERENCE.md`. The frontend never invents a reviewer or annotator name, never commits
     without a current backend plan and explicit confirmation, and retries a submission only with its identical request.
+19. Analytics, the tracklet inspector, exports and run diagnostics (`src/identity/match_analytics.py`) are read-only
+    aggregations in one read snapshot. Multi-page exports carry `provenance.source_fingerprint`; clients abort when it
+    or `total` changes and never truncate silently. Exports withhold filesystem paths and never read embeddings.
+    Potential machine consolidation (Σ group size − 1) is hypothetical; neither it nor any group or identity count is
+    a player count or accuracy. The comparison player claims SYNCHRONISED only from render provenance
+    (`media_timing`, source SHA, job, frame count); unmeasured resources stay NOT_MEASURED.
 
 ## Working rules
 

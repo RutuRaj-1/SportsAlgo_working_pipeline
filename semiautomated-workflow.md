@@ -741,3 +741,24 @@ browser by `frontend/e2e/phase9a.e2e.mjs`):
 - A stale plan is discarded and needs fresh confirmation.
 - Exclusion, rejection and deferral never become cannot-links.
 - Displayed P-numbers come only from the backend.
+
+## 23. Phase 9B Outputs, Analytics and Exports (2026-12-18)
+
+Phase 9B finishes the frontend product experience before long-video testing. Definitions:
+`SPORTSALGO_OUTPUT_AND_ANALYTICS_GUIDE.md`. Contract: `SPORTSALGO_FRONTEND_API_REFERENCE.md` §12. Phase 10 plan:
+`SPORTSALGO_LONG_VIDEO_BENCHMARK_PLAN.md`.
+
+| Capability | Page | Backend used |
+|---|---|---|
+| Identity-aware comparison player (source / RAW / PROPOSED / CANONICAL; 1–3 panes; leader/follower sync with 0.1 s tolerance; SYNCHRONISED vs UNSYNCHRONISED decided from render provenance) | 6 · Video outputs | `GET /videos` (additive provenance: `media_timing`, `source_video_sha256`, job `media_clock`); registered byte-range media only |
+| Interactive appearance timelines (genuine vs synthetic; "Not observed" gaps; zoom, pan, range, click-to-seek, keyboard) | Identities, video outputs, inspector | Canonical and proposal timelines (8C) |
+| Identity register and player detail workspace | 5 · Canonical identities | Pinned `canonical_identities` export |
+| Tracklet identity inspector (backend reason codes only) | Under step 5 | `GET /jobs/{job}/tracklets/{trk}/inspect` (new, read-only) |
+| Match analytics (denominators; hypothetical vs reviewed consolidation; gap strata; recorded stage timings) | 3 · Analysis workspace | `GET /analytics` (new, read-only) |
+| Revision-pinned exports and Markdown report | Under step 6 | `GET /exports/{dataset}` (new, read-only, fingerprint per page) |
+| Phase 10 run diagnostics | API and CLI | `GET /jobs/{job}/diagnostics`, `scripts/benchmark_snapshot.py` |
+
+**Unchanged:**
+- **Recognition stack:** models, thresholds, reconciliation and grouping semantics.
+- **Identity transactions:** the identity transaction path.
+- **Accuracy:** NOT_MEASURED.

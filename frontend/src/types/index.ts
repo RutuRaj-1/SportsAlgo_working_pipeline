@@ -1905,12 +1905,21 @@ export interface VideoOutputRow {
   proposal_run_id?: string | null
   canonical_revision?: string | null
   render_config?: { scale: number; codec: string; include_audio: boolean }
-  output?: { codec?: string; width?: number; height?: number; frame_count?: number; duration_seconds?: number; bytes?: number; sha256?: string; audio?: unknown }
+  output?: { codec?: string; width?: number; height?: number; frame_count?: number; duration_seconds?: number; bytes?: number; sha256?: string; audio?: unknown; fps?: number }
   download_url: string
   provenance_url?: string
   freshness?: Freshness
   is_current: boolean
   output_role: 'CURRENT' | 'HISTORICAL'
+  // Phase 9B (additive): render provenance used to decide whether two outputs can be synchronised.
+  match_id?: string
+  job_id?: string
+  source_video_sha256?: string | null
+  stage_9_sha256?: string | null
+  renderer_version?: string | null
+  media_timing?: { clock_status?: string | null; classification?: string | null; timing?: 'SOURCE_FRAME_RATE_PRESERVED' | 'NOMINAL_FPS_RETIMED' | string } | null
+  render_metrics?: { render_seconds?: number | null; encode_seconds?: number | null; total_seconds?: number | null }
+  error?: string
 }
 
 export interface VideoModeSummary {
@@ -1940,6 +1949,10 @@ export interface JobVideoOutputs {
   modes: Record<'RAW' | 'PROPOSED' | 'CANONICAL', VideoModeSummary>
   freshness_checked: boolean
   legacy_annotated_overlay: { available: boolean; download_url?: string; note?: string }
+  // Phase 9B (additive)
+  media_clock?: { status: string; classification?: string | null; nominal_fps?: number | null; verified: boolean }
+  source_video_sha256?: string | null
+  stage_9_sha256?: string | null
 }
 
 export interface MatchVideosResponse {
@@ -2396,3 +2409,5 @@ export interface TrackletEvidenceView extends TrackletAppearance {
   candidate_comparison: { route: string; note: string }
   observations_url: string
 }
+
+export * from './phase9b'

@@ -1,7 +1,9 @@
 // frontend/src/pages/AnalysisWorkspacePage.tsx
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { lazy, Suspense, useEffect, useMemo, useState } from 'react'
 import { Link, useParams, useSearchParams } from 'react-router-dom'
 import { MatchOverviewPanel } from '../components/overview/MatchOverviewPanel'
+// Phase 9B: analytics are code-split and load independently of the overview (incremental rendering).
+const MatchAnalyticsPanel = lazy(() => import('../components/analytics/MatchAnalyticsPanel'))
 import {
   Activity,
   AlertTriangle,
@@ -301,6 +303,9 @@ export const AnalysisWorkspacePage: React.FC = () => {
 
       {/* Phase 9A: match identity overview (machine vs human-reviewed coverage vs accuracy, from GET /overview) */}
       <MatchOverviewPanel matchId={matchId} jobId={urlParams.get('job')} proposalRunId={urlParams.get('run')} />
+      <Suspense fallback={<div className="text-xs text-slate-500">Loading analytics module…</div>}>
+        <MatchAnalyticsPanel matchId={matchId} jobId={urlParams.get('job')} proposalRunId={urlParams.get('run')} />
+      </Suspense>
 
       {error && (
         <div className="bg-rose-500/10 border border-rose-500/30 text-rose-300 text-sm px-4 py-3 rounded-lg flex items-center justify-between gap-3">
@@ -515,7 +520,7 @@ export const AnalysisWorkspacePage: React.FC = () => {
                 <span>Accuracy Metrics: {summary.scientific_integrity.accuracy_metrics}</span>
               </div>
               {summary.runtime_checkpoints && (
-                <div className="pt-2 border-t border-slate-800/80 flex flex-wrap items-center gap-x-5 gap-y-1 text-[11px] text-slate-400">
+                <div className="pt-2 border-t border-slate-800/80 flex flex-wrap items-center gap-x-5 gap-y-1 text-[11px] text-slate-400 min-w-0 [overflow-wrap:anywhere]">
                   <span>
                     <strong className="text-slate-200">Job Runtime Detector:</strong>{' '}
                     <code className="text-slate-300">{summary.runtime_checkpoints.detector_model_path || 'N/A'}</code>
@@ -607,7 +612,7 @@ export const AnalysisWorkspacePage: React.FC = () => {
           {summary.job_id && (
             <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="space-y-1">
+                <div className="space-y-1 min-w-0 [overflow-wrap:anywhere]">
                   <div className="flex items-center gap-2 flex-wrap">
                     <Film className="w-4 h-4 text-emerald-400" />
                     <h2 className="text-sm font-semibold text-white">
@@ -630,7 +635,7 @@ export const AnalysisWorkspacePage: React.FC = () => {
                     )}
                   </div>
                   <p className="text-xs text-slate-400">
-                    <code>{summary.annotated_video?.relative_path || `matches/${matchId}/outputs/${summary.job_id}/annotated_overlay.mp4`}</code>
+                    <code className="break-all">{summary.annotated_video?.relative_path || `matches/${matchId}/outputs/${summary.job_id}/annotated_overlay.mp4`}</code>
                     {' '}• Renders verified canonical player IDs + Stage 9 tracklet IDs ({summary.annotated_video?.codec || 'mp4v'}).
                     {summary.annotated_video?.identity_mapping_revision && (
                       <span className="ml-1.5 text-slate-300 font-mono">

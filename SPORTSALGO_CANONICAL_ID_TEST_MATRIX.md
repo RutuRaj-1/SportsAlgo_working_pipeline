@@ -621,6 +621,71 @@ Also tested:
 | T-8.5 | E | Re-run reconciliation | `idempotent_reuse=true` |
 | T-8.6 | E | Real data untouched | No writes under `data/sportsalgo_local/` |
 
+### Phase 9B: Comparison player, timelines, analytics, inspector and exports
+
+**Unit tests:** `frontend/tests/phase9bLogic.test.ts` (36 tests, `npm test`; 95 in total with the earlier suites).
+
+**Backend:** `tests/test_phase9b_analytics.py` (8 tests).
+
+**Browser:** `frontend/e2e/phase9b.e2e.mjs` (18 scenarios). They run on real local backends against isolated copies
+(Night Trial 4, Phase 7A, Reference Night 513) and synthetic fixtures (a synthetic H.264 video and the 800-tracklet
+fixture).
+
+| ID | Requirement | Unit test(s) | Browser scenario | Result |
+|---|---|---|---|---|
+| T1 | RAW / PROPOSED / CANONICAL distinction | `T1 …` | N2, R1, C2 (pane labels, provenance) | Pass |
+| T2 | Leader/follower sync | `T2 …` | N2, R1, C2 (2–3 panes) | Pass |
+| T3 | Play/pause sync | `T3 …`, `T7b …` | N2, R1, C2 (all panes paused, drift 0 ms) | Pass |
+| T4 | Shared seeking | `T4 …` | N2, R1, C2 (12.5 s on every pane) | Pass |
+| T5 | Playback-rate sync | `T5 …` | N2, R1, C2 (1.5×) | Pass |
+| T6 | Drift correction without feedback loops | `T6 …` | — | Pass (unit) |
+| T7 | Buffering and playback errors | `T7 …`, `T7b …` | Run-3 intermittent failure led to fix T7b | Pass |
+| T8 | Incompatible media clocks | `T8 …` | — (no incompatible pair exists) | Pass (unit) |
+| T9 | Different source-job protection | `T9 …` | Candidates limited to the job (all scenarios) | Pass (unit) |
+| T10 | Stale historical outputs | `T10 …` | H (old CANONICAL labelled STALE) | Pass |
+| T11 | Explicit re-render actions | `T11 …` | I1, H (re-render offered, never automatic) | Pass |
+| T12 | Genuine vs synthetic timeline | `T12 …` | R1, N2 (legend, Not observed) | Pass |
+| T13 | Zoom and range selection | `T13 …` | L1 keyboard zoom/pan | Pass |
+| T14 | Verified-timestamp seeking | `T14 …` | N2 (11.6 / 55.033), R1 (11.6 / 55.033 / 85.467), N3, L1 | Pass |
+| T15 | Display-number stability | `T15 …` | J (refresh and backend restart) | Pass |
+| T16 | Lifecycle and verification status | `T16 …` | A (VERIFIED after bind), R1 (PROVISIONAL) | Pass |
+| T17 | Unresolved reasons | `T17 …` | N3 (INELIGIBLE_EVIDENCE, source PROPOSAL_RUN) | Pass |
+| T18 | Analytics denominators | `T18 …`; backend `test_analytics_denominators…` | N1 (21/204, 21/120) | Pass |
+| T19 | Potential vs reviewed consolidation | `T19 …`; backend | N1 (12 hypothetical, 0 reviewed) | Pass |
+| T20 | Genuine-gap bucket boundaries | `T20 …`; backend `test_gap_buckets…` | N1 gap table | Pass |
+| T21 | Undefined metrics (empty denominator) | `T21 …`; backend | — | Pass |
+| T22 | NOT_MEASURED evaluation | `T22 …` | N1, N4 (summary and metadata) | Pass |
+| T23 | Export schema and metadata | `T23 …`; backend provenance test | N4 (metadata sidecar) | Pass |
+| T24 | Export pagination completeness | `T24 …`; backend | S1 (513 over 3 pages, 800 over 3 pages) | Pass |
+| T25 | Revision change during export | `T25 …`; backend (fingerprint changes after a review) | — | Pass (unit + API) |
+| T26 | CSV escaping and formula injection | `T26 …` | N4 CSV parse | Pass |
+| T27 | No raw embeddings | `T27 …`; backend hygiene test | N4 (path and embedding check) | Pass |
+| T28 | No unrelated match data | `T28 …`; backend | — | Pass |
+| T29 | Export round-trip parsing | `T29 …` | N4, R1, S1 (CSV parsed in the browser test) | Pass |
+| T30 | Code-split route loading | `T30 …` | T30 (lazy chunks, no blank pages) | Pass |
+| T31 | Unmount and request cancellation | `T31 …` | — | Pass (unit) |
+| T32 | Large timelines and review queues | `T32 …` | S1 (800 / 400; selector truncation disclosed) | Pass |
+| T33 | Responsive comparison layouts | `T33 …` | C2 (3 / 2 / 2 / 1 columns), L1 (0 px overflow on 5 pages × 4 widths) | Pass |
+| T34 | Keyboard video and timeline controls | `T34 …` | C2 (`l` +5 s), L1 (`+`, arrows, `n`) | Pass |
+| T35 | Missing or corrupt artifacts | `T35 …` | G (genuinely corrupted source; failure shown and retried) | Pass |
+
+**Controlled operations** (fixture, browser):
+
+| Scenario | Operation | Result |
+|---|---|---|
+| A | Bind a roster player | Pass |
+| B | Compatible merge | Pass |
+| C | Refused merge | Pass |
+| D | Split | Pass |
+| E | Revoke | Pass |
+| F | Batch recovery | Pass |
+| G | Workflow stage retry | Pass |
+| H | CANONICAL output stale after review | Pass |
+| I | Explicit re-render | Pass |
+| J | Stability across refresh and restart | Pass |
+
+**Phase 9A browser regression:** 16/16.
+
 ### Phase 9: Frontend
 
 | ID | Type | Test | Pass condition |

@@ -1,6 +1,6 @@
-# SportsAlgo Frontend API Reference (Phase 9A contract)
+# SportsAlgo Frontend API Reference (Phase 9B contract)
 
-Status: Phase 8C, 2026-12-18; Phase 9A additions marked (9A). The Phase 9A frontend consumes this contract. The backend implements every route below, and tests cover each one (see TEST_MATRIX).
+Status: Phase 8C, 2026-12-18; Phase 9A additions marked (9A); Phase 9B additions in §8 (video provenance) and §12. The Phase 9A frontend consumes this contract. The backend implements every route below, and tests cover each one (see TEST_MATRIX).
 TypeScript types and client functions are in `frontend/src/types/index.ts` and `frontend/src/services/api.ts`
 under the "Phase 8C" headings.
 
@@ -317,6 +317,16 @@ batch shows `PARTIALLY_COMMITTED`, with operations marked `recovered_from_audit`
 | `GET|HEAD /matches/{m}/jobs/{job}/videos/{rv}/download` | H.264 MP4; streams from disk. |
 | **`GET|HEAD /matches/{m}/source-video`** (8C) | The registered source video only. |
 
+- **Render provenance (9B, additive):** each row of `GET /matches/{m}/videos` also carries:
+  - `match_id`, `job_id`, `source_video_sha256`, `stage_9_sha256` and `renderer_version`;
+  - `output.fps`;
+  - `media_timing {clock_status, classification, timing}`, where `timing` is `SOURCE_FRAME_RATE_PRESERVED` or
+    `NOMINAL_FPS_RETIMED`;
+  - `render_metrics {render_seconds, encode_seconds, total_seconds}`.
+
+  Each job entry adds `media_clock {status, classification, nominal_fps, verified}`, `source_video_sha256` and
+  `stage_9_sha256`. The comparison player decides synchronisation from these fields only (Output and Analytics Guide
+  §2).
 - **Range requests:** both routes return `Accept-Ranges: bytes`, 206 with `Content-Range` for a valid range, and 416
   for an unsatisfiable one. Use `<video src>` directly.
 - **Errors:** 404 for a missing output, another match's job or an unknown render. 400 for an invalid render ID
@@ -362,3 +372,66 @@ batch shows `PARTIALLY_COMMITTED`, with operations marked `recovered_from_audit`
   - The first cold overview after a restart can take 4–17 s (memory verification hashes about 1,000 gallery files).
   - Batch commit is about 1 s per event at 300 events.
   - Rendering runs at about 2.7× video duration on CPU.
+
+## 12. Phase 9B: analytics, inspector, exports and diagnostics (read-only)
+
+Every route here is a GET that writes nothing (tested by a file-hash comparison). Each one runs inside one
+request-scoped read snapshot. The job and proposal run default exactly as `/overview` does (shared
+`select_proposal_run`).
+
+| Route | Purpose |
+|---|---|
+| `GET /matches/{m}/analytics?job_id=&proposal_run_id=` | Counts with definitions and denominators, distributions (resolution cross-tab, evidence, group size, canonical membership, review state, dispositions, batches, stage durations, unresolved reasons), consolidation and reappearance-gap series by evaluation stratum, long-gap relationships, unsupported metrics and limitations. |
+| `GET /matches/{m}/jobs/{job}/tracklets/{trk}/inspect?proposal_run_id=` | One tracklet traced: local tracker ID, lineage, timeline, evidence, proposal group or unresolved reason, relationships (at most 50, with a total), canonical identity and roster binding, cannot-links, review events, dispositions, batches, and `findings[]` of backend reason codes. 404 for an unknown tracklet. |
+| `GET /matches/{m}/exports` | Export catalogue (datasets, formats, `max_page_size` 5000). |
+| `GET /matches/{m}/exports/{dataset}?job_id=&proposal_run_id=&limit=1000&offset=0&canonical_identity_id=…&start_seconds=&end_seconds=` | One page of a structured export, with provenance. |
+| `GET /matches/{m}/jobs/{job}/diagnostics?proposal_run_id=` | Phase 10 benchmark snapshot (`benchmark_schema_version` 1.0.0). Values not recorded are `NOT_MEASURED`. |
+
+**Analytics semantics**
+- **Ratios:** `machine_coverage`, `machine_coverage_of_eligible` and `canonical_coverage` carry `value`,
+  `numerator`, `denominator` and `status`. An empty denominator gives `status: UNDEFINED_EMPTY_DENOMINATOR` and
+  `value: null`.
+- **Potential machine consolidation:** `consolidation.potential_machine_consolidation.value` = Σ(group_size − 1).
+  - Its status is `HYPOTHETICAL`, `HYPOTHETICAL_STALE_RUN`, `NOT_COMPUTED_OVERLAPPING_GROUPS` or `NO_PROPOSAL_RUN`.
+- **Reviewed consolidation:** `reviewed_consolidation.value` = Σ over PROVISIONAL and VERIFIED identities of (members
+  in the job − 1).
+- **Player count:** `independently_established_player_count` is `NOT_KNOWN`.
+- **Reappearance series:** `reappearance_gaps.series` has four entries:
+  - `candidate_relationships`, `machine_selected_links` and `human_reviewed_identity_gaps`, each bucketed with
+    `evaluation.GAP_BUCKET_SPECS` (half-open buckets; the first is (0, 2));
+  - `independently_evaluated: {status: NOT_MEASURED}`.
+
+**Exports**
+- **Datasets:**
+  - `match_summary`, `canonical_identities`, `tracklet_mapping`;
+  - `appearance_intervals` (accepts the `canonical_identity_id` repeat and the `start_seconds` / `end_seconds`
+    filters);
+  - `proposal_groups`, `proposal_relationships`, `unresolved_tracklets`;
+  - `review_history`, `stage_timings`, `video_outputs`.
+- **Page body:**
+  - `export_schema_version`, `dataset`, `generated_at`, `columns`, `total`, `limit`, `offset`, `records` and
+    `complete`;
+  - `scope`: `match_id`, `job_id`, `proposal_run_id`, `canonical_revision`, `record_selection` (`ALL_RECORDS`,
+    `SELECTED_PLAYERS` or `SELECTED_TIME_INTERVAL`), `filters` and `revision_kind` (`CURRENT` or
+    `STALE_PROPOSAL_RUN`);
+  - `provenance`: `source_fingerprint` plus the hashes it covers, the proposal algorithm and configuration
+    fingerprint, `experimental_profile`, `media_clock`, `recognition_evaluation: NOT_MEASURED` and `calibration`;
+  - `limitations`.
+- **Pinning:** a client collecting several pages **must abort if `provenance.source_fingerprint` or `total`
+  changes**, and must check that it received `total` records. The frontend's `collectExport` does both.
+- **Hygiene:**
+  - Strings that look like filesystem paths are withheld.
+  - Embeddings are never read.
+  - Only the requested match is read.
+- **Errors:** an unknown dataset or a bad filter returns 400; `limit` outside 1–5000 returns 422; an unknown
+  match, job or run returns 404.
+
+**Diagnostics fields**
+- **Source video:** duration, frame count, resolution, fps and SHA-256; plus the media clock.
+- **Pipeline:** detection, tracking, evidence and stage timings; the CV total; reconciliation and proposal counts.
+- **Historical retrieval:** `NOT_APPLICABLE_PROFILE` unless the run is multi-cue.
+- **Renders:** total seconds, bytes and duration.
+- **Resources:** `peak_gpu_memory_mb`, recorded by the CV worker; `peak_cpu_ram_mb: NOT_MEASURED`.
+- **Not measured here:** `frontend_responsiveness` and `recognition_accuracy` are both `NOT_MEASURED`.
+- **CLI:** `scripts/benchmark_snapshot.py` writes the same schema and can attach externally sampled values, each
+  labelled with its source.

@@ -1,11 +1,14 @@
-// Phase 9A: canonical player identities (authoritative, human-reviewed). P-numbers come from the backend only.
+// Phase 9A/9B: canonical player identities (authoritative, human-reviewed). P-numbers come from the backend only.
+// 9B adds the identity register (pinned export of every identity with documented metrics), an interactive appearance
+// timeline linked to the source video, and links to the tracklet inspector and the comparison player.
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { Link, useParams, useSearchParams } from 'react-router-dom'
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { Fingerprint, GitMerge, PlayCircle, Scissors, ShieldCheck, Undo2, UserCheck } from 'lucide-react'
 import {
   ApiError,
   fetchCanonicalIdentities,
   fetchCanonicalIdentityTimeline,
+  fetchExportPage,
   fetchIdentityProjectionStatus,
   fetchMatch,
   fetchRoster,
@@ -26,6 +29,10 @@ import {
   buttonCls, CanonicalChip, Dialog, EmptyState, ErrorState, IdCode, LoadingState, Notice, Panel, ReviewerNameField, Tone, TrackletChip,
 } from '../components/common/ui'
 import { CropViewer, EvidenceStrip, MatchVideoPlayer, type VideoHandle } from '../components/media/Media'
+import { AppearanceTimeline } from '../components/timeline/AppearanceTimeline'
+import { buildLanes, gapMarkers } from '../lib/timelineModel'
+import { collectExport, type CollectedExport } from '../lib/exportModel'
+import { isAbortError } from '../lib/loading'
 import { cn, formatDurationSeconds } from '../lib/utils'
 
 const PAGE = 50
@@ -60,6 +67,11 @@ export const IdentitiesPage: React.FC = () => {
   const [revokePick, setRevokePick] = useState('')
   const [crops, setCrops] = useState<Array<{ src: string; caption: string }>>([])
   const video = useRef<VideoHandle>(null)
+  const navigate = useNavigate()
+  const [playhead, setPlayhead] = useState<number | null>(null)
+  const [register, setRegister] = useState<CollectedExport | null>(null)
+  const [registerError, setRegisterError] = useState<string | null>(null)
+  const [sortKey, setSortKey] = useState<string>('display_player_number')
   const guard = useRef(createRequestGuard())
 
   useEffect(() => {
@@ -77,6 +89,17 @@ export const IdentitiesPage: React.FC = () => {
       .catch((err) => { if (guard.current.isCurrent(token)) setListError(err instanceof Error ? err.message : String(err)) })
     fetchIdentityProjectionStatus(matchId).then(setProjection).catch(() => setProjection(null))
   }, [matchId, stateFilter, offset, refresh])
+
+  // Identity register: every identity with backend-computed metrics, collected from the revision-pinned export.
+  useEffect(() => {
+    if (!matchId) return
+    const ctl = new AbortController()
+    setRegisterError(null)
+    collectExport((offset, limit, signal) => fetchExportPage(matchId, 'canonical_identities', { offset, limit }, signal), { signal: ctl.signal, pageSize: 500 })
+      .then(setRegister)
+      .catch((err) => { if (!isAbortError(err)) setRegisterError(err instanceof Error ? err.message : String(err)) })
+    return () => ctl.abort()
+  }, [matchId, refresh])
 
   useEffect(() => {
     setTimeline(null)
@@ -154,6 +177,52 @@ export const IdentitiesPage: React.FC = () => {
       </header>
       {notice && <Notice tone={notice.tone}>{notice.text}</Notice>}
 
+      <Panel title="Identity register" subtitle={register ? <>{register.records.length} active identities · revision <IdCode id={register.meta.scope.canonical_revision} /> · observed (camera-visible) time is not playing time</> : undefined}>
+        {registerError ? <ErrorState message={registerError} /> : !register ? <LoadingState label="Loading identity register…" /> : register.records.length === 0
+          ? <p className="text-[11px] text-slate-500">No canonical identities yet. Machine proposals are never listed here.</p> : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-[11px]" data-testid="identity-register">
+              <thead>
+                <tr className="text-left text-slate-500">
+                  {([['display_player_number', 'Player'], ['state', 'Lifecycle'], ['roster_player_name', 'Roster'], ['member_tracklet_count', 'Tracklets'],
+                    ['genuine_observation_count', 'Genuine obs.'], ['first_genuine_seconds', 'First'], ['last_genuine_seconds', 'Last'],
+                    ['appearance_interval_count', 'Intervals'], ['observed_visible_seconds', 'Observed visible'], ['longest_unobserved_gap_seconds', 'Longest not-observed gap'],
+                    ['supporting_event_count', 'Decisions'], ['conflict_types', 'Warnings']] as const).map(([k, label]) => (
+                    <th key={k} className="font-normal py-1 pr-2 whitespace-nowrap">
+                      <button type="button" className={cn('underline-offset-2 hover:underline', sortKey === k && 'text-slate-200 underline')} onClick={() => setSortKey(k)} aria-pressed={sortKey === k}>{label}</button>
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {[...register.records].sort((a: any, b: any) => {
+                  const x = a[sortKey], y = b[sortKey]
+                  if (typeof x === 'number' && typeof y === 'number') return sortKey === 'display_player_number' ? x - y : y - x
+                  return String(x ?? '').localeCompare(String(y ?? ''))
+                }).map((r: any) => (
+                  <tr key={r.canonical_identity_id} className={cn('border-t border-slate-800 cursor-pointer hover:bg-slate-900', r.canonical_identity_id === selectedCid && 'bg-rose-950/20')}
+                    onClick={() => select(r.canonical_identity_id)}>
+                    <td className="py-1 pr-2"><button type="button" className="font-semibold text-white" onClick={() => select(r.canonical_identity_id)}>{r.display_label}</button></td>
+                    <td className="pr-2">{r.state}{r.roster_verified ? ' · roster-verified' : ''}</td>
+                    <td className="pr-2">{r.roster_player_name ? `${r.roster_player_name}${r.roster_jersey_number ? ` #${r.roster_jersey_number}` : ''}` : <span className="text-slate-500">anonymous</span>}</td>
+                    <td className="pr-2 tabular-nums">{r.member_tracklet_count}</td>
+                    <td className="pr-2 tabular-nums">{r.genuine_observation_count}</td>
+                    <td className="pr-2 tabular-nums">{formatMediaSeconds(r.first_genuine_seconds)}</td>
+                    <td className="pr-2 tabular-nums">{formatMediaSeconds(r.last_genuine_seconds)}</td>
+                    <td className="pr-2 tabular-nums">{r.appearance_interval_count ?? '—'}</td>
+                    <td className="pr-2 tabular-nums">{formatDurationSeconds(r.observed_visible_seconds ?? null)}</td>
+                    <td className="pr-2 tabular-nums">{formatGapSeconds(r.longest_unobserved_gap_seconds)}</td>
+                    <td className="pr-2 tabular-nums">{r.supporting_event_count}</td>
+                    <td className="pr-2">{r.conflict_types || (r.warning_count ? `${r.warning_count} warnings` : '—')}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <p className="text-[10px] text-slate-500 mt-1">Definitions: genuine observations exclude synthetic/interpolated rows; intervals are maximal runs of consecutive genuine frames; observed visible = union of genuine intervals on the media clock; a not-observed gap is not a confirmed exit. Sorting never changes player numbers.</p>
+          </div>
+        )}
+      </Panel>
+
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
         <Panel className="lg:col-span-4" title="Identities" subtitle={list ? `${list.total} shown by filter · ${list.unresolved_tracklets} tracklets unresolved` : undefined}
           actions={<select aria-label="Identity state filter" value={stateFilter} onChange={(e) => { setStateFilter(e.target.value); setOffset(0) }}
@@ -214,6 +283,7 @@ export const IdentitiesPage: React.FC = () => {
                         <button type="button" className={buttonCls.secondary} disabled={identity.member_count < 2} onClick={() => { setSplitPick([]); setDialog('split') }}><Scissors className="w-3.5 h-3.5" />Split</button>
                         <button type="button" className={buttonCls.secondary} onClick={() => { setRevokePick(''); setDialog('revoke') }}><Undo2 className="w-3.5 h-3.5" />Revoke</button>
                         <Link className={buttonCls.secondary} to={`/matches/${matchId}/review?job=${jobId || ''}`}>Link more tracklets</Link>
+                        <Link className={buttonCls.secondary} to={`/matches/${matchId}/videos?job=${jobId || ''}&identity=${identity.canonical_identity_id}`}>Compare videos</Link>
                       </span>}
                     >
                       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
@@ -232,7 +302,12 @@ export const IdentitiesPage: React.FC = () => {
                       <p className="text-[11px] text-slate-500 mt-2">Visible duration is camera-visible time, not playing time. Distance, speed and pitch position are unavailable (no camera calibration).</p>
                     </Panel>
 
-                    <Panel title="Source video"><MatchVideoPlayer ref={video} matchId={matchId} clockVerified={clockVerified} /></Panel>
+                    <Panel title="Appearance timeline and source video" subtitle="Click the timeline to seek; drag to select a range.">
+                      <AppearanceTimeline lanes={buildLanes(timeline.appearances || [])} gaps={gapMarkers(timeline.gaps || [])} clockVerified={clockVerified !== false}
+                        currentTime={playhead} onSeek={(t) => video.current?.seek(t)}
+                        onLaneClick={(trk) => navigate(`/matches/${matchId}/inspect?job=${jobId || ''}&tracklet=${trk}`)} />
+                      <div className="mt-2"><MatchVideoPlayer ref={video} matchId={matchId} clockVerified={clockVerified} onTime={setPlayhead} /></div>
+                    </Panel>
 
                     <Panel title="Appearances" subtitle="Member tracklets in chronological order with verified media-clock times.">
                       <ol className="space-y-2">
@@ -249,6 +324,7 @@ export const IdentitiesPage: React.FC = () => {
                               </div>}
                               <div className="rounded-lg border border-slate-700 bg-slate-950/40 p-2.5 space-y-1.5">
                                 <div className="flex flex-wrap items-center gap-2 text-xs"><TrackletChip id={a.tracklet_id} />
+                                  <Link className="text-[11px] underline text-slate-400" to={`/matches/${matchId}/inspect?job=${a.job_id}&tracklet=${a.tracklet_id}`}>inspect</Link>
                                   <span className="text-[11px] text-slate-400">{formatMediaSeconds(a.first_genuine_seconds)}–{formatMediaSeconds(a.last_genuine_seconds)} · {a.genuine_observation_count} genuine · {a.full_extent.synthetic_row_count} synthetic (excluded)</span></div>
                                 <EvidenceStrip evidence={a.representative_evidence} label={trackletLabel(a.tracklet_id)} onEnlarge={(src, caption) => setCrops((c) => [...c, { src, caption }].slice(-4))} />
                                 <div className="flex flex-wrap gap-1">{appearanceSeekTargets(a, clockVerified !== false).map((t) => (

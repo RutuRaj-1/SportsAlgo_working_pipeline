@@ -1,5 +1,6 @@
 // Phase 9A: video modes, output freshness and verified media-clock seeking.
-import type { AppearanceGap, TrackletAppearance, VideoOutputRow } from '../types'
+import type { AppearanceGap, JobVideoOutputs, SourceVideoInfo, TrackletAppearance, VideoOutputRow } from '../types'
+import type { ComparableOutput, ComparisonMode } from './videoSync'
 
 export const VIDEO_MODES = {
   RAW: { label: 'RAW tracking', description: 'Local tracker IDs only (Track N). No identity information.' },
@@ -79,4 +80,96 @@ export function clampSeek(seconds: number, duration: number | null | undefined):
 /** Whether a media clock status is a verified decoder-PTS clock. */
 export function isVerifiedClock(status: string | null | undefined): boolean {
   return typeof status === 'string' && status.toUpperCase().includes('VERIFIED') && !status.toUpperCase().includes('UNVERIFIED')
+}
+
+// -------------------------------------------------------------------------------------------------------------
+// Phase 9B: output lifecycle, comparison candidates and explicit re-render actions
+// -------------------------------------------------------------------------------------------------------------
+
+/** Lifecycle of a mode slot, mapped from the registry and the render-job list (backend contract only). */
+export type ModeLifecycle = 'CURRENT' | 'STALE' | 'UNAVAILABLE' | 'RENDERING' | 'FAILED' | 'CORRUPT'
+
+export interface RenderJobLike {
+  status: string
+  terminal?: boolean
+  configuration?: Record<string, unknown> | null
+  created_at?: string
+  error_message?: string | null
+}
+
+export function modeLifecycle(job: Pick<JobVideoOutputs, 'videos'> | undefined, mode: VideoMode, renderJobs: RenderJobLike[] = [],
+                              proposalRunId?: string | null): { status: ModeLifecycle; detail: string | null } {
+  const ofMode = renderJobs.filter((j) => (j.configuration as any)?.mode === mode
+    && (mode !== 'PROPOSED' || !proposalRunId || (j.configuration as any)?.proposal_run_id === proposalRunId))
+  if (ofMode.some((j) => !j.terminal)) return { status: 'RENDERING', detail: 'A render is running in the background.' }
+  const rows = (job?.videos || []).filter((r) => r.mode === mode && (mode !== 'PROPOSED' || !proposalRunId || r.proposal_run_id === proposalRunId))
+  const statuses = rows.map(outputStatus)
+  if (statuses.includes('CURRENT')) return { status: 'CURRENT', detail: null }
+  const latestJob = [...ofMode].sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || ''))).pop()
+  if (latestJob && latestJob.status === 'failed') return { status: 'FAILED', detail: latestJob.error_message || 'The last render failed.' }
+  if (statuses.includes('STALE') || statuses.includes('HISTORICAL')) {
+    return { status: 'STALE', detail: 'Only outputs made from an earlier identity or proposal state exist.' }
+  }
+  if (statuses.length && statuses.every((s) => s === 'CORRUPT')) return { status: 'CORRUPT', detail: 'Every output failed checksum verification.' }
+  return { status: 'UNAVAILABLE', detail: 'No output of this mode has been rendered.' }
+}
+
+/** What the operator may explicitly request for a mode (never started automatically). */
+export function rerenderAction(lifecycle: ModeLifecycle, mode: VideoMode, hasCurrentRun: boolean): { allowed: boolean; label: string; reason: string | null } {
+  if (lifecycle === 'RENDERING') return { allowed: false, label: `Render ${mode}`, reason: 'A render is already running.' }
+  if (mode === 'PROPOSED' && !hasCurrentRun) return { allowed: false, label: 'Render PROPOSED', reason: 'No CURRENT proposal run; regenerate proposals first.' }
+  if (lifecycle === 'CURRENT') return { allowed: true, label: `Render ${mode} again`, reason: 'An identical request reuses the existing output.' }
+  if (lifecycle === 'STALE') return { allowed: true, label: `Re-render ${mode} (required)`, reason: 'Existing outputs are kept as historical.' }
+  if (lifecycle === 'FAILED') return { allowed: true, label: `Retry ${mode} render`, reason: null }
+  return { allowed: true, label: `Render ${mode}`, reason: null }
+}
+
+export function comparableFromRender(row: VideoOutputRow, matchId: string, label?: string): ComparableOutput {
+  return {
+    key: row.render_id,
+    mode: row.mode as ComparisonMode,
+    matchId: row.match_id || matchId,
+    jobId: row.job_id ?? null,
+    sourceVideoSha256: row.source_video_sha256 ?? null,
+    frameCount: row.output?.frame_count ?? null,
+    fps: row.output?.fps ?? null,
+    timing: row.media_timing?.timing ?? null,
+    integrity: (row.integrity_status as ComparableOutput['integrity']) || 'UNREADABLE',
+    label: label || `${row.mode} · ${row.render_id.slice(0, 10)}`,
+  }
+}
+
+export function comparableFromSource(source: SourceVideoInfo, matchId: string): ComparableOutput {
+  return {
+    key: 'source',
+    mode: 'SOURCE',
+    matchId,
+    jobId: null,
+    sourceVideoSha256: source.sha256 ?? null,
+    frameCount: source.frame_count ?? null,
+    fps: source.fps ?? null,
+    timing: null,
+    integrity: source.available ? 'AVAILABLE' : 'UNAVAILABLE',
+    label: 'Original source video',
+  }
+}
+
+/** Outputs the comparison player can offer for a job: the source video plus every playable render (newest first). */
+export function comparisonCandidates(job: JobVideoOutputs | undefined, source: SourceVideoInfo | undefined, matchId: string): {
+  playable: Array<{ output: ComparableOutput; row: VideoOutputRow | null; status: OutputStatus | 'SOURCE' }>
+  excluded: Array<{ key: string; reason: string }>
+} {
+  const playable: Array<{ output: ComparableOutput; row: VideoOutputRow | null; status: OutputStatus | 'SOURCE' }> = []
+  const excluded: Array<{ key: string; reason: string }> = []
+  if (source?.available) playable.push({ output: comparableFromSource(source, matchId), row: null, status: 'SOURCE' })
+  else excluded.push({ key: 'source', reason: `Source video unavailable: ${source?.reason || 'unknown'}` })
+  const byMode = outputsByMode(job?.videos || [])
+  for (const mode of ['RAW', 'PROPOSED', 'CANONICAL'] as const) {
+    for (const row of byMode[mode]) {
+      const st = outputStatus(row)
+      if (st === 'CORRUPT') excluded.push({ key: row.render_id, reason: `${mode} ${row.render_id}: failed integrity verification` })
+      else playable.push({ output: comparableFromRender(row, matchId, `${VIDEO_MODES[mode].label} · ${st.toLowerCase()} · ${row.render_id.slice(3, 11)}`), row, status: st })
+    }
+  }
+  return { playable, excluded }
 }

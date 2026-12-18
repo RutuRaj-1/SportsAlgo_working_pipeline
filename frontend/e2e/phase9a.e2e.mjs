@@ -28,6 +28,7 @@ const results = []
 const consoleErrors = []
 
 async function step(name, fn) {
+  if (process.env.E2E_ONLY && !new RegExp(process.env.E2E_ONLY).test(name)) return
   const t0 = Date.now()
   try {
     const detail = await fn()
@@ -270,7 +271,9 @@ await step('L RAW / PROPOSED / CANONICAL outputs and playback (7A copy has CANON
   await page.goto(`${NT4}/matches/${NT4_MATCH}/videos`)
   await waitText(page, /PROPOSED \(machine\)/, 120000)
   body = await text(page)
-  expect(/not rendered/.test(body), 'NOT_RENDERED mode not shown')
+  // Phase 9B names the empty slot by its lifecycle (UNAVAILABLE) and says no output was rendered.
+  expect(await page.locator('[data-testid="mode-RAW"]').getAttribute('data-lifecycle') === 'UNAVAILABLE' && /No RAW output rendered/.test(body),
+    'NOT_RENDERED (UNAVAILABLE) mode not shown')
   await shot(page, 'L_videos_nt4')
   await context.close()
 })

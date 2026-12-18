@@ -60,7 +60,14 @@ def job_video_outputs(store: LocalStorageService, match_id: str, job_id: str, *,
             row.update(proposal_run_id=deps.get("proposal_run_id"), canonical_revision=deps.get("canonical_revision"),
                        render_config=deps.get("render_config"),
                        output={k: p["output"].get(k) for k in ("codec", "width", "height", "frame_count",
-                                                               "duration_seconds", "bytes", "sha256", "audio")},
+                                                               "duration_seconds", "bytes", "sha256", "audio", "fps")},
+                       # 9B (additive): provenance the comparison player needs to decide synchronisation honestly.
+                       match_id=p.get("match_id"), job_id=p.get("job_id"),
+                       source_video_sha256=deps.get("source_video_sha256"), stage_9_sha256=deps.get("stage_9_sha256"),
+                       renderer_version=deps.get("renderer_version"),
+                       media_timing=p.get("media_timing"),
+                       render_metrics={k: (p.get("metrics") or {}).get(k) for k in ("render_seconds", "encode_seconds",
+                                                                                     "total_seconds")},
                        download_url=f"/api/matches/{match_id}/jobs/{job_id}/videos/{p['render_id']}/download",
                        provenance_url=f"/api/matches/{match_id}/jobs/{job_id}/videos/{p['render_id']}")
             if with_freshness:
@@ -97,7 +104,18 @@ def job_video_outputs(store: LocalStorageService, match_id: str, job_id: str, *,
                        if with_freshness else ("RENDERED" if of_mode else "NOT_RENDERED"),
                        "current_render_ids": current, "output_count": len(of_mode)}
     legacy = store.get_job_output_dir(match_id, job_id) / "annotated_overlay.mp4"
+    from .canonical_store import load_job_observations
+
+    obs, _ = _safe(load_job_observations, store, match_id, job_id)
+    clock = (obs.clock_provenance or {}) if obs is not None else {}
     return {"job_id": job_id, "videos": rows, "modes": modes, "freshness_checked": with_freshness,
+            # 9B (additive): the job's frame -> seconds clock and source identity, for source-vs-render comparison.
+            "media_clock": {"status": clock.get("status") or "UNAVAILABLE",
+                            "classification": clock.get("classification"),
+                            "nominal_fps": clock.get("nominal_fps"),
+                            "verified": bool(obs is not None and obs.clock is not None and obs.clock.verified)},
+            "source_video_sha256": obs.source_video_sha256 if obs is not None else None,
+            "stage_9_sha256": obs.stage_9_sha256 if obs is not None else None,
             "legacy_annotated_overlay": ({"available": True, "download_url":
                                           f"/api/matches/{match_id}/jobs/{job_id}/annotated-video/download",
                                           "note": "Legacy Phase 7A route (single overwrite-in-place file)."}
@@ -136,6 +154,28 @@ def _latest_job(store: LocalStorageService, match_id: str) -> Optional[str]:
     jobs = [j for j in store.list_match_jobs(match_id) if j["job_id"] in eligible]
     jobs.sort(key=lambda j: (j.get("completed_at") or j.get("created_at") or "", j["job_id"]))
     return jobs[-1]["job_id"] if jobs else None
+
+
+def select_proposal_run(runs: List[Dict[str, Any]], workflow_run_id: Optional[str],
+                        requested: Optional[str]) -> Optional[str]:
+    """The dashboard's proposal run: the requested one; else the latest workflow's run if CURRENT; else the latest
+    CURRENT unassisted run (else the latest CURRENT run). Shared by the overview and the analytics (9B)."""
+    if requested is not None:
+        return requested
+    current_runs = [r for r in runs if (r.get("freshness") or {}).get("status") == "CURRENT"]
+    if workflow_run_id and workflow_run_id in {r["proposal_run_id"] for r in current_runs}:
+        return workflow_run_id
+    unassisted = [r for r in current_runs if r.get("mode") == "UNASSISTED"] or current_runs
+    return unassisted[-1]["proposal_run_id"] if unassisted else None
+
+
+def latest_workflow_run_id(store: LocalStorageService, match_id: str, job: Optional[str]) -> Optional[str]:
+    """Proposal run of the latest workflow of ``job`` (read-only)."""
+    from .workflows import list_workflows
+
+    records = [r for r in list_workflows(store, match_id) if not job or r.get("source_job_id") in (job, None)]
+    records.sort(key=lambda w: (w.get("created_at") or "", w.get("workflow_id") or ""))
+    return ((records[-1].get("outputs") or {}).get("proposal_run_id")) if records else None
 
 
 def match_overview(store: LocalStorageService, match_id: str, *, job_id: Optional[str] = None,
@@ -254,13 +294,7 @@ def _match_overview(store: LocalStorageService, match_id: str, *, job_id: Option
     runs, err = _safe(service.list_runs, job)
     runs = runs or []
     current_runs = [r for r in runs if (r.get("freshness") or {}).get("status") == "CURRENT"]
-    chosen = proposal_run_id
-    if chosen is None and latest and (latest.get("outputs") or {}).get("proposal_run_id") in \
-            {r["proposal_run_id"] for r in current_runs}:
-        chosen = latest["outputs"]["proposal_run_id"]
-    if chosen is None:
-        unassisted = [r for r in current_runs if r.get("mode") == "UNASSISTED"] or current_runs
-        chosen = unassisted[-1]["proposal_run_id"] if unassisted else None
+    chosen = select_proposal_run(runs, ((latest or {}).get("outputs") or {}).get("proposal_run_id"), proposal_run_id)
     chosen_row = next((r for r in runs if r["proposal_run_id"] == chosen), None)
     if proposal_run_id and chosen_row is None:
         raise StorageNotFoundError(f"Proposal run '{proposal_run_id}' does not belong to job '{job}'.")

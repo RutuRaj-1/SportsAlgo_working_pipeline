@@ -3862,6 +3862,74 @@ def get_tracklet_evidence_view(match_id: str, job_id: str, tracklet_id: str):
         raise _handle_storage_error(exc)
 
 
+# ---------------------------------------------------------------------------------------------------------------
+# Phase 9B: analytics, tracklet inspection, revision-pinned exports and run diagnostics (all read-only)
+# ---------------------------------------------------------------------------------------------------------------
+@router.get("/matches/{match_id}/analytics")
+def get_match_analytics(match_id: str, job_id: Optional[str] = Query(None),
+                        proposal_run_id: Optional[str] = Query(None)):
+    """Distributions, coverage with denominators, consolidation (potential vs reviewed) and reappearance series."""
+    from src.identity.match_analytics import match_analytics
+
+    try:
+        return match_analytics(get_local_store(), match_id, job_id=job_id, proposal_run_id=proposal_run_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/tracklets/{tracklet_id}/inspect")
+def inspect_tracklet_identity(match_id: str, job_id: str, tracklet_id: str,
+                              proposal_run_id: Optional[str] = Query(None)):
+    """Trace one tracklet: local ID, lineage, evidence, proposal group or unresolved reason, relationships,
+    canonical identity, roster binding, review events, dispositions and backend reason codes."""
+    from src.identity.match_analytics import inspect_tracklet
+
+    try:
+        return inspect_tracklet(get_local_store(), match_id, job_id, tracklet_id, proposal_run_id=proposal_run_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/exports")
+def get_export_catalog(match_id: str):
+    from src.identity.match_analytics import export_catalog
+
+    try:
+        get_local_store().get_match(match_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+    return {"match_id": match_id, **export_catalog()}
+
+
+@router.get("/matches/{match_id}/exports/{dataset}")
+def get_export_page(match_id: str, dataset: str, job_id: Optional[str] = Query(None),
+                    proposal_run_id: Optional[str] = Query(None),
+                    limit: int = Query(1000, ge=1, le=5000), offset: int = Query(0, ge=0),
+                    canonical_identity_id: Optional[List[str]] = Query(None),
+                    start_seconds: Optional[float] = Query(None), end_seconds: Optional[float] = Query(None)):
+    """One page of a structured export with full provenance. Every page carries provenance.source_fingerprint;
+    clients must abort a multi-page export if it changes (never mix revisions)."""
+    from src.identity.match_analytics import export_dataset
+
+    try:
+        return export_dataset(get_local_store(), match_id, dataset, job_id=job_id, proposal_run_id=proposal_run_id,
+                              limit=limit, offset=offset, canonical_identity_ids=canonical_identity_id,
+                              start_seconds=start_seconds, end_seconds=end_seconds)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
+@router.get("/matches/{match_id}/jobs/{job_id}/diagnostics")
+def get_run_diagnostics(match_id: str, job_id: str, proposal_run_id: Optional[str] = Query(None)):
+    """Phase 10 benchmark snapshot from existing measurements (unrecorded values are NOT_MEASURED)."""
+    from src.identity.match_analytics import run_diagnostics
+
+    try:
+        return run_diagnostics(get_local_store(), match_id, job_id, proposal_run_id=proposal_run_id)
+    except StorageError as exc:
+        raise _handle_storage_error(exc)
+
+
 @router.get("/matches/{match_id}/jobs/{job_id}/tracklets/{tracklet_id}/observations")
 def get_tracklet_observations(match_id: str, job_id: str, tracklet_id: str,
                               limit: int = Query(500, ge=1, le=5000), offset: int = Query(0, ge=0),

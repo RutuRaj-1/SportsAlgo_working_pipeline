@@ -55,6 +55,11 @@ import type {
   ProposalGroupTimeline,
   ObservationPage,
   TrackletEvidenceView,
+  MatchAnalytics,
+  TrackletInspection,
+  ExportCatalog,
+  ExportPage,
+  RunDiagnostics,
 } from '@/types'
 
 const BASE_URL = import.meta.env?.VITE_API_URL || '/api'
@@ -1774,4 +1779,87 @@ export const api = {
   getVerifiedReferences: fetchVerifiedReferences,
   generateJobAnnotatedVideo,
   fetchCanonicalPlayerMapping,
+}
+
+// ---------------------------------------------------------------------------
+// Phase 9B: analytics, tracklet inspector, revision-pinned exports and run diagnostics (read-only routes)
+// ---------------------------------------------------------------------------
+export async function fetchMatchAnalytics(
+  matchId: string,
+  options: { jobId?: string | null; proposalRunId?: string | null } = {},
+  signal?: AbortSignal
+): Promise<MatchAnalytics> {
+  return request<MatchAnalytics>(
+    `/matches/${matchId}/analytics${qs({ job_id: options.jobId, proposal_run_id: options.proposalRunId })}`,
+    { signal }
+  )
+}
+
+export async function fetchTrackletInspection(
+  matchId: string,
+  jobId: string,
+  trackletId: string,
+  options: { proposalRunId?: string | null } = {},
+  signal?: AbortSignal
+): Promise<TrackletInspection> {
+  return request<TrackletInspection>(
+    `/matches/${matchId}/jobs/${encodeURIComponent(jobId)}/tracklets/${encodeURIComponent(trackletId)}/inspect${qs({
+      proposal_run_id: options.proposalRunId,
+    })}`,
+    { signal }
+  )
+}
+
+export async function fetchExportCatalog(matchId: string, signal?: AbortSignal): Promise<ExportCatalog> {
+  return request<ExportCatalog>(`/matches/${matchId}/exports`, { signal })
+}
+
+export interface ExportPageQuery {
+  jobId?: string | null
+  proposalRunId?: string | null
+  limit?: number
+  offset?: number
+  canonicalIdentityIds?: string[]
+  startSeconds?: number | null
+  endSeconds?: number | null
+}
+
+/** Query string of one export page (repeated canonical_identity_id for selected players). */
+export function exportPageQuery(q: ExportPageQuery): string {
+  const search = new URLSearchParams()
+  const put = (k: string, v: unknown) => {
+    if (v !== undefined && v !== null && v !== '') search.append(k, String(v))
+  }
+  put('job_id', q.jobId)
+  put('proposal_run_id', q.proposalRunId)
+  put('limit', q.limit)
+  put('offset', q.offset)
+  for (const id of q.canonicalIdentityIds || []) put('canonical_identity_id', id)
+  put('start_seconds', q.startSeconds)
+  put('end_seconds', q.endSeconds)
+  const text = search.toString()
+  return text ? `?${text}` : ''
+}
+
+export async function fetchExportPage(
+  matchId: string,
+  dataset: string,
+  query: ExportPageQuery,
+  signal?: AbortSignal
+): Promise<ExportPage> {
+  return request<ExportPage>(`/matches/${matchId}/exports/${encodeURIComponent(dataset)}${exportPageQuery(query)}`, {
+    signal,
+  })
+}
+
+export async function fetchRunDiagnostics(
+  matchId: string,
+  jobId: string,
+  options: { proposalRunId?: string | null } = {},
+  signal?: AbortSignal
+): Promise<RunDiagnostics> {
+  return request<RunDiagnostics>(
+    `/matches/${matchId}/jobs/${encodeURIComponent(jobId)}/diagnostics${qs({ proposal_run_id: options.proposalRunId })}`,
+    { signal }
+  )
 }

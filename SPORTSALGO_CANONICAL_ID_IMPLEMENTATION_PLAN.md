@@ -498,7 +498,7 @@ roster; a confirm action on a cannot-link pair stays disabled.
 
 ---
 
-## Next task (Phase 9A DONE; next: Phase 9B)
+## Next task (Phase 9B DONE; next: Phase 10 long-video benchmarking)
 
 **Phase 8A — DONE (§28). Phase 8B — DONE (§29).**
 - **What 8B provides.** A match-scoped workflow (`src/identity/workflows.py`) chains input analysis → CV → evidence →
@@ -513,8 +513,26 @@ roster; a confirm action on a cannot-link pair stays disabled.
   - workflow, overview, group review with plans, batches and recovery;
   - canonical identities with dry-run operations, video outputs and evaluation;
   - browser-verified on real local backends.
-- **Phase 9B (next; not started).** A side-by-side RAW / PROPOSED / CANONICAL comparison player, advanced identity
-  timelines, exports and bundle code-splitting.
+- **Phase 9B — DONE (§32).**
+  - **Comparison player:** identity-aware, 1–3 panes, with a leader/follower sync controller. SYNCHRONISED is claimed
+    only from render provenance.
+  - **Timelines:** interactive appearance timelines.
+  - **Canonical identities:** an identity register and player workspace.
+  - **Tracklet inspector:** shows backend reason codes only.
+  - **Match analytics:** hypothetical and reviewed consolidation kept separate; gap strata.
+  - **Exports and report:** revision-pinned exports and a Markdown report.
+  - **Diagnostics:** run diagnostics and `scripts/benchmark_snapshot.py`.
+  - **Performance:** route-level code splitting.
+  - **Browser-verified identity operations:** bind, merge, refused merge, split, revoke, stale-to-re-render,
+    workflow retry and restart stability.
+- **Phase 10 (next).** Progressive long-video operational benchmarking, per `SPORTSALGO_LONG_VIDEO_BENCHMARK_PLAN.md`:
+  - checkpoints at 5, 15, 30, 45 and 90 minutes;
+  - an external peak-CPU-RAM sampler;
+  - no model, threshold or code changes within a series.
+
+  Phase 10 measures operational readiness, not recognition accuracy (NOT_MEASURED). The known bottlenecks to watch:
+  - proposal-run freshness re-verifies the identity-memory files on every dashboard request (§32.7);
+  - rendering runs at about 2.7× real time on CPU.
 - **Phase 9A original brief (for reference).** Build the frontend on `SPORTSALGO_FRONTEND_API_REFERENCE.md`, the
   implementation contract:
   - **screens:** overview, workflow progress, proposal review queue and group timeline, plan / commit / resume,

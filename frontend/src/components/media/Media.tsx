@@ -13,8 +13,8 @@ export interface VideoHandle {
   seek: (seconds: number) => void
 }
 
-export const MatchVideoPlayer = forwardRef<VideoHandle, { matchId: string; downloadUrl?: string | null; title?: string; clockVerified?: boolean }>(
-  ({ matchId, downloadUrl, title, clockVerified }, ref) => {
+export const MatchVideoPlayer = forwardRef<VideoHandle, { matchId: string; downloadUrl?: string | null; title?: string; clockVerified?: boolean; onTime?: (seconds: number) => void }>(
+  ({ matchId, downloadUrl, title, clockVerified, onTime }, ref) => {
     const video = useRef<HTMLVideoElement>(null)
     const [error, setError] = useState<string | null>(null)
     const [position, setPosition] = useState<number | null>(null)
@@ -39,7 +39,7 @@ export const MatchVideoPlayer = forwardRef<VideoHandle, { matchId: string; downl
           preload="metadata"
           className="w-full max-h-[52vh] rounded-lg bg-black border border-slate-800"
           onError={() => setError('The video could not be loaded (missing source video or unsupported codec).')}
-          onTimeUpdate={(e) => setPosition((e.target as HTMLVideoElement).currentTime)}
+          onTimeUpdate={(e) => { const t = (e.target as HTMLVideoElement).currentTime; setPosition(t); onTime?.(t) }}
           aria-label={title || 'Match video'}
         />
         <figcaption className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500">

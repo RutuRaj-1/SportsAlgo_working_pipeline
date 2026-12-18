@@ -1,4 +1,4 @@
-# SportsAlgo Operator Guide (Phase 9A frontend)
+# SportsAlgo Operator Guide (Phase 9A/9B frontend)
 
 This guide is for analysts who process a football video and review player identities in the SportsAlgo web
 application. It describes what the application does today.
@@ -88,6 +88,17 @@ The *Analysis workspace* opens with **Match identity overview**. Its groups are 
 If something is missing (no CV job, no current proposals, projections need recovery), a yellow notice names the step
 that fixes it. The first load after a backend restart can take 5–15 s.
 
+**Match analytics (9B)** loads below the overview on its own, so the overview stays usable while it loads:
+- **Coverage:** machine (automatic) and human-confirmed coverage, each shown with its numerator and denominator.
+- **Consolidation:** the *hypothetical* machine consolidation (Σ group size − 1) is shown next to the
+  *human-reviewed* consolidation.
+- **Distributions:** eight distributions, each with a *Show table* view.
+- **Reappearance gaps:** shown by evaluation stratum, with candidates, machine links and reviewed gaps as separate
+  columns.
+- **Long gaps:** a list of gaps of 15 s or more, each linking to the tracklet inspector.
+
+Definitions are in `SPORTSALGO_OUTPUT_AND_ANALYTICS_GUIDE.md`. None of these numbers is recognition accuracy.
+
 ## 6. Review proposed groups (sidebar step 4)
 
 The **Group review** tab has three panels.
@@ -153,6 +164,11 @@ contains.
 
 ## 7. Canonical identities (sidebar step 5)
 
+**Identity register (9B)**
+- One row per identity: lifecycle, roster binding, tracklets, genuine observations, first and last seen, intervals,
+  observed visible time, longest not-observed gap, number of decisions and warnings.
+- Sorting never changes a P-number.
+
 **Identity list**
 - Each identity has a P-number assigned by the backend. It never changes when tracklets are added, the list is
   re-sorted or the page is refreshed.
@@ -163,6 +179,11 @@ contains.
 - Visible time is *not* playing time; distance and speed are unavailable.
 - Each appearance has crops and video jumps.
 - The list of supporting human decisions.
+- **Appearance timeline (9B).** Click it to seek the video and drag to select a range.
+  - Blue bars are genuine observations. Hatched bars are the full extent, including interpolated rows.
+  - An amber dashed line means *not observed*; it does not mean the player left the pitch.
+  - Keyboard: arrows pan, `+`/`-` zoom, `n`/`p` jump to the next or previous appearance.
+- Links to **Compare videos** and to the tracklet inspector for each appearance.
 
 **Controlled operations.** Each one is previewed as a dry run, then committed as an identical request:
 - **Bind roster player:** the identity becomes *verified*.
@@ -171,6 +192,14 @@ contains.
 - **Revoke:** withdraws a decision's effect; the history is kept.
 - **Link more tracklets:** done through Human Review.
 
+### Tracklet inspector (9B; sidebar under step 5)
+Enter a CV job and a tracklet (or open one from analytics, a timeline or an identity). The inspector shows:
+- **The tracklet's path through the system:** local tracker ID, lineage, evidence crops, machine group or the reason
+  it stayed unresolved, relationships with their decisions and reasons, canonical identity, roster binding,
+  cannot-links, review events and dispositions.
+- **Findings:** backend reason codes only. When nothing explains a state, it says so.
+- **Actions:** jump to the tracklet in the source video, or open its group in Human Review.
+
 ## 8. Video outputs (sidebar step 6)
 
 Three separate modes:
@@ -178,9 +207,37 @@ Three separate modes:
 - **PROPOSED:** machine G-labels; unresolved tracklets stay unresolved.
 - **CANONICAL:** your P-identities and their verification state.
 
-Each output is marked *current*, *stale* (it no longer matches the identities), *historical* or *corrupt*. Old
-renders are kept and stay downloadable. Nothing renders automatically after a review: when you have finished, press
-**Refresh CANONICAL render…**. Rendering runs in the background at about 2.7× the video length on CPU.
+Each output is marked *current*, *stale* (it no longer matches the identities), *historical* or *corrupt*. Each
+mode slot is also shown as *unavailable*, *rendering* or *failed*.
+- Old renders are kept and stay downloadable.
+- Nothing renders automatically after a review. When you have finished, press **Re-render CANONICAL
+  (required)…**.
+- Rendering runs in the background at about 2.7× the video length on CPU.
+
+**Comparison player (9B).** Choose up to two panes, or three on a wide screen, from the source video and the
+registered outputs of this job.
+- **Leader:** one pane leads. Play, pause, seek, speed and next/previous appearance apply to every pane.
+- **Sync status:** the header says **SYNCHRONISED** only when provenance proves that equal times show equal frames.
+  Otherwise a pane plays on its own and is labelled **UNSYNCHRONISED**, with the reason.
+- **Appearance navigation:** pick a canonical identity or a machine proposal group to get its timeline under the
+  player.
+- **Provenance:** each pane's *Provenance* lists its job, render, source video, proposal run, canonical revision,
+  media timing and freshness.
+
+## 8b. Exports and report (9B; sidebar under step 6)
+
+**Choosing what to export.** Choose the job, the proposal run and the records: all, selected players or a time
+interval. Then press **Prepare** on a dataset.
+
+**How an export is collected.**
+- It is collected page by page, all pinned to one source fingerprint.
+- If a review or proposal changes the data during collection, the export stops with *source changed* and nothing is
+  downloaded.
+- When it completes you can download CSV, its metadata (JSON) and JSON.
+
+**Other downloads.**
+- Registered annotated videos download as they are; nothing is rendered for a download.
+- **Build report** creates a Markdown match report from system data. You can download or print it.
 
 ## 9. Evaluation (sidebar step 7)
 
@@ -199,3 +256,5 @@ renders are kept and stay downloadable. Nothing renders automatically after a re
 - **Speed:** the first page load after a restart can be slow, and batch commits take about 1 s per decision on
   long histories.
 - **No authentication:** reviewer names are self-asserted.
+- **Comparison (9B):** the UNSYNCHRONISED path (outputs from incompatible clocks or jobs) is unit-tested only, because
+  every available output pair is compatible. The frame-step buttons use a nominal 30 fps step.

@@ -16,6 +16,7 @@ import {
   Fingerprint,
   Clapperboard,
   Scale,
+  FileDown,
   X,
 } from 'lucide-react'
 import { fetchHealth, fetchSystemCapabilities } from '@/services/api'
@@ -77,7 +78,9 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onClose }) => {
     { to: at('analysis'), label: '3 · Analysis workspace', icon: Layers },
     { to: at('review'), label: '4 · Human review', icon: UserCheck },
     { to: at('identities'), label: '5 · Canonical identities', icon: Fingerprint },
+    { to: at('inspect'), label: '   Tracklet inspector', icon: ScanSearch },
     { to: at('videos'), label: '6 · Video outputs', icon: Clapperboard },
+    { to: at('exports'), label: '   Exports & report', icon: FileDown },
     { to: at('evaluation'), label: '7 · Evaluation', icon: Scale },
   ]
 

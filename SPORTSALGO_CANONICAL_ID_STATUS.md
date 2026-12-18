@@ -1,6 +1,6 @@
 # SportsAlgo Canonical Player Identity Backend: Status
 
-Last updated: 2026-12-18 (Phase 9A COMPLETED: frontend workflow, group-level Human Review, canonical identities and video outputs in the browser; no auto-confirmation; accuracy NOT_MEASURED). Branch `semiautomated-workflow`; Phase 0 baseline `07cb9ed`.
+Last updated: 2026-12-18 (Phase 9B COMPLETED: comparison player, timelines, analytics, tracklet inspector, revision-pinned exports, code splitting; Phase 9A COMPLETED; no auto-confirmation; accuracy NOT_MEASURED). Branch `semiautomated-workflow`; Phase 0 baseline `07cb9ed`.
 Update this file whenever a plan task lands: task ID, commit, tests run, and result.
 
 ## Current phase
@@ -12,6 +12,32 @@ complete** (`57e81cb`); **Phase 3C complete** (`c5f5d5f`); **Phase 3D complete**
 **Phase 5 (canonical identity store) complete.** **Phase 6 (identity event APIs, event-first transactions, D4/D5/D8)
 complete.** **Phase 7A (first real persistent-ID video demonstration): COMPLETED** (preparation `9041adc`; completion audit
 §24.8–24.15).
+
+**Phase 9B (outputs, analytics, exports, optimisation): COMPLETED** (audit §32; guides
+`SPORTSALGO_OUTPUT_AND_ANALYTICS_GUIDE.md` and `SPORTSALGO_LONG_VIDEO_BENCHMARK_PLAN.md`).
+- **Comparison player:** source, RAW, PROPOSED and CANONICAL in 1–3 panes, with a leader/follower sync controller
+  (0.1 s tolerance). SYNCHRONISED is claimed only from render provenance (`media_timing`, source SHA, job, frame
+  count). Lifecycle and provenance are shown for every output.
+- **Timelines:** interactive (genuine vs synthetic, "Not observed", zoom, pan, range, click-to-seek, keyboard),
+  rendered in bounded form.
+- **Identities and inspection:** an identity register and player workspace; a tracklet inspector that shows backend
+  reason codes only.
+- **Analytics:** match analytics with denominators, and hypothetical consolidation (Σ size−1) kept separate from
+  reviewed consolidation. Gap strata come from `evaluation.GAP_BUCKET_SPECS`.
+- **Exports:** ten revision-pinned export datasets (`source_fingerprint`, abort on change, no silent truncation, no
+  paths or embeddings, CSV formula protection) and a Markdown report.
+- **Diagnostics:** `GET /jobs/{job}/diagnostics` and `scripts/benchmark_snapshot.py`. Unrecorded values stay
+  NOT_MEASURED.
+- **Code splitting:** initial JS 1,046 KB → 366 KB (271 → 113 KB gzipped). Total JS grew to 1,160 KB for the new
+  features.
+- **Defects fixed:** a player pause/play inversion during buffering; 390 px overflow on the Analysis page;
+  tooltip-only definitions; undisclosed selector truncation.
+- **Browser (9B):**
+  - 18/18 on real local backends;
+  - every previously unverified identity operation committed on the synthetic fixture (bind, merge, refused merge,
+    split, revoke, recovery, workflow retry, stale-to-re-render, restart stability);
+  - real copies read-only: Night Trial 4 unchanged, and the 7A audit `902d16e7` byte-identical.
+- **Browser (9A regression):** 16/16.
 
 **Phase 9A (frontend workflow and interactive Human Review): COMPLETED** (audit §31; operator guide
 `SPORTSALGO_FRONTEND_OPERATOR_GUIDE.md`).
@@ -311,6 +337,7 @@ D2, D3, D6, D10 and the newly found D13. No canonical store, no new write paths 
 - `REAL_MATCH_REID_ACCURACY = NOT_MEASURED`.
 - Visibility masks: 1,450 of 1,450 evidence samples are `ALL_ZERO_UNAVAILABLE` (unmasked fallback, flagged).
 - Tests at Phase 0 baseline: Python 315 passed; frontend 15 passed; `tsc -b` exit 0.
+- Tests after Phase 9B: Python **654 passed, 2 skipped, 0 failed (614 s; 646 + 8 new; the 2 skips are unchanged — `Video_Testing_Day.mp4` still missing)**. Frontend `npm test` 95 passed (59 + 36); `tsc -b --noEmit` clean; build OK; `oxlint` 0 errors (64 warnings). Browser: 9B 18/18, 9A 16/16; 0 JavaScript errors (one expected 409 network log for a designed refusal). `git diff --check` clean.
 - Tests after Phase 9A: Python **646 passed, 2 skipped**, 0 failed (624 s; 645 + 1 new). Frontend `npm test` 59 passed (30 + 29); `tsc -b --noEmit` clean; `npm run build` OK; `oxlint` 0 errors. Browser: 16/16 scenarios, 0 console errors. The 2 Python skips are unchanged (`Video_Testing_Day.mp4` still missing). `git diff --check` clean.
 - Tests after Phase 8C: Python **645 passed, 2 skipped**, 0 failed (628 + 17 new in `tests/test_group_review.py`; 793 s). The 2 skips are the same live GPU tests (`Video_Testing_Day.mp4` still missing). Frontend: `npm test` 30 passed (26 + 4 new), `tsc -b --noEmit` clean, `npm run build` OK. `git diff --check` clean.
 - Tests after Phase 8B: Python **628 passed, 2 skipped**, 0 failed (613 + 15 new in `tests/test_workflows.py`; 812 s; run with `-rs`). The 2 skips are the live GPU end-to-end tests (`test_identity_workflow.py:461`, `test_pipeline_integration.py:479`). `yolo26m.pt` is restored, but `Video Testing (Yolo Versions)/Video_Testing_Day.mp4` is still missing. Frontend unchanged (not re-run). `git diff --check` clean.
@@ -402,10 +429,11 @@ Disconnected research implementations to reuse: `exp_det_track/candidate_generat
 | 8A | Multi-cue relationships, quality diagnostics, historical retrieval | Done (see git log) | 13 tests (incl. validator negative control); 3-match × 3-variant comparison; audit §28 |
 | 8B | Automated workflow and proposal videos | Done (see git log) | 15 tests (incl. crash-adoption negative control); Night Trial 4 workflow + §18 exercises; fresh-video smoke; 7A compatibility; audit §29 |
 | 8C | Group-level review and product APIs | Done (see git log) | 17 tests (incl. pairwise-validation and D18 negative controls) + 4 frontend; Night Trial 4 API demo (0 files changed); §21 fixture A–P; 7A compatibility; audit §30 |
+| 9B | Comparison player, timelines, analytics, inspector, exports, code splitting | Done (see git log) | 36 frontend unit tests + 18 browser scenarios + 8 backend tests; audit §32 |
 | 9A | Frontend workflow and interactive review | Done (see git log) | 29 frontend unit tests + 16 browser scenarios on real backends + 1 backend test; audit §31 |
 | 7 | GT and evaluation integration | Not started (annotation can start now) | — |
 | 8 | End-to-end validation | Not started | — |
-| 9 | Frontend integration | 9A done (workflow, review, identities, videos); 9B (comparison player, exports) not started | — |
+| 9 | Frontend integration | 9A and 9B done; next Phase 10 (long-video operational benchmarking) | — |
 | 10 | Real-match performance and reliability | Not started | — |
 
 ## Human actions needed (cannot be automated)

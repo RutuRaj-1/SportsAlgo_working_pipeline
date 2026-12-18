@@ -1,24 +1,32 @@
 // frontend/src/App.tsx
-import React from 'react'
-import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom'
+// Phase 9B: route-level code splitting. Every page is a lazy chunk (retried once on a failed chunk request) behind a
+// Suspense fallback and an error boundary, so a slow or failed chunk never leaves a blank page.
+import React, { lazy, Suspense } from 'react'
+import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { AppLayout } from '@/components/layout/AppLayout'
-import { DashboardPage } from '@/pages/DashboardPage'
-import { MatchesListPage } from '@/pages/MatchesListPage'
-import { MatchCreatePage } from '@/pages/MatchCreatePage'
-import { MatchDetailPage } from '@/pages/MatchDetailPage'
-import { ReferenceLibraryPage } from '@/pages/ReferenceLibraryPage'
-import { InputAnalysisPage } from '@/pages/InputAnalysisPage'
-import { VideoProcessingPage } from '@/pages/VideoProcessingPage'
-import { AnalysisWorkspacePage } from '@/pages/AnalysisWorkspacePage'
-import { HumanReviewPage } from '@/pages/HumanReviewPage'
-import { RosterPage } from '@/pages/RosterPage'
-import { PipelinesRegistryPage } from '@/pages/PipelinesRegistryPage'
-import { IdentitiesPage } from '@/pages/IdentitiesPage'
-import { VideoOutputsPage } from '@/pages/VideoOutputsPage'
-import { EvaluationPage } from '@/pages/EvaluationPage'
-
 import { useMatchStore } from '@/store/useMatchStore'
+import { loadWithRetry } from '@/lib/loading'
+
+const page = <K extends string>(factory: () => Promise<Record<K, React.ComponentType<any>>>, name: K) =>
+  lazy(() => loadWithRetry(factory).then((m) => ({ default: m[name] })))
+
+const DashboardPage = page(() => import('@/pages/DashboardPage'), 'DashboardPage')
+const MatchesListPage = page(() => import('@/pages/MatchesListPage'), 'MatchesListPage')
+const MatchCreatePage = page(() => import('@/pages/MatchCreatePage'), 'MatchCreatePage')
+const MatchDetailPage = page(() => import('@/pages/MatchDetailPage'), 'MatchDetailPage')
+const ReferenceLibraryPage = page(() => import('@/pages/ReferenceLibraryPage'), 'ReferenceLibraryPage')
+const InputAnalysisPage = page(() => import('@/pages/InputAnalysisPage'), 'InputAnalysisPage')
+const VideoProcessingPage = page(() => import('@/pages/VideoProcessingPage'), 'VideoProcessingPage')
+const AnalysisWorkspacePage = page(() => import('@/pages/AnalysisWorkspacePage'), 'AnalysisWorkspacePage')
+const HumanReviewPage = page(() => import('@/pages/HumanReviewPage'), 'HumanReviewPage')
+const RosterPage = page(() => import('@/pages/RosterPage'), 'RosterPage')
+const PipelinesRegistryPage = page(() => import('@/pages/PipelinesRegistryPage'), 'PipelinesRegistryPage')
+const IdentitiesPage = page(() => import('@/pages/IdentitiesPage'), 'IdentitiesPage')
+const VideoOutputsPage = page(() => import('@/pages/VideoOutputsPage'), 'VideoOutputsPage')
+const EvaluationPage = page(() => import('@/pages/EvaluationPage'), 'EvaluationPage')
+const TrackletInspectorPage = page(() => import('@/pages/TrackletInspectorPage'), 'TrackletInspectorPage')
+const ExportsPage = page(() => import('@/pages/ExportsPage'), 'ExportsPage')
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -30,6 +38,38 @@ const queryClient = new QueryClient({
   },
 })
 
+class RouteErrorBoundary extends React.Component<{ children: React.ReactNode; resetKey: string }, { error: Error | null }> {
+  state: { error: Error | null } = { error: null }
+  static getDerivedStateFromError(error: Error) {
+    return { error }
+  }
+  componentDidUpdate(prev: { resetKey: string }) {
+    if (prev.resetKey !== this.props.resetKey && this.state.error) this.setState({ error: null })
+  }
+  render() {
+    if (!this.state.error) return this.props.children
+    return (
+      <div role="alert" className="rounded-lg border border-rose-800 bg-rose-950/30 p-4 text-sm text-rose-200 space-y-2">
+        <p>This page could not be loaded: {this.state.error.message}</p>
+        <button type="button" className="underline" onClick={() => window.location.reload()}>Reload the application</button>
+      </div>
+    )
+  }
+}
+
+function RouteFallback() {
+  return <div className="text-xs text-slate-500 p-4" role="status" aria-live="polite">Loading page…</div>
+}
+
+function Lazy({ children }: { children: React.ReactNode }) {
+  const location = useLocation()
+  return (
+    <RouteErrorBoundary resetKey={location.pathname}>
+      <Suspense fallback={<RouteFallback />}>{children}</Suspense>
+    </RouteErrorBoundary>
+  )
+}
+
 // Match router helper: redirects to active match hub or matches list if none selected
 function DefaultMatchRedirect({ target }: { target: string }) {
   const activeMatchId = useMatchStore((s) => s.activeMatchId)
@@ -39,38 +79,36 @@ function DefaultMatchRedirect({ target }: { target: string }) {
   return <Navigate to={`/matches/${activeMatchId}/${target}`} replace />
 }
 
+const MATCH_SHORTCUTS = ['reference-library', 'input-analysis', 'processing', 'analysis', 'roster', 'review', 'identities', 'videos',
+  'evaluation', 'inspect', 'exports']
+
 export function App() {
+  const el = (C: React.ComponentType) => <Lazy><C /></Lazy>
   return (
     <QueryClientProvider client={queryClient}>
       <BrowserRouter>
         <Routes>
           <Route element={<AppLayout />}>
-            <Route index element={<DashboardPage />} />
-            <Route path="matches" element={<MatchesListPage />} />
-            <Route path="matches/new" element={<MatchCreatePage />} />
-            <Route path="matches/:matchId" element={<MatchDetailPage />} />
-            <Route path="matches/:matchId/reference-library" element={<ReferenceLibraryPage />} />
-            <Route path="matches/:matchId/input-analysis" element={<InputAnalysisPage />} />
-            <Route path="matches/:matchId/processing" element={<VideoProcessingPage />} />
-            <Route path="matches/:matchId/analysis" element={<AnalysisWorkspacePage />} />
-            <Route path="matches/:matchId/roster" element={<RosterPage />} />
-            <Route path="matches/:matchId/review" element={<HumanReviewPage />} />
-            <Route path="matches/:matchId/identities" element={<IdentitiesPage />} />
-            <Route path="matches/:matchId/videos" element={<VideoOutputsPage />} />
-            <Route path="matches/:matchId/evaluation" element={<EvaluationPage />} />
+            <Route index element={el(DashboardPage)} />
+            <Route path="matches" element={el(MatchesListPage)} />
+            <Route path="matches/new" element={el(MatchCreatePage)} />
+            <Route path="matches/:matchId" element={el(MatchDetailPage)} />
+            <Route path="matches/:matchId/reference-library" element={el(ReferenceLibraryPage)} />
+            <Route path="matches/:matchId/input-analysis" element={el(InputAnalysisPage)} />
+            <Route path="matches/:matchId/processing" element={el(VideoProcessingPage)} />
+            <Route path="matches/:matchId/analysis" element={el(AnalysisWorkspacePage)} />
+            <Route path="matches/:matchId/roster" element={el(RosterPage)} />
+            <Route path="matches/:matchId/review" element={el(HumanReviewPage)} />
+            <Route path="matches/:matchId/identities" element={el(IdentitiesPage)} />
+            <Route path="matches/:matchId/videos" element={el(VideoOutputsPage)} />
+            <Route path="matches/:matchId/evaluation" element={el(EvaluationPage)} />
+            <Route path="matches/:matchId/inspect" element={el(TrackletInspectorPage)} />
+            <Route path="matches/:matchId/exports" element={el(ExportsPage)} />
 
             {/* Direct shortcuts */}
-            <Route path="reference-library" element={<DefaultMatchRedirect target="reference-library" />} />
-            <Route path="input-analysis" element={<DefaultMatchRedirect target="input-analysis" />} />
-            <Route path="processing" element={<DefaultMatchRedirect target="processing" />} />
-            <Route path="analysis" element={<DefaultMatchRedirect target="analysis" />} />
-            <Route path="roster" element={<DefaultMatchRedirect target="roster" />} />
-            <Route path="review" element={<DefaultMatchRedirect target="review" />} />
-            <Route path="identities" element={<DefaultMatchRedirect target="identities" />} />
-            <Route path="videos" element={<DefaultMatchRedirect target="videos" />} />
-            <Route path="evaluation" element={<DefaultMatchRedirect target="evaluation" />} />
+            {MATCH_SHORTCUTS.map((target) => <Route key={target} path={target} element={<DefaultMatchRedirect target={target} />} />)}
 
-            <Route path="pipelines" element={<PipelinesRegistryPage />} />
+            <Route path="pipelines" element={el(PipelinesRegistryPage)} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Route>
         </Routes>
