@@ -860,7 +860,7 @@ export async function submitIdentityReview(
       assigned_player_name: payload.assigned_player_name,
       confidence: payload.confidence ?? 1.0,
       notes: payload.notes,
-      reviewer: payload.reviewer || 'Analyst',
+      reviewer: payload.reviewer,
       acknowledge_overlap: Boolean(payload.acknowledge_overlap),
       ...(payload.idempotency_key ? { idempotency_key: payload.idempotency_key } : {}),
     }),
@@ -1164,6 +1164,160 @@ export async function fetchTrackletEvidence(
 
 export async function initializeRoster(matchId: string): Promise<RosterManifest & { initialized: true }> {
   return request(`/matches/${matchId}/roster/initialize`, { method: 'POST' })
+}
+
+// ---------------------------------------------------------------------------
+// Phase 9A: workflow control, proposal browsing, render jobs and recovery (existing backend routes only)
+// ---------------------------------------------------------------------------
+export interface WorkflowSubmitResult extends WorkflowStatusView {
+  outcome: 'CREATED' | 'DEDUPLICATED' | 'RESUMED' | 'REUSED_COMPLETED'
+}
+
+export async function fetchWorkflowPreflight(
+  matchId: string,
+  options: { sourceJobId?: string | null; processingProfile?: string } = {},
+  signal?: AbortSignal
+): Promise<{ status: 'READY' | 'WARNINGS' | 'BLOCKED' | string; blocking_codes?: string[]; checks?: unknown; [key: string]: unknown }> {
+  return request(
+    `/matches/${matchId}/workflows/preflight${qs({
+      source_job_id: options.sourceJobId || undefined,
+      processing_profile: options.processingProfile,
+    })}`,
+    { signal }
+  )
+}
+
+/** Start (or resume / reuse) the automated workflow. 409 WORKFLOW_PREFLIGHT_BLOCKED rejects with the preflight. */
+export async function startWorkflow(matchId: string, body: Record<string, unknown>): Promise<WorkflowSubmitResult> {
+  return request<WorkflowSubmitResult>(`/matches/${matchId}/workflows`, { method: 'POST', body: JSON.stringify(body) })
+}
+
+export async function fetchWorkflowStatusSignal(
+  matchId: string,
+  workflowId: string,
+  signal?: AbortSignal
+): Promise<WorkflowStatusView> {
+  return request<WorkflowStatusView>(`/matches/${matchId}/workflows/${encodeURIComponent(workflowId)}`, { signal })
+}
+
+export async function retryWorkflow(matchId: string, workflowId: string): Promise<WorkflowStatusView> {
+  return request<WorkflowStatusView>(`/matches/${matchId}/workflows/${encodeURIComponent(workflowId)}/retry`, {
+    method: 'POST',
+  })
+}
+
+export async function cancelWorkflow(matchId: string, workflowId: string): Promise<WorkflowStatusView> {
+  return request<WorkflowStatusView>(`/matches/${matchId}/workflows/${encodeURIComponent(workflowId)}/cancel`, {
+    method: 'POST',
+  })
+}
+
+export async function fetchMatchOverviewSignal(
+  matchId: string,
+  options: { jobId?: string; proposalRunId?: string; includeVideoFreshness?: boolean } = {},
+  signal?: AbortSignal
+): Promise<MatchOverview> {
+  return request<MatchOverview>(
+    `/matches/${matchId}/overview${qs({
+      job_id: options.jobId,
+      proposal_run_id: options.proposalRunId,
+      include_video_freshness: options.includeVideoFreshness,
+    })}`,
+    { signal }
+  )
+}
+
+export interface ProposalRunRow {
+  proposal_run_id: string
+  job_id: string
+  mode: 'UNASSISTED' | 'ASSISTED'
+  config: Record<string, any>
+  reconciliation_run_id?: string
+  summary?: Record<string, any>
+  created_at?: string
+  integrity_status?: string
+  freshness?: { status: 'CURRENT' | 'STALE'; changed_dependencies: string[] }
+}
+
+export async function fetchProposalRuns(matchId: string, jobId: string): Promise<{ runs: ProposalRunRow[] }> {
+  return request(`/matches/${matchId}/jobs/${jobId}/identity/grouping-proposals/runs`)
+}
+
+export interface ProposalGroupRow {
+  proposal_group_id: string
+  proposal_label: string
+  kind: string
+  status: 'PROPOSED' | 'REVIEW_REQUIRED'
+  effective_status: 'PROPOSED' | 'REVIEW_REQUIRED' | 'STALE'
+  review_flags: string[]
+  member_count: number
+  machine_proposed_member_count: number
+  authoritative_identity_ids: string[]
+  genuine_gaps: Array<{ from: string; to: string; genuine_gap_seconds: number | null }>
+  tracklet_ids: string[]
+}
+
+/** Server-paginated proposal groups (machine status filter applied server-side). */
+export async function fetchProposalGroups(
+  matchId: string,
+  proposalRunId: string,
+  options: { status?: string; limit?: number; offset?: number } = {},
+  signal?: AbortSignal
+): Promise<{ total: number; limit: number; offset: number; groups: ProposalGroupRow[]; unresolved_tracklets: number;
+  freshness: { status: 'CURRENT' | 'STALE'; changed_dependencies: string[] } }> {
+  return request(
+    `/matches/${matchId}/identity/grouping-proposals/runs/${encodeURIComponent(proposalRunId)}/groups${qs({
+      status: options.status,
+      limit: options.limit,
+      offset: options.offset,
+    })}`,
+    { signal }
+  )
+}
+
+export async function fetchProposalRelationships(
+  matchId: string,
+  proposalRunId: string,
+  options: { trackletId?: string; decision?: string; limit?: number; offset?: number } = {}
+): Promise<{ total: number; limit: number; offset: number; extended: boolean; relationships: Array<Record<string, any>> }> {
+  return request(
+    `/matches/${matchId}/identity/grouping-proposals/runs/${encodeURIComponent(proposalRunId)}/relationships${qs({
+      tracklet_id: options.trackletId,
+      decision: options.decision,
+      limit: options.limit,
+      offset: options.offset,
+    })}`
+  )
+}
+
+export interface IdentityJobRow {
+  identity_job_id: string
+  job_type: string
+  status: string
+  terminal: boolean
+  progress_pct: number | null
+  current_stage: string | null
+  error_message: string | null
+  created_at?: string
+  completed_at?: string | null
+  configuration?: Record<string, any>
+  result?: Record<string, any> | null
+}
+
+export async function fetchIdentityJobs(matchId: string): Promise<IdentityJobRow[]> {
+  const res: any = await request(`/matches/${matchId}/identity/jobs`)
+  const rows = Array.isArray(res) ? res : res?.jobs || []
+  return rows as IdentityJobRow[]
+}
+
+export async function recoverIdentityProjections(
+  matchId: string,
+  reviewer: string
+): Promise<Record<string, any>> {
+  return request(`/matches/${matchId}/identity/recovery`, {
+    method: 'POST',
+    body: JSON.stringify({ action: 'rebuild_projections', reviewer }),
+  })
 }
 
 export async function fetchVerifiedReferences(matchId: string): Promise<IdentityReviewRecord[]> {

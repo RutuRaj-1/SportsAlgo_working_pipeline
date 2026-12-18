@@ -1,4 +1,5 @@
 // frontend/src/components/identity/GroundTruthAnnotationSection.tsx
+import { requireReviewerName } from '../../lib/reviewerName'
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   AlertTriangle,
@@ -249,7 +250,7 @@ export const GroundTruthAnnotationSection: React.FC<GroundTruthAnnotationSection
     setNotice(null)
     try {
       const created = await createGroundTruthDataset(matchId, jobId, {
-        annotator_id: annotatorId.trim() || 'Annotator_1',
+        annotator_id: requireReviewerName(annotatorId, 'Annotator'),
         dataset_split: newDatasetSplit,
         double_annotation_enabled: doubleAnnotation,
         notes: datasetNotes,
@@ -274,7 +275,7 @@ export const GroundTruthAnnotationSection: React.FC<GroundTruthAnnotationSection
     setNotice(null)
     try {
       const created = await createGroundTruthIdentity(matchId, selectedDatasetId, {
-        annotator_id: annotatorId.trim() || 'Annotator_1',
+        annotator_id: requireReviewerName(annotatorId, 'Annotator'),
         display_label: newGtLabel.trim() || undefined,
         roster_player_id: newGtRosterId || undefined,
         jersey_number: newGtJersey.trim() || undefined,
@@ -302,7 +303,7 @@ export const GroundTruthAnnotationSection: React.FC<GroundTruthAnnotationSection
     setNotice(null)
     try {
       const res = await annotateGroundTruthTracklet(matchId, selectedDatasetId, selectedTrackletId, {
-        annotator_id: annotatorId.trim() || 'Annotator_1',
+        annotator_id: requireReviewerName(annotatorId, 'Annotator'),
         label_status: labelStatus,
         gt_identity_key: labelStatus === 'IDENTIFIED' ? selectedGtKey || undefined : undefined,
         annotation_confidence: confidence,
@@ -333,7 +334,7 @@ export const GroundTruthAnnotationSection: React.FC<GroundTruthAnnotationSection
     setNotice(null)
     try {
       const frozen = await freezeGroundTruthDataset(matchId, selectedDatasetId, {
-        annotator_id: annotatorId.trim() || 'Annotator_1',
+        annotator_id: requireReviewerName(annotatorId, 'Annotator'),
         freeze_note: 'Frozen for Re-ID evaluation after blind tracklet inspection.',
       })
       setNotice(`Froze dataset ${frozen.dataset_id} revision ${frozen.dataset_revision}. It is now immutable.`)
@@ -354,7 +355,7 @@ export const GroundTruthAnnotationSection: React.FC<GroundTruthAnnotationSection
     setNotice(null)
     try {
       const nextRev = await createGroundTruthRevision(matchId, selectedDatasetId, {
-        annotator_id: annotatorId.trim() || 'Annotator_1',
+        annotator_id: requireReviewerName(annotatorId, 'Annotator'),
         reason: 'Created editable DRAFT revision from frozen snapshot.',
       })
       setNotice(`Created new DRAFT revision ${nextRev.dataset_revision} (${nextRev.dataset_id}).`)

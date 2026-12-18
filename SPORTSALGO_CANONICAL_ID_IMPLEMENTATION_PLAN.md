@@ -498,7 +498,7 @@ roster; a confirm action on a cannot-link pair stays disabled.
 
 ---
 
-## Next task (Phase 8C DONE; next: Phase 9A frontend implementation)
+## Next task (Phase 9A DONE; next: Phase 9B)
 
 **Phase 8A — DONE (§28). Phase 8B — DONE (§29).**
 - **What 8B provides.** A match-scoped workflow (`src/identity/workflows.py`) chains input analysis → CV → evidence →
@@ -509,7 +509,13 @@ roster; a confirm action on a cannot-link pair stays disabled.
   event-first transaction service, dispositions, DIFFERENT_PERSON and dry-run validation. Also added: canonical and
   proposal timelines with observation metrics, the match dashboard, video discovery with byte-range streaming, the
   D18 fix and typed frontend contracts.
-- **Phase 9A (next; not started).** Build the frontend on `SPORTSALGO_FRONTEND_API_REFERENCE.md`, the
+- **Phase 9A — DONE (§31).** Operational frontend:
+  - workflow, overview, group review with plans, batches and recovery;
+  - canonical identities with dry-run operations, video outputs and evaluation;
+  - browser-verified on real local backends.
+- **Phase 9B (next; not started).** A side-by-side RAW / PROPOSED / CANONICAL comparison player, advanced identity
+  timelines, exports and bundle code-splitting.
+- **Phase 9A original brief (for reference).** Build the frontend on `SPORTSALGO_FRONTEND_API_REFERENCE.md`, the
   implementation contract:
   - **screens:** overview, workflow progress, proposal review queue and group timeline, plan / commit / resume,
     canonical player timeline, evidence and video players (RAW / PROPOSED / CANONICAL);

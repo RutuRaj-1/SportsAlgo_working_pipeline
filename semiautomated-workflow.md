@@ -26,6 +26,7 @@ While **SportsAlgo's long-term product vision** spans player identification, mat
 | Context snapshots & quality-gated tracklet evidence | `IMPLEMENTED`, `SYNTHETICALLY VERIFIED` | Prompt 03 (`Stage 1` periodic `20s` thumbnails; up to `5` genuine crops per tracklet joined via `(frame_id, src_det_idx)` + `40`-tracklet contact sheets). |
 | Hierarchical player identity memory (`30s` rolling + persistent) | `IMPLEMENTED`, `SYNTHETICALLY VERIFIED` | Prompt 04 (`RollingAppearanceMemory` default `30s` media-time FIFO cache + `PlayerIdentityMemory` confirmed/static galleries, quarantine, cannot-link, rebuildable projection). |
 | Shadow-mode long-gap candidate reconciliation (`CAUSAL`/`RETROSPECTIVE`) | `IMPLEMENTED`, `SYNTHETICALLY VERIFIED` | Prompt 05 (`ShadowReconciliationService`: Path 1 recent rolling tracklets + Path 2 confirmed/static prototypes, `SHADOW_MODE=True`, `auto_confirm_enabled=False`). |
+| Phase 9A frontend workflow (automated workflow, overview, group review, canonical identities, video outputs) | `IMPLEMENTED`, `BROWSER-TESTED` *(real local backends, isolated copies + controlled fixtures)* | See §22 and `SPORTSALGO_FRONTEND_OPERATOR_GUIDE.md`. |
 | Semi-automated Operator Review, Blind Ground Truth & Re-ID Evaluation UI | `IMPLEMENTED`, `TESTED` *(unit + mock API)* | Prompts 06–07 in `HumanReviewPage.tsx` (`Reappearance Reconciliation`, `Ground Truth (Blind)`, `Re-ID Evaluation`, `Tracklet Queue`). |
 | Real-match Re-ID accuracy (`match_5a8abb57/job_6fb903d0`) | `NOT MEASURED` | Prompt 03 crops (`evidence_available=False`), Prompt 04 memory, Prompt 05 reconciliation (`rec_initialized=False`), and Prompt 07 evaluation (`eval_runs=0`) have **not yet been run** on `job_6fb903d0`. |
 | Threshold calibration & automatic canonical confirmation | `NOT CALIBRATED` / `DISABLED` | `MatchCalibrator = NOT_CALIBRATED`, `SHADOW_MODE = True`, `auto_confirm_enabled = False`. |
@@ -710,3 +711,33 @@ Read-only inspection executed during Prompt 07 verification against local storag
 - [`PIPELINE_STATE.md`](PIPELINE_STATE.md) & [`docs/TRACKING_RESULTS_EVOLUTION_REPORT.md`](docs/TRACKING_RESULTS_EVOLUTION_REPORT.md) — Offline tracker stage internals and historical benchmark context.
 - [`docs/FOUNDER_DEMO_GUIDE.md`](docs/FOUNDER_DEMO_GUIDE.md) & [`README.md`](README.md) — Local startup commands, operational guardrails, and demo steps.
 - Research-phase architecture specs (`docs/reid_implementation/*`, `Video Testing (Jersey and Bibs)/Outputs/DeepEIoU_Jersey_Bibs_Run_20261111_193000/*`) — Legacy offline experiment context reconciled against current runtime code.
+
+---
+
+## 22. Phase 9A Frontend Operator Flow (2026-12-18)
+
+The analyst can now run the whole semi-automated process from the browser, with no JSON editing and no backend
+commands. Step-by-step instructions: `SPORTSALGO_FRONTEND_OPERATOR_GUIDE.md`. API contract:
+`SPORTSALGO_FRONTEND_API_REFERENCE.md`.
+
+| Sidebar step | Page | Backend capability used |
+|---|---|---|
+| 1 · Match setup | Match, roster, reference photos, input intelligence | Read-only roster GETs (D18), explicit `POST /roster/initialize`; cue-support table (jersey OCR, team and camera cues NOT_IMPLEMENTED) |
+| 2 · Video processing | Automated identity workflow panel | Phase 8B workflows: start / reuse / resume, real stage status (no timer progress), retry, cancel; refresh-safe polling |
+| 3 · Analysis workspace | Match identity overview | `GET /overview`: tracking, machine proposals (not authoritative), human-reviewed identities and NOT_MEASURED accuracy, kept separate |
+| 4 · Human review | Group review (default), pair review, legacy roster mapping, tracklet queue | Phase 8C plan and batches, dispositions, DIFFERENT_PERSON; verified crops; media-clock seeking of the registered source video |
+| 5 · Canonical identities | Identity list and timeline | Canonical timelines and metrics; bind roster, merge, split and revoke through dry-run validation, then the identical submission |
+| 6 · Video outputs | RAW / PROPOSED / CANONICAL | Video registry, freshness, explicit render requests and render-job status |
+| 7 · Evaluation | Blind ground truth and Re-ID evaluation | Unchanged Phase 7 services; accuracy NOT_MEASURED |
+
+**Safety properties the UI enforces** (unit-tested in `frontend/tests/phase9aLogic.test.ts` and checked in a real
+browser by `frontend/e2e/phase9a.e2e.mjs`):
+- An explicit reviewer name; there is no default and nothing invents one.
+- A backend plan for exactly the current selection before any commit.
+- Hard conflicts cannot be overridden.
+- A disconnected selection is never bridged automatically.
+- One idempotency key per confirmed plan, with exact retries after a refresh.
+- Partial batches are shown as resumable, not failed.
+- A stale plan is discarded and needs fresh confirmation.
+- Exclusion, rejection and deferral never become cannot-links.
+- Displayed P-numbers come only from the backend.

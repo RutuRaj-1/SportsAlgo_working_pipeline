@@ -1,6 +1,6 @@
 # SportsAlgo Frontend API Reference (Phase 9A contract)
 
-Status: Phase 8C, 2026-12-18. The backend implements every route below, and tests cover each one (see TEST_MATRIX).
+Status: Phase 8C, 2026-12-18; Phase 9A additions marked (9A). The Phase 9A frontend consumes this contract. The backend implements every route below, and tests cover each one (see TEST_MATRIX).
 TypeScript types and client functions are in `frontend/src/types/index.ts` and `frontend/src/services/api.ts`
 under the "Phase 8C" headings.
 
@@ -34,6 +34,7 @@ under the "Phase 8C" headings.
 | Idempotency | Every mutation that records a human decision needs an `idempotency_key` (8–128 chars). The same key with the same body replays (200). The same key with a different body is refused (409 `IDEMPOTENCY_KEY_REUSED`). Reuse the key when retrying after a timeout. |
 | Concurrency | Mutations take `expected_canonical_revision` (from `projection.revision` / `canonical_revision`). If it changed, the request is refused (409) and the client reloads. |
 | Read-only GETs | GETs never write, build projections or generate evidence or videos (tested by file-hash comparison). |
+| Dev proxy (9A) | `vite.config.ts` proxies `/api` to `SPORTSALGO_API_PROXY` (default `http://localhost:8000`). |
 
 ## 2. Match overview and processing
 
@@ -118,6 +119,8 @@ CURRENT, otherwise the latest CURRENT unassisted run. Example (Night Trial 4, de
   - Appearance-only runs mark other cues `NOT_USED_BY_PROFILE`.
 - **Assisted runs:** `human_linked_members` and `proposed_extensions` are listed separately.
 - **Review:** `review_state` (§4.4) and `acceptance.allowed`.
+- **Media clock (9A, additive):** `media_clock: {status, verified, note}` for the run's job. Seek times are
+  verified only when `verified` is true; otherwise label them nominal.
 
 ## 4. Group-level Human Review
 
@@ -330,6 +333,8 @@ batch shows `PARTIALLY_COMMITTED`, with operations marked `recovered_from_audit`
   - `GET /matches/{m}/roster` never writes. Default Team A / B appear in memory until initialised, with
     `initialized: false` and `read_only: true`.
   - `GET /teams` and `GET /players?team_id=&include_archived=` are read-only.
+- **Default teams (9A):** `PUT /teams/{id}` (and `PUT /players/{id}` with a `team_id`) first persists the in-memory
+  default teams, so editing a default team before initialisation works instead of returning 404.
 - **Writes:** `POST /matches/{m}/roster/initialize` (explicit, idempotent), `POST /teams`, `PUT /teams/{id}`,
   `POST /players`, `PUT /players/{id}`, `DELETE /players/{id}` (archive), `POST /players/{id}/references`.
 - **Binding an identity:** `assign_identity_to_roster` (§5) makes an identity VERIFIED; `revoke` of that event

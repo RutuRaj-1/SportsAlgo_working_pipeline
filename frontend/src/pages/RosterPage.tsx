@@ -16,8 +16,11 @@ import {
   fetchMatch,
   fetchReferenceImages,
   fetchRoster,
+  initializeRoster,
   updateTeam,
 } from '@/services/api'
+import { RECOGNITION_CUE_SUPPORT, rosterState } from '@/lib/overviewModel'
+import { Tone } from '@/components/common/ui'
 import { useMatchStore } from '@/store/useMatchStore'
 import { StatusBadge } from '@/components/ui/StatusBadge'
 import { cn } from '@/lib/utils'
@@ -214,6 +217,37 @@ export const RosterPage: React.FC = () => {
           </Link>
         </div>
       </div>
+
+      {/* Phase 9A: pre-knowledge status (what is configured vs what the algorithms actually consume) */}
+      {roster && (
+        <section className="bg-slate-900/60 border border-slate-800 rounded-xl p-4 space-y-3" aria-label="Pre-knowledge status">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs text-slate-300 flex flex-wrap items-center gap-2">
+              <span className="font-semibold text-white">Pre-knowledge</span>
+              {rosterState(roster) === 'CONFIGURED' && <Tone tone="emerald">roster configured · {roster.players.filter((p) => p.status === 'active').length} active players</Tone>}
+              {rosterState(roster) === 'EMPTY_ROSTER' && <Tone tone="slate">empty roster (valid: identities stay anonymous)</Tone>}
+              {rosterState(roster) === 'NOT_INITIALISED' && <Tone tone="amber">roster not initialised (default teams shown in memory)</Tone>}
+              <Tone tone={references.length ? 'emerald' : 'slate'}>{references.length} reference photos</Tone>
+            </div>
+            {roster.initialized === false && (
+              <button type="button" disabled={saving}
+                onClick={async () => { setSaving(true); try { await initializeRoster(matchId as string); setNotice('Roster initialised: default teams persisted.'); await loadAll() } catch (err: any) { setError(err?.message || 'Initialisation failed.') } finally { setSaving(false) } }}
+                className="px-3 py-1.5 rounded-md bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold disabled:opacity-50">
+                Initialise roster
+              </button>
+            )}
+          </div>
+          <p className="text-[11px] text-slate-400">An empty roster never blocks identity work: human reviewers create anonymous canonical identities (P1, P2 …); binding a roster player is optional.</p>
+          <ul className="grid grid-cols-1 md:grid-cols-2 gap-1.5 text-[11px]">
+            {RECOGNITION_CUE_SUPPORT.map((c) => (
+              <li key={c.cue} className="flex items-start gap-2 text-slate-400">
+                <Tone tone={c.status === 'USED' ? 'emerald' : c.status === 'EXPERIMENTAL' ? 'amber' : 'slate'}>{c.status.replace('_', ' ').toLowerCase()}</Tone>
+                <span><span className="text-slate-200">{c.cue}</span> — {c.note}</span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
 
       {error && (
         <div className="bg-rose-500/10 border border-rose-500/30 text-rose-300 text-sm px-4 py-3 rounded-lg">{error}</div>

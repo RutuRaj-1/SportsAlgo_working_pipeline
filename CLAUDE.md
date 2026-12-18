@@ -26,6 +26,8 @@ Permanent instructions for agents working in this repository. Keep this file sho
 - Python tests: `python -m pytest tests -q -p no:cacheprovider --ignore=tests/validation` (~2.5 min).
   The Phase 1 suites are `tests/test_canonical_identity_contracts.py` and `tests/test_canonical_state_handling.py`.
 - Frontend tests: `cd frontend && npm test`. Type-check: `cd frontend && npx tsc -b --noEmit`.
+- Browser tests (Phase 9A): `cd frontend && E2E_OUT=<dir> E2E_FIXTURES=<fixtures.json> node e2e/phase9a.e2e.mjs` against real
+  local backends on isolated copies (`vite preview` with `SPORTSALGO_API_PROXY`); see audit §31.5.
 - Tests use temporary storage roots. Never point a test or probe at `data/sportsalgo_local/`; copy a match to a
   scratch root and set `SPORTSALGO_DATA_ROOT` instead.
 
@@ -92,7 +94,8 @@ Permanent instructions for agents working in this repository. Keep this file sho
     atomic or revoked silently. A plan validates the whole resulting component and never invents bridging links.
     Dispositions (exclude, reject, defer) are non-authoritative and never become cannot-links; DIFFERENT_PERSON is an
     explicit `cannot_link_tracklets` event. Roster GETs use `read_roster()` (D18). The frontend contract is
-    `SPORTSALGO_FRONTEND_API_REFERENCE.md`.
+    `SPORTSALGO_FRONTEND_API_REFERENCE.md`. The frontend never invents a reviewer or annotator name, never commits
+    without a current backend plan and explicit confirmation, and retries a submission only with its identical request.
 
 ## Working rules
 

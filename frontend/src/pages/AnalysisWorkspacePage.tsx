@@ -1,6 +1,7 @@
 // frontend/src/pages/AnalysisWorkspacePage.tsx
 import React, { useEffect, useMemo, useState } from 'react'
-import { Link, useParams } from 'react-router-dom'
+import { Link, useParams, useSearchParams } from 'react-router-dom'
+import { MatchOverviewPanel } from '../components/overview/MatchOverviewPanel'
 import {
   Activity,
   AlertTriangle,
@@ -57,6 +58,7 @@ export const AnalysisWorkspacePage: React.FC = () => {
   const [activeJobId, setActiveJobId] = useState<string | null>(null)
   const [selectedTrack, setSelectedTrack] = useState<Tracklet | null>(null)
   const [searchQuery, setSearchQuery] = useState('')
+  const [urlParams] = useSearchParams()
   const [lifecycleFilter, setLifecycleFilter] = useState<string>('all')
   const [reviewFilter, setReviewFilter] = useState<string>('all')
 
@@ -296,6 +298,9 @@ export const AnalysisWorkspacePage: React.FC = () => {
           </Link>
         </div>
       </div>
+
+      {/* Phase 9A: match identity overview (machine vs human-reviewed coverage vs accuracy, from GET /overview) */}
+      <MatchOverviewPanel matchId={matchId} jobId={urlParams.get('job')} proposalRunId={urlParams.get('run')} />
 
       {error && (
         <div className="bg-rose-500/10 border border-rose-500/30 text-rose-300 text-sm px-4 py-3 rounded-lg flex items-center justify-between gap-3">

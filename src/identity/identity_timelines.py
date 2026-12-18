@@ -523,6 +523,7 @@ def _proposal_timeline(store: LocalStorageService, match_id: str, proposal_run_i
                                     for r in group.get("competing_relationships", [])],
         "human_established_relationships": group.get("human_established_relationships", []),
         "review_state": state,
+        "media_clock": _clock_block(tctx.observations(content["job_id"])),
         "acceptance": {"allowed": not stale,
                        "reason": None if not stale else "STALE_PROPOSAL: regenerate proposals before accepting.",
                        "plan_route": f"POST /api/matches/{match_id}/identity/review/plan"},

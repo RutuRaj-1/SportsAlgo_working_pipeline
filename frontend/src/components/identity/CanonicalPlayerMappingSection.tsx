@@ -1,4 +1,5 @@
 // frontend/src/components/identity/CanonicalPlayerMappingSection.tsx
+import { requireReviewerName } from '../../lib/reviewerName'
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import {
@@ -419,7 +420,7 @@ export const CanonicalPlayerMappingSection: React.FC<CanonicalPlayerMappingSecti
         action: assignDialog.action,
         assigned_player_id: assignDialog.targetPlayerId,
         notes: assignNotes.trim() || assignDialog.reason,
-        reviewer: reviewerName.trim() || 'Analyst',
+        reviewer: requireReviewerName(reviewerName),
         acknowledge_overlap: ackOverlap,
       })
       const targetName =
@@ -452,7 +453,7 @@ export const CanonicalPlayerMappingSection: React.FC<CanonicalPlayerMappingSecti
         track_id: track.track_id,
         job_id: jobId,
         action,
-        reviewer: reviewerName.trim() || 'Analyst',
+        reviewer: requireReviewerName(reviewerName),
         notes: action === 'mark_unknown' ? 'Marked unknown from Canonical Mapping queue' : 'Deferred for further inspection',
       })
       setNotice(res.message || `Recorded ${action} for ${track.tracklet_id || `Track #${track.track_id}`}.`)
@@ -1285,7 +1286,7 @@ export const CanonicalPlayerMappingSection: React.FC<CanonicalPlayerMappingSecti
                                           action: 'reject',
                                           candidate_id: rc.candidate_id,
                                           assigned_player_id: resolvedPid || undefined,
-                                          reviewer: reviewerName.trim() || 'Analyst',
+                                          reviewer: requireReviewerName(reviewerName),
                                           notes: `Rejected proposal ${rc.candidate_id}`,
                                         })
                                         setNotice(`Rejected candidate ${rc.candidate_id} (cannot-link recorded).`)

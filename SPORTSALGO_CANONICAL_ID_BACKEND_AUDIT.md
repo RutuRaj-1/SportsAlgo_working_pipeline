@@ -3326,3 +3326,138 @@ writer, generation or REVIEW_MEMORY lock is held. Dispositions use their own `id
 - **Frozen predictions:** the 27 frozen Phase 7B predictions match `SHA256SUMS`.
 - **Demo copies:** both demo copies changed 0 files during the API runs.
 - **Not committed:** no video, crop, screenshot, review decision or generated artifact.
+
+## 31. Phase 9A (2026-12-18): frontend workflow and interactive Human Review
+
+**Scope.** Phase 9A connects the frontend to the Phase 8B and 8C backend.
+- **No changes to:** models, thresholds, Stage 1–9 behaviour or identity semantics.
+- **Real-footage decisions:** none committed.
+- **Accuracy:** real-match Re-ID accuracy remains NOT_MEASURED.
+- **Operator guide:** `SPORTSALGO_FRONTEND_OPERATOR_GUIDE.md`.
+- **Workflow document:** `semiautomated-workflow.md` §22.
+
+### 31.1 Starting state
+Branch `semiautomated-workflow`, local = remote = `adb1c16`. Baseline: Python 645 passed / 2 skipped; frontend 30.
+
+### 31.2 Architecture
+
+**Navigation.** The sidebar follows the analyst workflow (1 setup → 7 evaluation).
+- New routes: `/matches/:id/identities`, `/videos` and `/evaluation`.
+- Deep links keep `job`, `run`, `group`, `identity` and `tab` in the URL, so a refresh keeps the selection.
+
+**Logic modules** (`frontend/src/lib/`, pure TypeScript, unit-tested):
+
+| Module | Responsibility |
+|---|---|
+| `identityLabels` | One visual and text language per identifier level. |
+| `workflowState` | Stage display from backend fields only; profiles (APPEARANCE_ONLY + CONSERVATIVE default); refresh recovery. |
+| `poller` | One request in flight, abort on stop, backoff, bounded, request guard against stale responses. |
+| `reviewSession` | Selection, confirmation gate, plan description, one idempotency key per confirmed plan, pending submissions persisted in `localStorage`, batch-outcome interpretation, action semantics. |
+| `overviewModel` | Metric groups with denominators; setup and list states; cue-support table. |
+| `videoModes` | Output status; media-clock seek targets. |
+| `identityOps` | Phase 6 event payloads with a stable key and revision. |
+| `reviewerName` | Explicit name; `requireReviewerName`. |
+
+**Components:**
+- `WorkflowPanel` (processing page), `MatchOverviewPanel` (analysis page);
+- `GroupReviewWorkspace` + `ReviewQueueList` (Human Review default tab);
+- `MatchVideoPlayer` / `EvidenceStrip` / `CropViewer`;
+- shared `common/ui` (ID chips, dialog with Escape and focus handling, states, reviewer field);
+- pages `IdentitiesPage`, `VideoOutputsPage`, `EvaluationPage`;
+- a pre-knowledge panel on `RosterPage`.
+
+**Not added:** no UI framework or component library. The only new dev dependency is `playwright-core` (browser tests,
+no bundled browser).
+
+### 31.3 Backend changes (additive)
+- **Proposal timeline:** gains a `media_clock` block. Seeking must know whether times come from a verified clock; the
+  first draft assumed verification and was corrected before testing.
+- **Roster writes:** `RosterManager.update_team` and `update_player(team_id=…)` persist the in-memory default teams
+  first. This is a D18 follow-up: editing a default team before initialisation used to return 404. Regression test
+  added.
+
+### 31.4 Defects found and fixed
+| # | Defect | Fix |
+|---|---|---|
+| F1 | Legacy review components and the API client invented reviewer / annotator names (`'Analyst'`, `'Annotator_1'`) when the field was empty, recording decisions under a fabricated name. | Names are explicit and required (`requireReviewerName`); there is no default; the display shows `—`. |
+| F2 | After a successful commit the result message disappeared: the page-level reload unmounted the workspace, and the timeline refresh reset the outcome. Found by the browser test. | The workspace refreshes itself; the outcome resets only when the group changes. |
+| F3 | Default-team edit before roster initialisation returned 404 (D18 follow-up). | Authorised writes initialise defaults first. |
+| F4 | The processing page overflowed by 3 px at 1024 px (a pre-existing parameter-key chip). | The chip now wraps. |
+| F5 | Seek buttons below the fold moved a video that was out of view. | The player scrolls into view on seek. |
+| F6 | Two reviewer fields on the Group review tab. | The header field is hidden on that tab. |
+
+### 31.5 Real-browser verification (`frontend/e2e/phase9a.e2e.mjs`)
+
+**Setup.** playwright-core 1.66.1 with the system Chrome, headless.
+- Five real backends on isolated copies or controlled fixtures, behind `vite preview` with `SPORTSALGO_API_PROXY`.
+- Final run: **16/16 scenarios passed, 0 console errors.**
+- Evidence: `%USERPROFILE%\SportsAlgo_demos\phase9a_frontend\e2e_run3\` (`e2e_results.json`, 30 screenshots).
+- Earlier runs: run 1 had 10/16 (selector errors and F2), run 2 had 14/16 (F2 remainder); both kept.
+
+| § 24 | Scenario | Result |
+|---|---|---|
+| A | Start or follow a workflow, refresh, resume | Pass. The run created a workflow on the Night Trial 4 copy; the next run got `REUSED_COMPLETED` ("nothing was re-run"); REUSED stages shown. |
+| B | Inspect a completed match | Pass: 204 / 120 / 21 / 183 / NOT_MEASURED |
+| C, D | Proposal group, evidence, seeking | Pass: G002 with 9/9 crops loaded lazily; seek to 11.600 s (first genuine trk_0178) and 55.033 s (after the 27.7 s gap) |
+| E | Valid review plan | Pass: READY; endpoint exclusion → 1 link decision; confirm disabled without reviewer |
+| F | Disconnected selection | Pass: excluding trk_0178 → DISCONNECTED_SELECTION `[[trk_0004], [trk_0438]]`, no bridge |
+| G | Conflicting plan | Pass: fixture G002 BLOCKED (CANNOT_LINK_VIOLATION), confirm disabled |
+| H | Valid review on the controlled fixture | Pass: confirmation dialog → COMMITTED |
+| I | Partial batch recovery | Pass: real interrupted batch (crash injected after the first append in the fixture builder) → retry of the exact persisted request → COMMITTED, 2 events, op 0 `recovered_from_audit` |
+| J, K | Canonical identity, refresh | Pass: P1 = trk_0104 / 0218 / 0250, "Not roster-verified", 11 synthetic rows excluded; same P1 after reload |
+| L | Video outputs | Pass: 7A copy plays CANONICAL; Night Trial 4 shows RAW / CANONICAL not rendered and PROPOSED current |
+| M | Unavailable artifacts | Pass: fixture video error shown; no outputs listed |
+| T30 | Layout and keyboard | Pass: 1440 / 1024 / 768 / 390 px across 4 pages, 0 px horizontal overflow; keyboard queue, checkbox and dialog, Escape |
+
+**Not verified in the browser:**
+- A STALE video label: it would need new decisions on real footage. The label is unit-tested.
+- Retry after an injected workflow failure (unit-tested).
+
+### 31.6 Real-data demonstration (§25)
+- **Night Trial 4 copy:** everything in steps 1–7 (§31.5 B–F).
+  - No decision or disposition was written (no `reviews` records, no `identity_review` directory).
+- **Phase 7A copy** (browser and API):
+  - P1 `cid_d34b55276d17a4d1bbc1d9d1` = trk_0178 / 0438 / 0765, gaps 27.7 s and 18.7 s, DECODER_PTS_VERIFIED.
+  - P2–P4 are unchanged.
+  - Audit `902d16e7…`, 8 records; 3 cannot-links; RI1 OPEN.
+
+### 31.7 Performance (measured in the browser runs)
+
+| Operation | Time |
+|---|---|
+| Overview, Night Trial 4 (first load per server) | 2.9–4.9 s |
+| Overview, Reference Night 513 (cold) | 8.8–17.0 s |
+| Review queue ready (9 groups) | 0.9–1.7 s |
+| Review queue ready (513-tracklet run) | 1.7–1.8 s |
+| 800-tracklet / 400-group fixture, first page | 5.6–6.5 s, then paging |
+| Plan / commit / retry (fixture) | each under 1 s in the browser |
+| Seek within the 114 MB source video | effectively immediate (byte ranges) |
+| JS bundle | 1,046 KB (917 KB before); no code splitting yet |
+
+No improvement claims are made; no comparative optimisation was performed.
+
+### 31.8 Limitations (Phase 9A)
+- **Security (unchanged):** no authentication, self-asserted reviewer names, CORS `*`, `/media` not scoped per
+  match, single worker. The UI says so; it adds no fake login.
+- **Pending submissions** are per browser (`localStorage`). Another browser sees the batch journal (queue state) but
+  not the exact request.
+- **Large queues:** paged, but the first page waits for the run list (freshness per run) and the full review queue.
+- **Pair review, legacy roster mapping and ground truth** are kept as they were; only the name fallbacks changed.
+- **Phase 9B:** comparison player, advanced timelines and exports are not started.
+
+### 31.9 Tests and data protection
+- **Python:** `python -m pytest tests -q -p no:cacheprovider --ignore=tests/validation` → **646 passed, 2 skipped**,
+  0 failed (624 s; 645 + 1 new). The 2 skips are unchanged (`Video_Testing_Day.mp4` still missing).
+- **`git diff --check`:** clean.
+- **Frontend:** `npm test` 59 passed (30 + 29); `tsc -b --noEmit` clean; `npm run build` OK; `oxlint` 0 errors (warnings
+  only, same patterns as existing pages).
+- **Browser:** 16/16.
+- **Data.** SHA-256 inventories written before testing are identical afterwards:
+  - the Phase 8B store (2,482 files) and its 7A compat store (1,172);
+  - the original Phase 7A store (1,156);
+  - the Phase 7C workspace (12,857, including both frozen GT revisions);
+  - `data/sportsalgo_local` (17,378);
+  - the three Swin6 checkpoint directories (1,465 files each), `yolo26m.pt`, and `yolov8m/n.pt`.
+- **Frozen predictions:** the 27 frozen Phase 7B predictions match `SHA256SUMS`.
+- **Tests used copies only:** all browser tests used copies or fixtures under `%USERPROFILE%\SportsAlgo_demos\phase9a_frontend`.
+- **Not committed:** no video, crop, screenshot, review decision or match state.

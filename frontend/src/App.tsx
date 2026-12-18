@@ -14,6 +14,9 @@ import { AnalysisWorkspacePage } from '@/pages/AnalysisWorkspacePage'
 import { HumanReviewPage } from '@/pages/HumanReviewPage'
 import { RosterPage } from '@/pages/RosterPage'
 import { PipelinesRegistryPage } from '@/pages/PipelinesRegistryPage'
+import { IdentitiesPage } from '@/pages/IdentitiesPage'
+import { VideoOutputsPage } from '@/pages/VideoOutputsPage'
+import { EvaluationPage } from '@/pages/EvaluationPage'
 
 import { useMatchStore } from '@/store/useMatchStore'
 
@@ -52,6 +55,9 @@ export function App() {
             <Route path="matches/:matchId/analysis" element={<AnalysisWorkspacePage />} />
             <Route path="matches/:matchId/roster" element={<RosterPage />} />
             <Route path="matches/:matchId/review" element={<HumanReviewPage />} />
+            <Route path="matches/:matchId/identities" element={<IdentitiesPage />} />
+            <Route path="matches/:matchId/videos" element={<VideoOutputsPage />} />
+            <Route path="matches/:matchId/evaluation" element={<EvaluationPage />} />
 
             {/* Direct shortcuts */}
             <Route path="reference-library" element={<DefaultMatchRedirect target="reference-library" />} />
@@ -60,6 +66,9 @@ export function App() {
             <Route path="analysis" element={<DefaultMatchRedirect target="analysis" />} />
             <Route path="roster" element={<DefaultMatchRedirect target="roster" />} />
             <Route path="review" element={<DefaultMatchRedirect target="review" />} />
+            <Route path="identities" element={<DefaultMatchRedirect target="identities" />} />
+            <Route path="videos" element={<DefaultMatchRedirect target="videos" />} />
+            <Route path="evaluation" element={<DefaultMatchRedirect target="evaluation" />} />
 
             <Route path="pipelines" element={<PipelinesRegistryPage />} />
             <Route path="*" element={<Navigate to="/" replace />} />

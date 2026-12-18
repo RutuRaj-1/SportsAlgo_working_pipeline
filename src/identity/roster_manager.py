@@ -310,6 +310,9 @@ class RosterManager:
         kit_info: Optional[str] = None,
         reference_asset_ids: Optional[List[str]] = None,
     ) -> TeamRecord:
+        # Authorised write (Phase 9A, D18 follow-up): read-only GETs return the default Team A / Team B in memory
+        # until something persists them, so a write that edits one of them initialises the roster first.
+        self.ensure_default_teams(match_id)
         rec = self.get_team(match_id, team_id)
         if team_name is not None:
             if not team_name.strip():
@@ -418,6 +421,7 @@ class RosterManager:
     ) -> Dict[str, Any]:
         rec = self.get_player(match_id, player_id)
         if team_id is not None:
+            self.ensure_default_teams(match_id)   # authorised write: persist in-memory default teams (D18)
             self.get_team(match_id, team_id)
             rec.team_id = team_id
         if player_name is not None:

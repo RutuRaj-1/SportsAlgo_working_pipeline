@@ -2364,13 +2364,15 @@ export interface ProposalGroupTimeline {
   extended_multicue: boolean
   review_flags: string[]
   reliability_dependencies: string[]
-  members: Array<TrackletAppearance & { role: string; current_canonical_identity_id: string | null; current_canonical_state: string; quality: Record<string, unknown> | null; quality_source: string }>
+  members: Array<TrackletAppearance & { role: string; current_canonical_identity_id: string | null; current_canonical_state: string; quality: Record<string, unknown> | null; quality_source: string; review_issues?: Array<Record<string, unknown>> }>
   gaps: AppearanceGap[]
   human_linked_members: string[]
   proposed_extensions: string[]
   supporting_relationships: Array<Record<string, unknown> & { relationship_id: string; score_semantics: string }>
   competing_relationships: Array<Record<string, unknown> & { relationship_id: string }>
   review_state: GroupReviewState
+  /** Phase 9A: the job media clock (seek times are only trustworthy when verified). */
+  media_clock?: { status: string; verified: boolean; note: string | null }
   acceptance: { allowed: boolean; reason: string | null; plan_route: string }
 }
 

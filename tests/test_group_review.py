@@ -464,6 +464,7 @@ def test_canonical_and_proposal_timelines_and_genuine_metrics(ws):
     assert proposal["supporting_relationships"][0]["score_semantics"].startswith("UNCALIBRATED")
     assert proposal["review_state"]["review_state"] == "UNREVIEWED" and proposal["acceptance"]["allowed"] is True
     assert proposal["members"][0]["representative_evidence"]["evidence_status"] == "READY"
+    assert proposal["media_clock"]["status"] and isinstance(proposal["media_clock"]["verified"], bool)   # Phase 9A
     assert ws.commit("G001").status_code == 201
     cid = ws.identities()[0]["canonical_identity_id"]
     tl = ws.c.get(f"/api/matches/{ws.m}/canonical-identities/{cid}/timeline").json()
@@ -672,3 +673,16 @@ def test_validate_endpoint_is_a_dry_run_and_legacy_routes_still_work(ws):
     assert created["commit_status"] == "COMMITTED"
     assert ws.c.get(f"/api/matches/{ws.m}/canonical-identities").json()["summary"]["identities"] == 1
     assert ws.c.post(f"/api/matches/{ws.m}/identity/review/batches", json={"job_id": ws.j}).status_code == 422
+
+
+def test_d18_default_team_edit_works_before_explicit_initialisation(ws):
+    """Phase 9A: the roster page edits the in-memory default teams returned by the read-only GET; the authorised
+    write must persist them first instead of failing with 404."""
+    roster = ws.c.get(f"/api/matches/{ws.m}/roster").json()
+    assert roster["initialized"] is False
+    team = roster["teams"][0]
+    res = ws.c.put(f"/api/matches/{ws.m}/teams/{team['team_id']}", json={"kit_info": "red shirts"})
+    assert res.status_code == 200, res.text
+    after = ws.c.get(f"/api/matches/{ws.m}/roster").json()
+    assert after["initialized"] is True
+    assert next(t for t in after["teams"] if t["team_id"] == team["team_id"])["kit_info"] == "red shirts"

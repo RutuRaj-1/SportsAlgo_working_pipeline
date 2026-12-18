@@ -1,6 +1,8 @@
 // frontend/src/pages/HumanReviewPage.tsx
+import { browserStorage, loadReviewerName, requireReviewerName, saveReviewerName } from '../lib/reviewerName'
 import React, { useEffect, useMemo, useState } from 'react'
-import { Link, useParams } from 'react-router-dom'
+import { Link, useParams, useSearchParams } from 'react-router-dom'
+import { GroupReviewWorkspace } from '../components/review/GroupReviewWorkspace'
 import {
   AlertTriangle,
   Check,
@@ -59,9 +61,13 @@ export const HumanReviewPage: React.FC = () => {
   const [match, setMatch] = useState<Match | null>(null)
   const [roster, setRoster] = useState<RosterManifest | null>(null)
   const [completedJobs, setCompletedJobs] = useState<ProcessingJob[]>([])
-  const [workspaceTab, setWorkspaceTab] = useState<
-    'canonical' | 'reconciliation' | 'ground_truth' | 'evaluation' | 'tracklets'
-  >('canonical')
+  const [searchParams, setSearchParams] = useSearchParams()
+  type ReviewTab = 'group' | 'canonical' | 'reconciliation' | 'ground_truth' | 'evaluation' | 'tracklets'
+  const tabParam = searchParams.get('tab') as ReviewTab | null
+  const workspaceTab: ReviewTab = tabParam && ['group', 'canonical', 'reconciliation', 'ground_truth', 'evaluation', 'tracklets'].includes(tabParam)
+    ? tabParam : 'group'
+  const setWorkspaceTab = (tab: ReviewTab) =>
+    setSearchParams((prev) => { const next = new URLSearchParams(prev); next.set('tab', tab); return next }, { replace: true })
   const [tracklets, setTracklets] = useState<Tracklet[]>([])
   const [totalTracklets, setTotalTracklets] = useState(0)
   const [offset, setOffset] = useState(0)
@@ -81,7 +87,7 @@ export const HumanReviewPage: React.FC = () => {
   const [trackletsError, setTrackletsError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
 
-  const [reviewerName, setReviewerName] = useState('Analyst')
+  const [reviewerName, setReviewerName] = useState(() => loadReviewerName(browserStorage()))
   const [reviewNotes, setReviewNotes] = useState('')
   const [ackOverlap, setAckOverlap] = useState(false)
 
@@ -233,7 +239,7 @@ export const HumanReviewPage: React.FC = () => {
         candidate_id: opts?.candidate?.candidate_id,
         assigned_player_id: opts?.rosterPlayerId || opts?.candidate?.player_id,
         notes: reviewNotes.trim() || undefined,
-        reviewer: reviewerName.trim() || 'Analyst',
+        reviewer: requireReviewerName(reviewerName),
         acknowledge_overlap: ackOverlap,
       }
 
@@ -322,15 +328,17 @@ export const HumanReviewPage: React.FC = () => {
             {generating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
             {initialized ? 'Refresh Crops & Candidates' : 'Extract Crops & Candidates'}
           </button>
-          <label className="text-xs text-slate-400 flex items-center gap-2 ml-1">
+          {workspaceTab !== 'group' && <label className="text-xs text-slate-400 flex items-center gap-2 ml-1">
             Reviewer:
             <input
               type="text"
               value={reviewerName}
-              onChange={(e) => setReviewerName(e.target.value)}
-              className="px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-white w-28"
+              onChange={(e) => { setReviewerName(e.target.value); saveReviewerName(browserStorage(), e.target.value) }}
+              placeholder="Your name (required)"
+              aria-label="Reviewer name (required for decisions)"
+              className="px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-white w-40"
             />
-          </label>
+          </label>}
         </div>
       </div>
 
@@ -359,6 +367,19 @@ export const HumanReviewPage: React.FC = () => {
         <button
           type="button"
           role="tab"
+          aria-selected={workspaceTab === 'group'}
+          onClick={() => setWorkspaceTab('group')}
+          className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors ${
+            workspaceTab === 'group'
+              ? 'bg-emerald-500 text-slate-950'
+              : 'bg-slate-900 border border-slate-800 text-slate-300 hover:text-white'
+          }`}
+        >
+          Group review (machine proposals)
+        </button>
+        <button
+          type="button"
+          role="tab"
           aria-selected={workspaceTab === 'canonical'}
           onClick={() => setWorkspaceTab('canonical')}
           className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors ${
@@ -367,7 +388,7 @@ export const HumanReviewPage: React.FC = () => {
               : 'bg-slate-900 border border-slate-800 text-slate-300 hover:text-white'
           }`}
         >
-          Canonical Player Mapping
+          Roster mapping (legacy)
         </button>
         <button
           type="button"
@@ -380,33 +401,7 @@ export const HumanReviewPage: React.FC = () => {
               : 'bg-slate-900 border border-slate-800 text-slate-300 hover:text-white'
           }`}
         >
-          Reappearance Reconciliation Workspace
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={workspaceTab === 'ground_truth'}
-          onClick={() => setWorkspaceTab('ground_truth')}
-          className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors ${
-            workspaceTab === 'ground_truth'
-              ? 'bg-emerald-500 text-slate-950'
-              : 'bg-slate-900 border border-slate-800 text-slate-300 hover:text-white'
-          }`}
-        >
-          Ground Truth (Blind)
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={workspaceTab === 'evaluation'}
-          onClick={() => setWorkspaceTab('evaluation')}
-          className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors ${
-            workspaceTab === 'evaluation'
-              ? 'bg-emerald-500 text-slate-950'
-              : 'bg-slate-900 border border-slate-800 text-slate-300 hover:text-white'
-          }`}
-        >
-          Re-ID Evaluation
+          Pair review (candidates)
         </button>
         <button
           type="button"
@@ -421,9 +416,23 @@ export const HumanReviewPage: React.FC = () => {
         >
           Tracklet Queue ({totalTracklets})
         </button>
+        <Link to={`/matches/${matchId}/identities`} className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-slate-900 border border-slate-800 text-slate-300 hover:text-white">
+          Canonical identities →
+        </Link>
+        <Link to={`/matches/${matchId}/evaluation`} className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-slate-900 border border-slate-800 text-slate-300 hover:text-white">
+          Ground truth & evaluation →
+        </Link>
       </div>
 
-      {workspaceTab === 'canonical' ? (
+      {workspaceTab === 'group' ? (
+        <GroupReviewWorkspace
+          matchId={matchId}
+          jobId={searchParams.get('job') || jobId || completedJobs[0]?.job_id || null}
+          reviewer={reviewerName}
+          onReviewerChange={(v) => { setReviewerName(v); saveReviewerName(browserStorage(), v) }}
+          onOpenPairReview={() => setWorkspaceTab('reconciliation')}
+        />
+      ) : workspaceTab === 'canonical' ? (
         <CanonicalPlayerMappingSection
           matchId={matchId}
           matchName={match?.name || 'Match'}
@@ -967,7 +976,7 @@ export const HumanReviewPage: React.FC = () => {
                     <td className="py-2 px-3 text-slate-400">
                       {rec.previous_player_name ? `${rec.previous_player_name} (${rec.previous_decision_id || ''})` : '—'}
                     </td>
-                    <td className="py-2 px-3 text-slate-400">{rec.reviewer || 'Analyst'}</td>
+                    <td className="py-2 px-3 text-slate-400">{rec.reviewer || '—'}</td>
                     <td className="py-2 px-3 text-slate-400">{rec.notes || '—'}</td>
                     <td className="py-2 px-3 text-slate-500 tabular-nums">
                       {formatIsoTimestamp(rec.timestamp || rec.created_at)}

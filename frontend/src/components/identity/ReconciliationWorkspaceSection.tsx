@@ -1,4 +1,5 @@
 // frontend/src/components/identity/ReconciliationWorkspaceSection.tsx
+import { requireReviewerName } from '../../lib/reviewerName'
 import React, { useCallback, useEffect, useState } from 'react'
 import type {
   ContactSheetPageRecord,
@@ -295,7 +296,7 @@ export const ReconciliationWorkspaceSection: React.FC<ReconciliationWorkspaceSec
         candidate_id: params.candidateId,
         assigned_player_id: params.playerId,
         notes: params.notes,
-        reviewer: reviewerName.trim() || 'Analyst',
+        reviewer: requireReviewerName(reviewerName),
         acknowledge_overlap: params.acknowledgeOverlap,
       })
       setReviewSuccess(

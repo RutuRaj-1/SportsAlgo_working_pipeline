@@ -1,6 +1,6 @@
 # SportsAlgo Canonical Player Identity Backend: Status
 
-Last updated: 2026-12-18 (Phase 8C COMPLETED: group-level Human Review, player timelines, match dashboard and product APIs; D18 fixed; no auto-confirmation; accuracy NOT_MEASURED). Branch `semiautomated-workflow`; Phase 0 baseline `07cb9ed`.
+Last updated: 2026-12-18 (Phase 9A COMPLETED: frontend workflow, group-level Human Review, canonical identities and video outputs in the browser; no auto-confirmation; accuracy NOT_MEASURED). Branch `semiautomated-workflow`; Phase 0 baseline `07cb9ed`.
 Update this file whenever a plan task lands: task ID, commit, tests run, and result.
 
 ## Current phase
@@ -12,6 +12,28 @@ complete** (`57e81cb`); **Phase 3C complete** (`c5f5d5f`); **Phase 3D complete**
 **Phase 5 (canonical identity store) complete.** **Phase 6 (identity event APIs, event-first transactions, D4/D5/D8)
 complete.** **Phase 7A (first real persistent-ID video demonstration): COMPLETED** (preparation `9041adc`; completion audit
 §24.8–24.15).
+
+**Phase 9A (frontend workflow and interactive Human Review): COMPLETED** (audit §31; operator guide
+`SPORTSALGO_FRONTEND_OPERATOR_GUIDE.md`).
+- **Navigation:** the sidebar follows the analyst workflow. New pages: Canonical identities, Video outputs and
+  Evaluation. Deep links keep match, job, run, group and identity in the URL.
+- **Workflow panel:** start, reuse or resume, real stage status, retry and cancel; refresh-safe polling with no fake
+  progress.
+- **Overview:** machine and human coverage kept separate; NOT_MEASURED accuracy.
+- **Group review workspace:**
+  - queue with server paging;
+  - verified crops and media-clock seeking;
+  - backend plan, explicit confirmation, stable idempotency and resumable partial batches;
+  - non-authoritative dispositions vs explicit DIFFERENT_PERSON.
+- **Identity operations:** previewed by dry run.
+- **Defects fixed:**
+  - invented reviewer and annotator names (`'Analyst'`, `'Annotator_1'`) are removed;
+  - a committed result is no longer cleared from the screen;
+  - default-team edit before roster initialisation no longer returns 404 (D18 follow-up).
+- **Verification:**
+  - Browser: 16/16 scenarios on real local backends (isolated copies + controlled fixtures), 0 console errors.
+  - Night Trial 4 copy: unchanged identity state.
+  - Phase 7A copy: P1–P4, 8 events, 3 cannot-links and RI1 unchanged.
 
 **Phase 8C (backend product APIs, group-level Human Review, player identity services): COMPLETED** (audit §30;
 frontend contract `SPORTSALGO_FRONTEND_API_REFERENCE.md`).
@@ -289,6 +311,7 @@ D2, D3, D6, D10 and the newly found D13. No canonical store, no new write paths 
 - `REAL_MATCH_REID_ACCURACY = NOT_MEASURED`.
 - Visibility masks: 1,450 of 1,450 evidence samples are `ALL_ZERO_UNAVAILABLE` (unmasked fallback, flagged).
 - Tests at Phase 0 baseline: Python 315 passed; frontend 15 passed; `tsc -b` exit 0.
+- Tests after Phase 9A: Python **646 passed, 2 skipped**, 0 failed (624 s; 645 + 1 new). Frontend `npm test` 59 passed (30 + 29); `tsc -b --noEmit` clean; `npm run build` OK; `oxlint` 0 errors. Browser: 16/16 scenarios, 0 console errors. The 2 Python skips are unchanged (`Video_Testing_Day.mp4` still missing). `git diff --check` clean.
 - Tests after Phase 8C: Python **645 passed, 2 skipped**, 0 failed (628 + 17 new in `tests/test_group_review.py`; 793 s). The 2 skips are the same live GPU tests (`Video_Testing_Day.mp4` still missing). Frontend: `npm test` 30 passed (26 + 4 new), `tsc -b --noEmit` clean, `npm run build` OK. `git diff --check` clean.
 - Tests after Phase 8B: Python **628 passed, 2 skipped**, 0 failed (613 + 15 new in `tests/test_workflows.py`; 812 s; run with `-rs`). The 2 skips are the live GPU end-to-end tests (`test_identity_workflow.py:461`, `test_pipeline_integration.py:479`). `yolo26m.pt` is restored, but `Video Testing (Yolo Versions)/Video_Testing_Day.mp4` is still missing. Frontend unchanged (not re-run). `git diff --check` clean.
 - Tests after Phase 8A: Python **613 passed, 2 skipped**, 0 failed (575 s; confirmed in a second full run with `-rs`, 546 s). The 2 skips are the live GPU end-to-end tests (`TestLiveGpuIdentityE2E`, `TestLiveGpuPipelineE2E`), whose inputs `Video Testing (Yolo Versions)/Video_Testing_Day.mp4` and `…/YOLO26m/yolo26m.pt` are no longer present in the worktree. That untracked folder existed in earlier runs (both tests passed there) and was not touched by this work. Frontend unchanged (not re-run). `git diff --check` clean.
@@ -379,9 +402,10 @@ Disconnected research implementations to reuse: `exp_det_track/candidate_generat
 | 8A | Multi-cue relationships, quality diagnostics, historical retrieval | Done (see git log) | 13 tests (incl. validator negative control); 3-match × 3-variant comparison; audit §28 |
 | 8B | Automated workflow and proposal videos | Done (see git log) | 15 tests (incl. crash-adoption negative control); Night Trial 4 workflow + §18 exercises; fresh-video smoke; 7A compatibility; audit §29 |
 | 8C | Group-level review and product APIs | Done (see git log) | 17 tests (incl. pairwise-validation and D18 negative controls) + 4 frontend; Night Trial 4 API demo (0 files changed); §21 fixture A–P; 7A compatibility; audit §30 |
+| 9A | Frontend workflow and interactive review | Done (see git log) | 29 frontend unit tests + 16 browser scenarios on real backends + 1 backend test; audit §31 |
 | 7 | GT and evaluation integration | Not started (annotation can start now) | — |
 | 8 | End-to-end validation | Not started | — |
-| 9 | Frontend integration | Not started | — |
+| 9 | Frontend integration | 9A done (workflow, review, identities, videos); 9B (comparison player, exports) not started | — |
 | 10 | Real-match performance and reliability | Not started | — |
 
 ## Human actions needed (cannot be automated)

@@ -549,6 +549,57 @@ G002 = trk_0300 → trk_0320; competing trk_0219. Decisions come from a labelled
 | `test_validate_endpoint_is_a_dry_run_and_legacy_routes_still_work` | dry run writes nothing; IDENTITY_CONFLICT refusal; legacy single-event route and canonical reads unchanged; 422 on incomplete batch | Pass |
 | Frontend `groupReview.test.ts` (4) | batch outcomes keep `http_status` (201 / 200 / 409); coded ApiError; plan / overview URLs; registered video URLs | Pass |
 
+### Phase 9A: Frontend workflow and interactive review
+
+**Unit tests:** `frontend/tests/phase9aLogic.test.ts` (29, `npm test`). They cover pure logic modules in
+`frontend/src/lib/` and API clients over a mocked fetch.
+
+**Browser tests:** `frontend/e2e/phase9a.e2e.mjs` (16 scenarios, playwright-core with the system Chrome). Each runs
+against a real local backend:
+- isolated copies: Night Trial 4, Phase 7A and Reference Night (513 tracklets);
+- controlled fixtures: a review fixture and an 800-tracklet fixture.
+
+**Backend:** 1 new test, `tests/test_group_review.py::test_d18_default_team_edit_works_before_explicit_initialisation`,
+plus a `media_clock` assertion in the timeline test.
+
+| ID | Requirement | Unit test(s) | Browser scenario | Result |
+|---|---|---|---|---|
+| T1 | Dashboard counts and denominators | `T1 dashboard counts …` | B overview (204 / 120 / 21 / 183 / NOT_MEASURED) | Pass |
+| T2 | Tracklet vs proposal vs canonical IDs | `T2 …` | C/D (Track N chips, G-labels "machine") | Pass |
+| T3 | Uninitialised vs empty vs filtered-empty | `T3 …` | — | Pass |
+| T4 | Workflow submission and polling | `T4 …` (3 tests) | A start workflow | Pass |
+| T5 | Recovery after refresh | `T5 …` | A (reload while following) | Pass |
+| T6 | Failed stage and retry | `T6 …` | — (no failure injected in the browser) | Pass (unit) |
+| T7 | Polling stops on unmount | `T4/T7 polling …` | — | Pass (unit) |
+| T8 | Stale responses after a match switch | `T8 …` | — | Pass (unit) |
+| T9 | Queue pagination | `T9 …` | Scale: 800-tracklet fixture, 1–25 / 76–100 of 400 | Pass |
+| T10 | Group selection and exclusion | `T10 …` | E (exclude endpoint → 1 operation) | Pass |
+| T11 | Disconnected selection | `T11 …` | F (`[[trk_0004], [trk_0438]]`, no bridge) | Pass |
+| T12 | Whole-group conflict refusal | `T12 …` | G (CANNOT_LINK_VIOLATION, confirm disabled) | Pass |
+| T13 | Explicit reviewer name | `T13 …` | C/D (confirm disabled without name) | Pass |
+| T14 | Plan confirmation before submission | `T14 …` | H (confirmation dialog) | Pass |
+| T15 | Stable idempotency on exact retries | `T15 …` | I (retry of the persisted exact request) | Pass |
+| T16 | Duplicate submit prevention | `T16 …` | I (confirm disabled while a pending batch is unresolved) | Pass |
+| T17 | PARTIALLY_COMMITTED recovery | `T17 …` | I (2 events, op 0 `recovered_from_audit`) | Pass |
+| T18 | STALE_REVIEW_PLAN handling | `T18 …` | — | Pass (unit) |
+| T19 | RECOVERY_REQUIRED handling | `T19 …` | — | Pass (unit) |
+| T20 | DIFFERENT_PERSON vs exclusion | `T20 …` | — | Pass (unit) |
+| T21 | Canonical IDs preserved | `T21 …` | H/J/K (P1 after refresh) | Pass |
+| T22 | PROVISIONAL vs roster-verified | `T22 …` | H/J/K ("Not roster-verified") | Pass |
+| T23 | Genuine vs synthetic observations | `T23/T24 …` | J (11 synthetic rows shown as excluded) | Pass |
+| T24 | Verified media-clock seeking | `T23/T24 …` | D (seek 11.6 s and 55.033 s on Night Trial 4) | Pass |
+| T25 | RAW / PROPOSED / CANONICAL distinction | `T25/T26 …` | L | Pass |
+| T26 | Stale video handling | `T25/T26 …` | — (no stale render available without new decisions on real footage) | Pass (unit) |
+| T27 | Missing evidence and API errors | `T27 …` | M (unplayable fixture video shown as an error) | Pass |
+| T28 | NOT_MEASURED evaluation | `T28 …` | B | Pass |
+| T29 | Empty roster | `T29 …` | H (fixture match has no roster) | Pass |
+| T30 | Responsive layout and keyboard | — | 4 viewports × 4 pages, no horizontal overflow; keyboard queue, checkbox, dialog and Escape | Pass |
+
+Also tested:
+- **Operations:** canonical operations keep one key and revision from preview to commit (unit).
+- **Phase 7A:** P1–P4 and P1 gaps in the browser (read-only).
+- **Reference Night (513 tracklets):** overview and queue.
+
 ### Phase 7: Evaluation
 
 | ID | Type | Test | Pass condition |

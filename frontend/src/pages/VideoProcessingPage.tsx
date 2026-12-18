@@ -32,6 +32,7 @@ import {
 import { useMatchStore } from '../store/useMatchStore'
 import { PARAMETER_GROUPS, PARAMETER_REGISTRY } from '../config/parameterRegistry'
 import { StatusBadge } from '../components/ui/StatusBadge'
+import { WorkflowPanel } from '../components/workflow/WorkflowPanel'
 import { cn, formatDurationSeconds, formatIsoTimestamp } from '../lib/utils'
 import type {
   InputAnalysisOverviewResponse,
@@ -412,6 +413,14 @@ export const VideoProcessingPage: React.FC = () => {
         </div>
       )}
 
+      {/* Phase 9A: automated identity workflow (uses the uploaded video or a completed CV job) */}
+      <WorkflowPanel
+        matchId={matchId}
+        completedCvJobs={cvJobs.filter((j) => j.status === 'completed')}
+        hasSourceVideo={Boolean(match?.video_uploaded || match?.video_filename)}
+        onWorkflowFinished={() => { void loadAll() }}
+      />
+
       {/* LEVEL 1: Match Context, Video Ingestion & Hardware Verification */}
       <section className="grid grid-cols-1 xl:grid-cols-3 gap-6">
         {/* Video & Match Context */}
@@ -751,7 +760,7 @@ export const VideoProcessingPage: React.FC = () => {
                 >
                   <div className="flex items-center justify-between gap-2">
                     <label className="text-xs font-semibold text-white">{param.name}</label>
-                    <code className="text-[11px] text-emerald-400 bg-emerald-500/10 px-1.5 py-0.5 rounded">
+                    <code className="text-[11px] text-emerald-400 bg-emerald-500/10 px-1.5 py-0.5 rounded min-w-0 break-all">
                       {param.key}
                     </code>
                   </div>

@@ -13,6 +13,9 @@ import {
   GitBranch,
   Video,
   ScanSearch,
+  Fingerprint,
+  Clapperboard,
+  Scale,
   X,
 } from 'lucide-react'
 import { fetchHealth, fetchSystemCapabilities } from '@/services/api'
@@ -63,37 +66,19 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onClose }) => {
     { to: '/pipelines', label: 'Pipelines', icon: GitBranch, end: true },
   ]
 
+  const at = (segment: string) => (matchPrefix ? `${matchPrefix}/${segment}` : `/${segment}`)
+  // Phase 9A analyst workflow order: setup -> processing -> analysis -> review -> identities -> videos -> evaluation
   const matchNav = [
-    {
-      to: matchPrefix ? `${matchPrefix}/reference-library` : '/reference-library',
-      label: 'Reference Library',
-      icon: ImageIcon,
-    },
-    {
-      to: matchPrefix ? `${matchPrefix}/input-analysis` : '/input-analysis',
-      label: 'Input Intelligence',
-      icon: ScanSearch,
-    },
-    {
-      to: matchPrefix ? `${matchPrefix}/processing` : '/processing',
-      label: 'Processing',
-      icon: Video,
-    },
-    {
-      to: matchPrefix ? `${matchPrefix}/analysis` : '/analysis',
-      label: 'Analysis',
-      icon: Layers,
-    },
-    {
-      to: matchPrefix ? `${matchPrefix}/roster` : '/roster',
-      label: 'Team Roster',
-      icon: Users,
-    },
-    {
-      to: matchPrefix ? `${matchPrefix}/review` : '/review',
-      label: 'Human Review',
-      icon: UserCheck,
-    },
+    { to: matchPrefix || '/matches', label: '1 · Match setup', icon: Trophy, end: true },
+    { to: at('roster'), label: '   Roster & teams', icon: Users },
+    { to: at('reference-library'), label: '   Reference photos', icon: ImageIcon },
+    { to: at('input-analysis'), label: '   Input intelligence', icon: ScanSearch },
+    { to: at('processing'), label: '2 · Video processing', icon: Video },
+    { to: at('analysis'), label: '3 · Analysis workspace', icon: Layers },
+    { to: at('review'), label: '4 · Human review', icon: UserCheck },
+    { to: at('identities'), label: '5 · Canonical identities', icon: Fingerprint },
+    { to: at('videos'), label: '6 · Video outputs', icon: Clapperboard },
+    { to: at('evaluation'), label: '7 · Evaluation', icon: Scale },
   ]
 
   const navContent = (
@@ -162,6 +147,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onClose }) => {
             <NavLink
               key={item.label}
               to={item.to}
+              end={(item as { end?: boolean }).end}
               className={({ isActive }) =>
                 `flex items-center gap-3 px-3 py-2 rounded-md text-xs font-medium transition-colors ${
                   isActive
@@ -171,7 +157,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen, onClose }) => {
               }
             >
               <item.icon className="w-4 h-4 shrink-0" />
-              <span>{item.label}</span>
+              <span className={item.label.startsWith('   ') ? 'pl-2 text-[11px]' : ''}>{item.label.trim()}</span>
             </NavLink>
           ))}
         </div>
